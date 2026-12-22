@@ -107,6 +107,13 @@ impl Hub {
         self.envoyer_media(conv, &m.texte, m.media)
     }
 
+    /// Réagit tout de suite à l'écran ; le connecteur corrige en cas d'échec.
+    pub fn reagir(&self, conv: &IdConv, id: &str, emoji: &str) -> Res<()> {
+        self.base.reagir(conv, id, "", emoji)?;
+        self.commander(conv.reseau, Commande::Reagir { conv: conv.id.clone(), id: id.into(), emoji: emoji.into() });
+        Ok(())
+    }
+
     pub fn ouvrir(&self, conv: &IdConv) -> Res<()> {
         self.lire(conv)?;
         self.commander(conv.reseau, Commande::ChargerHistorique { conv: conv.id.clone() });
@@ -181,6 +188,10 @@ impl Hub {
             Evenement::Accuse { conv, local, distant, etat } => {
                 b.accuser(&cle(conv), &local, distant.as_deref(), etat)?;
             }
+            Evenement::Supprime { conv, id } => b.retirer(r, conv.as_deref(), &id)?,
+            Evenement::Modifie { conv, id, texte } => b.modifier(&cle(conv), &id, &texte)?,
+            Evenement::Reaction { conv, id, auteur, emoji } => b.reagir(&cle(conv), &id, &auteur, &emoji)?,
+            Evenement::Reactions { conv, id, liste } => b.reactions(&cle(conv), &id, &liste)?,
             Evenement::MediaPret { conv, id, fichier } => b.media_pret(&cle(conv), &id, &fichier)?,
             Evenement::MediaEchec { conv, id } => rel.medias_echec.push((cle(conv), id)),
             Evenement::Avatar { conv, fichier } => {

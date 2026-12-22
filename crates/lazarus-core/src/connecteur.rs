@@ -33,6 +33,23 @@ pub enum Commande {
     MarquerLu {
         conv: String,
     },
+    /// Ma réaction à un message ; `emoji` vide la retire. Le connecteur ne répond qu'en cas d'échec (`Avis`, puis `Reaction`).
+    Reagir {
+        conv: String,
+        id: String,
+        emoji: String,
+    },
+    /// Supprime un de mes messages chez tout le monde ; réponse : `Supprime`, ou `Avis` si c'est refusé.
+    Supprimer {
+        conv: String,
+        id: String,
+    },
+    /// Change le texte (ou la légende) d'un de mes messages ; réponse : `Modifie`, ou `Avis` si c'est refusé.
+    Modifier {
+        conv: String,
+        id: String,
+        texte: String,
+    },
     ChargerHistorique {
         conv: String,
     },
@@ -58,6 +75,9 @@ impl std::fmt::Debug for Commande {
             Commande::ChargerMedia { .. } => "ChargerMedia(…)",
             Commande::ChargerAvatar { .. } => "ChargerAvatar",
             Commande::MaPhoto(_) => "MaPhoto",
+            Commande::Reagir { .. } => "Reagir(…)",
+            Commande::Supprimer { .. } => "Supprimer",
+            Commande::Modifier { .. } => "Modifier(…)",
             Commande::MarquerLu { .. } => "MarquerLu",
             Commande::ChargerHistorique { .. } => "ChargerHistorique",
             Commande::AjouterContact(_) => "AjouterContact(…)",
@@ -136,6 +156,31 @@ pub enum Evenement {
         local: String,
         distant: Option<String>,
         etat: Etat,
+    },
+    /// Message retiré par son auteur : il disparaît d'ici aussi, avec son média.
+    /// `conv` = `None` : le réseau ne dit pas où (Telegram, hors canaux et supergroupes).
+    Supprime {
+        conv: Option<String>,
+        id: String,
+    },
+    /// Nouveau texte d'un message connu ; sans effet s'il ne l'est pas ou si le texte est le même.
+    Modifie {
+        conv: String,
+        id: String,
+        texte: String,
+    },
+    /// Réaction d'une personne, une seule à la fois ; `emoji` vide la retire. `auteur` vide : c'est la mienne.
+    Reaction {
+        conv: String,
+        id: String,
+        auteur: String,
+        emoji: String,
+    },
+    /// Remplace toutes les réactions d'un message (réseaux qui donnent des totaux) : emoji, nombre, la mienne en est.
+    Reactions {
+        conv: String,
+        id: String,
+        liste: Vec<(String, u32, bool)>,
     },
     /// Média téléchargé et rangé.
     MediaPret {

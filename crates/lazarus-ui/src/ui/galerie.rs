@@ -223,7 +223,10 @@ impl Galerie {
     /// Photo de profil, avec l'icône du réseau en médaillon. Sans photo : l'icône du réseau seule.
     pub fn avatar(&mut self, ui: &egui::Ui, centre: egui::Pos2, d: f32, c: &Conversation, fond: Color32) {
         let r = c.cle.reseau;
-        if c.avatar.is_none() && self.relies.contains(&r) && self.avatars.insert(c.cle.clone()) {
+        if c.avatar.is_some() {
+            // Si elle disparaît plus tard (changée ou retirée), on la redemandera une fois.
+            self.avatars.remove(&c.cle);
+        } else if self.relies.contains(&r) && self.avatars.insert(c.cle.clone()) {
             self.ordres.push((r, Commande::ChargerAvatar { conv: c.cle.id.clone() }));
         }
         let vue = c.avatar.as_deref().and_then(|a| self.trame(ui.ctx(), a, Taille::Avatar));

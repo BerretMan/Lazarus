@@ -1,4 +1,4 @@
-//! Photos de profil : une à la fois, espacées, pour ne pas ressembler à un aspirateur d'annuaire.
+//! Photos de profil : une à la fois, espacées, pour ne pas charger le serveur d'une liste entière d'un coup.
 use super::medias::Medias;
 use lazarus_core::connecteur::{Emetteur, Evenement};
 use std::collections::HashMap;

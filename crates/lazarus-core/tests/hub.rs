@@ -219,3 +219,34 @@ fn base_d_une_ancienne_version_completee() {
     assert_eq!(b.messages(&c, 9).unwrap()[0].texte, "avant");
     std::fs::remove_dir_all(d).unwrap();
 }
+
+#[test]
+fn suppression_modification_et_reactions() {
+    let (mut h, l) = hub();
+    let e = h.emetteur(Reseau::Telegram);
+    let c = IdConv::new(Reseau::Telegram, "a");
+    let canal = IdConv::new(Reseau::Telegram, "-1005");
+    for (conv, id, d) in [(&c, "1", 1), (&c, "2", 2), (&canal, "2", 3)] {
+        e.emettre(Evenement::Message { msg: Message { conv: conv.clone(), ..msg(id, false, d) }, nouveau: false });
+    }
+    e.emettre(Evenement::Modifie { conv: "a".into(), id: "1".into(), texte: "corrigé".into() });
+    e.emettre(Evenement::Modifie { conv: "a".into(), id: "2".into(), texte: "texte 2".into() });
+    for (auteur, emoji) in [("Noor", "👍"), ("Noor", "🔥"), ("Sacha", "🔥"), ("Alix", "👍"), ("Alix", "")] {
+        e.emettre(Evenement::Reaction { conv: "a".into(), id: "1".into(), auteur: auteur.into(), emoji: emoji.into() });
+    }
+    h.relever();
+    h.reagir(&c, "1", "🔥").unwrap();
+    assert!(matches!(l.lock().unwrap().last(), Some(Commande::Reagir { .. })));
+    let n = h.base().notes(&c).unwrap();
+    assert_eq!(n["1"], Notes { modifie: true, reactions: vec![("🔥".into(), 3, true)] });
+    assert!(!n.contains_key("2"), "même texte : pas « modifié »");
+    let liste = vec![("❤".to_string(), 5, true), ("👍".to_string(), 1, false)];
+    e.emettre(Evenement::Reactions { conv: "a".into(), id: "1".into(), liste: liste.clone() });
+    // Sans conversation : le canal, numéroté à part, n'est pas touché.
+    e.emettre(Evenement::Supprime { conv: None, id: "2".into() });
+    h.relever();
+    assert_eq!(h.base().notes(&c).unwrap()["1"].reactions, liste);
+    assert_eq!(h.base().messages(&canal, 9).unwrap().len(), 1);
+    let a = h.conversations().unwrap().into_iter().find(|x| x.cle == c).unwrap();
+    assert_eq!((h.base().messages(&c, 9).unwrap().len(), a.apercu.as_str()), (1, "corrigé"));
+}

@@ -145,6 +145,14 @@ pub struct Message {
     pub media: Option<Media>,
 }
 
+/// Ce qui s'ajoute à un message après coup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notes {
+    pub modifie: bool,
+    /// Emoji, nombre de personnes, et si j'en fais partie ; les plus nombreuses d'abord.
+    pub reactions: Vec<(String, u32, bool)>,
+}
+
 pub fn maintenant() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }

@@ -1,7 +1,8 @@
 //! Base locale SQLite. Toutes les écritures sont idempotentes : rejouer un événement ne change rien.
 use crate::medias::Medias;
-use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau};
+use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Notes, Reseau};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,11 +21,15 @@ CREATE INDEX IF NOT EXISTS messages_date ON messages(reseau, conv, date);
 CREATE TABLE IF NOT EXISTS contacts(
   id TEXT PRIMARY KEY, nom TEXT NOT NULL, etat INTEGER NOT NULL, verifie INTEGER NOT NULL DEFAULT 0, securite TEXT NOT NULL DEFAULT '',
   relais TEXT NOT NULL DEFAULT '', boite TEXT NOT NULL DEFAULT '', depot TEXT NOT NULL DEFAULT '', vu INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS reactions(
+  reseau TEXT NOT NULL, conv TEXT NOT NULL, message TEXT NOT NULL, auteur TEXT NOT NULL, emoji TEXT NOT NULL,
+  nombre INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(reseau, conv, message, auteur, emoji)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS reglages(cle TEXT PRIMARY KEY, valeur TEXT NOT NULL) WITHOUT ROWID;
 ";
 
 /// Colonnes ajoutées après la première version : une base existante les reçoit à l'ouverture.
-const AJOUTS: [(&str, &str, &str); 6] = [
+const AJOUTS: [(&str, &str, &str); 7] = [
+    ("messages", "modifie", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "m_genre", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "m_large", "INTEGER NOT NULL DEFAULT 0"),
     ("messages", "m_haut", "INTEGER NOT NULL DEFAULT 0"),
@@ -185,6 +190,10 @@ impl Base {
                     )?;
                     tx.execute("DELETE FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3", params![r, c.id, local])?;
                 }
+                tx.execute(
+                    "UPDATE OR REPLACE reactions SET message=?4 WHERE reseau=?1 AND conv=?2 AND message=?3",
+                    params![r, c.id, local, d],
+                )?;
                 d
             }
             _ => local,
@@ -195,6 +204,75 @@ impl Base {
             params![r, c.id, id, etat as i64],
         )
         .map(drop)
+    }
+
+    /// Message retiré par son auteur : la ligne, ses réactions et son fichier.
+    pub fn retirer(&self, reseau: Reseau, conv: Option<&str>, id: &str) -> Res<()> {
+        let r = reseau.cle();
+        // Sans conversation : Telegram numérote à part ses canaux et supergroupes (« -100… »), dont les suppressions, elles,
+        // disent toujours où.
+        let sql = "SELECT conv,m_fichier FROM messages WHERE reseau=?1 AND id=?2 AND (conv=?3 OR (?3 IS NULL AND conv NOT LIKE '-100%'))";
+        let l: Vec<(String, String)> =
+            self.cx.prepare_cached(sql)?.query_map(params![r, id, conv], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Res<_>>()?;
+        for (conv, fichier) in l {
+            self.cx.execute("DELETE FROM reactions WHERE reseau=?1 AND conv=?2 AND message=?3", params![r, conv, id])?;
+            self.supprimer_message(&IdConv::new(reseau, conv), id)?;
+            self.medias.supprimer(&fichier);
+        }
+        Ok(())
+    }
+
+    pub fn modifier(&self, c: &IdConv, id: &str, texte: &str) -> Res<()> {
+        let sql = "UPDATE messages SET texte=?4,modifie=1 WHERE reseau=?1 AND conv=?2 AND id=?3 AND texte<>?4";
+        match self.cx.execute(sql, params![c.reseau.cle(), c.id, id, texte])? {
+            0 => Ok(()),
+            _ => rafraichir(&self.cx, c),
+        }
+    }
+
+    /// `auteur` vide : moi. `emoji` vide : retire sa réaction.
+    pub fn reagir(&self, c: &IdConv, id: &str, auteur: &str, emoji: &str) -> Res<()> {
+        let r = c.reseau.cle();
+        self.cx.execute("DELETE FROM reactions WHERE reseau=?1 AND conv=?2 AND message=?3 AND auteur=?4", params![r, c.id, id, auteur])?;
+        if !emoji.is_empty() {
+            self.cx.execute("INSERT INTO reactions VALUES(?1,?2,?3,?4,?5,1)", params![r, c.id, id, auteur, emoji])?;
+        }
+        Ok(())
+    }
+
+    /// Totaux donnés par le réseau : les autres personnes sont comptées ensemble, sous l'auteur « * ».
+    pub fn reactions(&self, c: &IdConv, id: &str, liste: &[(String, u32, bool)]) -> Res<()> {
+        let r = c.reseau.cle();
+        self.cx.execute("DELETE FROM reactions WHERE reseau=?1 AND conv=?2 AND message=?3", params![r, c.id, id])?;
+        for (emoji, n, moi) in liste.iter().filter(|l| !l.0.is_empty()) {
+            let autres = n.saturating_sub(u32::from(*moi));
+            for (auteur, n) in [("", u32::from(*moi)), ("*", autres)] {
+                if n > 0 {
+                    self.cx
+                        .execute("INSERT OR REPLACE INTO reactions VALUES(?1,?2,?3,?4,?5,?6)", params![r, c.id, id, auteur, emoji, n])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Réactions et mention « modifié » des messages d'une conversation.
+    pub fn notes(&self, c: &IdConv) -> Res<HashMap<String, Notes>> {
+        let mut l: HashMap<String, Notes> = HashMap::new();
+        let cle = params![c.reseau.cle(), c.id];
+        let mut s = self.cx.prepare_cached("SELECT id FROM messages WHERE reseau=?1 AND conv=?2 AND modifie=1")?;
+        for id in s.query_map(cle, |r| r.get::<_, String>(0))? {
+            l.entry(id?).or_default().modifie = true;
+        }
+        let mut s = self.cx.prepare_cached(
+            "SELECT message,emoji,sum(nombre),max(auteur='') FROM reactions WHERE reseau=?1 AND conv=?2
+             GROUP BY message,emoji ORDER BY message,sum(nombre) DESC,emoji",
+        )?;
+        for x in s.query_map(cle, |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
+            let (id, r) = x?;
+            l.entry(id).or_default().reactions.push(r);
+        }
+        Ok(l)
     }
 
     pub fn media_pret(&self, c: &IdConv, id: &str, fichier: &str) -> Res<()> {
@@ -240,7 +318,9 @@ impl Base {
     pub fn oublier_reseau(&self, r: Reseau) -> Res<()> {
         // SAVEPOINT et non BEGIN : appelée aussi au milieu du lot d'événements.
         self.cx.execute_batch("SAVEPOINT oubli")?;
-        for sql in ["DELETE FROM messages WHERE reseau=?1", "DELETE FROM conversations WHERE reseau=?1"] {
+        for sql in
+            ["DELETE FROM reactions WHERE reseau=?1", "DELETE FROM messages WHERE reseau=?1", "DELETE FROM conversations WHERE reseau=?1"]
+        {
             self.cx.execute(sql, [r.cle()])?;
         }
         if r == Reseau::Lazarus {

@@ -93,6 +93,8 @@ impl Connecteur for Demo {
                     }
                 });
             }
+            Commande::Supprimer { conv, id } => self.e.emettre(Evenement::Supprime { conv: Some(conv), id }),
+            Commande::Modifier { conv, id, texte } => self.e.emettre(Evenement::Modifie { conv, id, texte }),
             Commande::Deconnecter => self.e.etat(EtatConnexion::Absent),
             _ => {}
         }
