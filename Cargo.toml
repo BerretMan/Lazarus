@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lazarus-core", "crates/lazarus-ui", "apps/desktop", "apps/android"]
+members = ["crates/lazarus-core", "crates/lazarus-reseaux", "crates/lazarus-ui", "apps/desktop", "apps/android"]
 default-members = ["apps/desktop"]
 
 [workspace.package]
@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 lazarus-core = { path = "crates/lazarus-core" }
+lazarus-reseaux = { path = "crates/lazarus-reseaux" }
 lazarus-ui = { path = "crates/lazarus-ui" }
 eframe = { version = "0.35.0", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["cookies", "rustls", "form", "json"] }

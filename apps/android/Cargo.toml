@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 lazarus-core.workspace = true
+lazarus-reseaux.workspace = true
 lazarus-ui.workspace = true
 eframe = { workspace = true, features = ["android-native-activity", "default_fonts", "wgpu"] }
 android-activity = { version = "0.6", features = ["native-activity"] }

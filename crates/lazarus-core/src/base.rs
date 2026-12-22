@@ -132,6 +132,15 @@ impl Base {
         .map(drop)
     }
 
+    pub fn lus_jusqua(&self, c: &IdConv, id: i64) -> Res<()> {
+        self.cx
+            .execute(
+                "UPDATE messages SET etat=?4 WHERE reseau=?1 AND conv=?2 AND moi=1 AND etat=?5 AND id NOT LIKE 'local:%' AND CAST(id AS INTEGER)<=?3",
+                params![c.reseau.cle(), c.id, id, Etat::Lu as i64, Etat::Envoye as i64],
+            )
+            .map(drop)
+    }
+
     pub fn oublier_reseau(&self, r: Reseau) -> Res<()> {
         let tx = self.cx.unchecked_transaction()?;
         tx.execute("DELETE FROM messages WHERE reseau=?1", [r.cle()])?;

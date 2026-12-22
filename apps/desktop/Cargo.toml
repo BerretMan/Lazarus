@@ -9,6 +9,7 @@ description = "Lazarus : toutes vos messageries, plus une messagerie chiffrée"
 
 [dependencies]
 lazarus-core.workspace = true
+lazarus-reseaux.workspace = true
 lazarus-ui.workspace = true
 eframe = { workspace = true, default-features = true }
 tokio.workspace = true

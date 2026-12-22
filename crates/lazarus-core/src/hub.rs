@@ -147,6 +147,7 @@ impl Hub {
                 b.accuser(&cle(conv), &local, distant.as_deref(), etat)?;
             }
             Evenement::LuAilleurs { conv } => b.marquer_lu(&cle(conv))?,
+            Evenement::LusJusqua { conv, id } => b.lus_jusqua(&cle(conv), id)?,
             Evenement::Avis(t) => rel.avis.push((r, t)),
         }
         Ok(())

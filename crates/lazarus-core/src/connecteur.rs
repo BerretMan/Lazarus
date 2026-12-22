@@ -91,6 +91,11 @@ pub enum Evenement {
     LuAilleurs {
         conv: String,
     },
+    /// Mes messages lus par l'autre jusqu'à cet identifiant inclus (réseaux aux identifiants numériques).
+    LusJusqua {
+        conv: String,
+        id: i64,
+    },
     /// Problème ponctuel à montrer sans couper la connexion.
     Avis(String),
 }

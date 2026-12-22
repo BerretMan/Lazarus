@@ -124,3 +124,18 @@ fn persistance_droits_et_envoi_interrompu() {
 fn commande_jamais_lisible_dans_un_journal() {
     assert!(!format!("{:?}", Commande::Repondre("motdepasse".into())).contains("motdepasse"));
 }
+
+#[test]
+fn lus_jusqua_ne_touche_que_mes_messages_envoyes() {
+    let (mut h, _) = hub();
+    let c = IdConv::new(Reseau::Telegram, "a");
+    h.envoyer(&c, "en attente").unwrap();
+    let e = h.emetteur(Reseau::Telegram);
+    for (id, moi) in [("1", true), ("2", false), ("3", true)] {
+        e.emettre(Evenement::Message { msg: msg(id, moi, 1), nouveau: false });
+    }
+    e.emettre(Evenement::LusJusqua { conv: "a".into(), id: 2 });
+    h.relever();
+    let lus: Vec<_> = h.base().messages(&c, 9).unwrap().into_iter().filter(|m| m.etat == Etat::Lu).map(|m| m.id).collect();
+    assert_eq!(lus, ["1"]);
+}

@@ -3,10 +3,7 @@
 
 use android_activity::AndroidApp;
 use lazarus_core::base::Base;
-use lazarus_core::connecteur::{Commande, Connecteur};
-use lazarus_core::demo::Demo;
 use lazarus_core::hub::Hub;
-use lazarus_core::modele::Reseau;
 use lazarus_core::platform::{self, Dirs};
 use lazarus_ui::{app::App, clipboard, insets, notify, sysprefs, ui::theme};
 use std::sync::Arc;
@@ -60,11 +57,9 @@ fn lancer(app: AndroidApp, demo: bool) -> Result<(), Box<dyn std::error::Error>>
             let ctx = cc.egui_ctx.clone();
             let mut hub = Hub::new(base, Arc::new(move || ctx.request_repaint()))?;
             if demo {
-                for r in Reseau::TOUS {
-                    let d = Demo::new(hub.emetteur(r), handle.clone());
-                    d.commander(Commande::Connecter);
-                    hub.ajouter(Box::new(d));
-                }
+                lazarus_reseaux::demonstration(&mut hub, &handle);
+            } else {
+                lazarus_reseaux::brancher(&mut hub, &lazarus_core::dossiers::donnees()?, &handle);
             }
             Ok(Box::new(App::new(hub)))
         }),
