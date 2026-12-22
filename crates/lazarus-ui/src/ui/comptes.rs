@@ -1,6 +1,6 @@
 //! Comptes reliés : connexion, QR, codes, déconnexion.
 use super::theme::{self, Role};
-use super::{monogramme, qr};
+use super::{icone, qr};
 use eframe::egui::{self, Margin, RichText};
 use lazarus_core::connecteur::{Commande, EtatConnexion};
 use lazarus_core::hub::Hub;
@@ -53,8 +53,9 @@ impl Comptes {
         let k = theme::ACCENT();
         let relie = !matches!(etat, EtatConnexion::Absent);
         ui.horizontal(|ui| {
+            let (z, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+            icone::dessiner(ui.painter(), z.center(), 28.0, r);
             ui.label(RichText::new(r.nom()).font(theme::bold(17.0)).color(if r.chiffre() { theme::SCEAU() } else { theme::TEXT() }));
-            ui.label(RichText::new(monogramme(r)).font(theme::bold(12.0)).color(theme::MUTED()));
         });
         match &etat {
             EtatConnexion::Absent => note(ui, "Aucun compte relié."),

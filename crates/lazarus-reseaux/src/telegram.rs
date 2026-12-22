@@ -390,12 +390,7 @@ impl SessionFichier {
                 suivi: d.updates_state.clone(),
             }
         };
-        // Fichier temporaire puis renommage : jamais de session à moitié écrite.
-        let tmp = self.fichier.with_extension("tmp");
-        let _ = std::fs::remove_file(&tmp);
-        lazarus_core::dossiers::fichier_prive(&tmp)?;
-        std::fs::write(&tmp, serde_json::to_vec(&c)?)?;
-        std::fs::rename(&tmp, &self.fichier)
+        lazarus_core::dossiers::ecrire_prive(&self.fichier, &serde_json::to_vec(&c)?)
     }
 
     fn sauver_si_besoin(&self) {
@@ -429,7 +424,9 @@ impl SessionTg for SessionFichier {
     }
 
     fn set_dc_option(&self, o: &DcOption) -> BoxFuture<'_, io::Result<()>> {
-        self.changer(|d| drop(d.dc_options.insert(o.id, o.clone())));
+        self.changer(|d| {
+            d.dc_options.insert(o.id, o.clone());
+        });
         Box::pin(async { Ok(()) })
     }
 

@@ -1,5 +1,5 @@
 //! Fil d'une conversation et saisie.
-use super::{couleur, liste, theme};
+use super::{couleur, icone, liste, theme};
 use eframe::egui::{self, Key, Modifiers, RichText};
 use lazarus_core::base::Contact;
 use lazarus_core::modele::{Conversation, Etat, Message};
@@ -37,10 +37,8 @@ pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, fi
             ui.spacing_mut().interact_size.y = 0.0;
             ui.add(egui::Label::new(RichText::new(&c.titre).font(theme::bold(18.0))).truncate());
             ui.horizontal(|ui| {
-                if c.cle.reseau.chiffre() {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
-                    liste::cadenas(ui.painter(), r.center(), couleur(c.cle.reseau));
-                }
+                let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                icone::dessiner(ui.painter(), r.center(), 18.0, c.cle.reseau);
                 let t = match (c.cle.reseau.chiffre(), contact.is_some_and(|k| k.verifie)) {
                     (true, true) => "Chiffré, contact vérifié",
                     (true, false) => "Chiffré de bout en bout",

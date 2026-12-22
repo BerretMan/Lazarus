@@ -20,6 +20,15 @@ pub fn fichier_prive(chemin: &Path) -> io::Result<()> {
     prive(chemin, 0o600)
 }
 
+/// Remplace `chemin` d'un coup, en 0600 : jamais de fichier à moitié écrit.
+pub fn ecrire_prive(chemin: &Path, contenu: &[u8]) -> io::Result<()> {
+    let tmp = chemin.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    fichier_prive(&tmp)?;
+    std::fs::write(&tmp, contenu)?;
+    std::fs::rename(&tmp, chemin)
+}
+
 #[cfg(unix)]
 fn prive(p: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;

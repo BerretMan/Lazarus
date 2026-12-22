@@ -2,7 +2,7 @@
 
 Une seule application, sur Linux et Android, pour :
 
-- lire et écrire ses messages **WhatsApp** et **Telegram** ;
+- lire et écrire ses messages **WhatsApp**, **Telegram** et **Instagram** ;
 - échanger des messages **chiffrés de bout en bout** avec d'autres utilisateurs de Lazarus.
 
 > Projet en développement. Voir « Limites » avant de lui confier quoi que ce soit d'important.
@@ -26,10 +26,11 @@ Qui exploite le relais peut toutefois rapprocher les adresses IP et les horaires
 
 - **L'intégration de libsignal dans Lazarus n'a pas été auditée.** Le protocole est celui de Signal, pas l'assurance qui va avec.
 - Les fichiers locaux (messages, clés, sessions) ne sont pas chiffrés : ils sont seulement réservés à votre session (droits 0600, ou bac à sable Android).
-- WhatsApp n'autorise pas les clients non officiels et peut suspendre un compte. Commencez avec un compte secondaire.
-- Lazarus n'ajoute aucun chiffrement à WhatsApp ni à Telegram.
+- WhatsApp et Instagram n'autorisent pas les clients non officiels et peuvent suspendre un compte. Commencez avec un compte secondaire.
+- Lazarus n'ajoute aucun chiffrement à WhatsApp, Telegram ou Instagram.
 - Un compte Lazarus vit sur un seul appareil. Le perdre, c'est perdre le compte. PC et téléphone sont deux contacts distincts.
-- Pas encore d'Instagram, de groupes chiffrés, d'envoi de médias, d'appels, ni de réception Android quand l'appli est fermée.
+- Instagram passe par l'interface non documentée de son site : relève toutes les 45 s environ, et elle peut cesser de marcher sans prévenir. La connexion se fait avec le cookie `sessionid` du navigateur.
+- Pas encore de groupes chiffrés, d'envoi de médias, d'appels, ni de réception Android quand l'appli est fermée.
 
 ## Compiler
 

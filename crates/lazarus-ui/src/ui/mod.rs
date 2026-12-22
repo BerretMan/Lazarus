@@ -1,5 +1,6 @@
 pub mod comptes;
 pub mod fil;
+pub mod icone;
 pub mod liste;
 pub mod motion;
 pub mod qr;
@@ -8,18 +9,9 @@ pub mod theme;
 use eframe::egui::{self, Color32};
 use lazarus_core::modele::Reseau;
 
-/// Teinte d'un réseau : seul Lazarus a la sienne, les autres restent neutres et portent un monogramme.
+/// Teinte du texte d'un réseau : seul Lazarus a la sienne, les autres restent neutres, leur icône suffit.
 pub fn couleur(r: Reseau) -> Color32 {
     if r.chiffre() { theme::SCEAU() } else { theme::MUTED() }
-}
-
-pub fn monogramme(r: Reseau) -> &'static str {
-    match r {
-        Reseau::Lazarus => "LZ",
-        Reseau::WhatsApp => "WA",
-        Reseau::Telegram => "TG",
-        Reseau::Instagram => "IG",
-    }
 }
 
 /// Texte sur une ligne, terminé par « … » s'il dépasse `large`.

@@ -1,4 +1,6 @@
 //! Connecteurs des messageries externes. Chacun implémente `lazarus_core::pilote::Session` ; le pilote gère le reste.
+#[cfg(feature = "instagram")]
+pub mod instagram;
 #[cfg(feature = "telegram")]
 pub mod telegram;
 #[cfg(feature = "whatsapp")]
@@ -18,6 +20,8 @@ pub fn brancher(hub: &mut Hub, dossier: &Path, rt: &tokio::runtime::Handle) -> R
     hub.ajouter(Box::new(Pilote::new(whatsapp::WhatsApp::new(dossier), hub.emetteur(Reseau::WhatsApp), rt)));
     #[cfg(feature = "telegram")]
     hub.ajouter(Box::new(Pilote::new(telegram::Telegram::new(dossier), hub.emetteur(Reseau::Telegram), rt)));
+    #[cfg(feature = "instagram")]
+    hub.ajouter(Box::new(Pilote::new(instagram::Instagram::new(dossier), hub.emetteur(Reseau::Instagram), rt)));
     Ok(())
 }
 

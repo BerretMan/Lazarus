@@ -615,6 +615,8 @@ mod tests {
             for r in lazarus_core::modele::Reseau::TOUS {
                 let c = ratio(crate::ui::couleur(r), CARD());
                 assert!(c >= 3.0, "{r:?} : {c:.2}");
+                let c = ratio(crate::ui::icone::trait_(r), crate::ui::icone::fond(r));
+                assert!(c >= 3.0, "icône {r:?} : {c:.2}");
             }
             assert!(ratio(ON_FILL(), ACCENT()) >= 4.5, "texte du bouton principal ({mode})");
             assert!(ratio(DIM(), CARD()) >= 3.0, "interrupteur éteint ({mode})");

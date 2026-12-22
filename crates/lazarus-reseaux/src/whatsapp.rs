@@ -1,6 +1,6 @@
 //! WhatsApp comme appareil lié (`whatsapp-rust`). Client non officiel : le compte peut être suspendu.
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
-use lazarus_core::dossiers::fichier_prive;
+use lazarus_core::dossiers::{ecrire_prive, fichier_prive};
 use lazarus_core::modele::{Conversation, Etat, IdConv, Message, Reseau};
 use lazarus_core::pilote::{Fin, Ordres, Session, demander, echec};
 use std::collections::{BTreeMap, HashMap};
@@ -224,10 +224,7 @@ impl Vie {
         if !std::mem::take(&mut self.noms_modifies) {
             return;
         }
-        let tmp = self.fichier.with_extension("tmp");
-        let r = fichier_prive(&tmp)
-            .and_then(|()| std::fs::write(&tmp, serde_json::to_vec(&self.noms)?))
-            .and_then(|()| std::fs::rename(&tmp, &self.fichier));
+        let r = serde_json::to_vec(&self.noms).map_err(Into::into).and_then(|b| ecrire_prive(&self.fichier, &b));
         if let Err(x) = r {
             log::error!("noms WhatsApp : {x}");
         }

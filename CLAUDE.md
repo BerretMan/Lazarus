@@ -1,11 +1,11 @@
 # Lazarus
 
-Centraliseur de messageries (WhatsApp, Telegram, Instagram prévu) et messagerie chiffrée maison basée sur libsignal.
+Centraliseur de messageries (WhatsApp, Telegram, Instagram) et messagerie chiffrée maison basée sur libsignal.
 Rust 2024, egui/eframe, tokio ; PC (Linux) et Android (`NativeActivity`). Code, commentaires et interface en français. Licence AGPL-3.0-only.
 
 ## Carte
 - `crates/lazarus-core` : modèle, base SQLite, `Hub`, contrat `Commande` / `Evenement`, `pilote` (reprise, saisie, déconnexion).
-- `crates/lazarus-reseaux` : `telegram.rs` (grammers), `whatsapp.rs` (whatsapp-rust) ; `brancher()` les ajoute au hub.
+- `crates/lazarus-reseaux` : `telegram.rs` (grammers), `whatsapp.rs` (whatsapp-rust), `instagram.rs` (site web, cookie `sessionid`, faux site dans les tests) ; `brancher()` les ajoute au hub.
 - `crates/lazarus-chiffre` : `coffre.rs` (libsignal, une transaction par opération), `magasin.rs` (stockage des clés), `relais.rs` (HTTP), `service.rs` (connecteur), `ticket.rs`.
 - `crates/lazarus-ui` : interface partagée. `apps/desktop`, `apps/android` : points d'entrée.
 - `server/` : relais Cloudflare Worker + D1.

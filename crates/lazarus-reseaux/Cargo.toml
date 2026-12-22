@@ -8,8 +8,9 @@ publish.workspace = true
 description = "Lazarus : connecteurs des messageries externes"
 
 [features]
-default = ["telegram", "whatsapp"]
+default = ["telegram", "whatsapp", "instagram"]
 telegram = ["dep:grammers-client", "dep:grammers-session", "dep:grammers-mtsender"]
+instagram = ["dep:reqwest"]
 whatsapp = ["dep:whatsapp-rust"]
 
 [dependencies]
@@ -18,12 +19,11 @@ lazarus-core.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+getrandom.workspace = true
 log.workspace = true
 grammers-client = { version = "0.12", optional = true }
 grammers-mtsender = { version = "0.12", optional = true }
 # Sans « sqlite-storage » : libsql apporterait un second SQLite.
 grammers-session = { version = "0.12", default-features = false, features = ["serde"], optional = true }
+reqwest = { workspace = true, optional = true }
 whatsapp-rust = { version = "0.9", optional = true }
-
-[dev-dependencies]
-getrandom.workspace = true

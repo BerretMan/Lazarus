@@ -1,7 +1,7 @@
 //! Liste unique des conversations, tous réseaux confondus.
-use super::{couleur, monogramme, theme, tronque};
+use super::{icone, theme, tronque};
 use chrono::{Local, TimeZone};
-use eframe::egui::{self, Align2, Color32, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, Align2, Sense, Stroke, pos2, vec2};
 use lazarus_core::modele::{Conversation, IdConv, Reseau};
 
 #[derive(Default)]
@@ -39,15 +39,6 @@ pub fn quand(ms: i64) -> String {
     if d.date_naive() == auj { d.format("%H:%M").to_string() } else { d.format("%d/%m").to_string() }
 }
 
-/// Cadenas dessiné (absent des polices) : réservé aux conversations chiffrées par Lazarus.
-pub fn cadenas(p: &egui::Painter, c: egui::Pos2, couleur: Color32) {
-    p.rect_filled(egui::Rect::from_center_size(c + vec2(0.0, 2.5), vec2(9.0, 7.0)), 1.0, couleur);
-    let s = Stroke::new(1.5, couleur);
-    p.line_segment([c + vec2(-2.8, -1.0), c + vec2(-2.8, -4.0)], s);
-    p.line_segment([c + vec2(2.8, -1.0), c + vec2(2.8, -4.0)], s);
-    p.line_segment([c + vec2(-2.8, -4.5), c + vec2(2.8, -4.5)], s);
-}
-
 /// Renvoie la conversation touchée.
 pub fn afficher(ui: &mut egui::Ui, f: &mut Filtre, reseaux: &[Reseau], l: &[Conversation], active: Option<&IdConv>) -> Option<IdConv> {
     ui.add(
@@ -58,21 +49,17 @@ pub fn afficher(ui: &mut egui::Ui, f: &mut Filtre, reseaux: &[Reseau], l: &[Conv
             .margin(vec2(10.0, 8.0)),
     );
     if reseaux.len() > 1 {
-        egui::ScrollArea::horizontal().id_salt("filtres").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(
-            ui,
-            |ui| {
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(f.reseau.is_none(), "Tout").clicked() {
-                        f.reseau = None;
-                    }
-                    for r in reseaux {
-                        if ui.selectable_label(f.reseau == Some(*r), r.nom()).clicked() {
-                            f.reseau = if f.reseau == Some(*r) { None } else { Some(*r) };
-                        }
-                    }
-                })
-            },
-        );
+        // À la ligne plutôt qu'en défilement : aucun réseau ne reste caché.
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(f.reseau.is_none(), "Tout").clicked() {
+                f.reseau = None;
+            }
+            for r in reseaux {
+                if ui.selectable_label(f.reseau == Some(*r), r.nom()).clicked() {
+                    f.reseau = if f.reseau == Some(*r) { None } else { Some(*r) };
+                }
+            }
+        });
     }
     ui.add_space(4.0);
     let vus: Vec<&Conversation> = l.iter().filter(|c| f.garde(c)).collect();
@@ -119,15 +106,8 @@ fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool) -> bool {
     if rep.has_focus() {
         p.rect_stroke(r, theme::RADIUS, Stroke::new(2.0, theme::ACCENT()), egui::StrokeKind::Inside);
     }
-    // Vignette : le réseau se lit, il ne se devine pas à la couleur. Le sceau est plein, les autres sont ouvertes.
     let v = egui::Rect::from_min_size(r.min + vec2(10.0, 14.0), vec2(40.0, 40.0));
-    if c.cle.reseau.chiffre() {
-        p.rect_filled(v, 20.0, theme::SCEAU());
-        cadenas(&p, v.center(), theme::ON_FILL());
-    } else {
-        p.rect_stroke(v, theme::RADIUS, Stroke::new(1.0, theme::DIM()), egui::StrokeKind::Inside);
-        p.text(v.center(), Align2::CENTER_CENTER, monogramme(c.cle.reseau), theme::bold(13.0), couleur(c.cle.reseau));
-    }
+    icone::dessiner(&p, v.center(), v.width(), c.cle.reseau);
     let (x, droite) = (v.right() + 12.0, r.right() - 10.0);
     let nouveau = c.non_lus > 0;
     let teinte = if nouveau { theme::ACCENT() } else { theme::MUTED() };
