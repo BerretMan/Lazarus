@@ -1,0 +1,313 @@
+//! Point d'entrée Android : `NativeActivity` → `android_main` → eframe.
+#![cfg(target_os = "android")]
+
+use android_activity::AndroidApp;
+use lazarus_core::base::Base;
+use lazarus_core::connecteur::{Commande, Connecteur};
+use lazarus_core::demo::Demo;
+use lazarus_core::hub::Hub;
+use lazarus_core::modele::Reseau;
+use lazarus_core::platform::{self, Dirs};
+use lazarus_ui::{app::App, clipboard, insets, notify, sysprefs, ui::theme};
+use std::sync::Arc;
+
+#[unsafe(no_mangle)]
+fn android_main(app: AndroidApp) {
+    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("lazarus"));
+    lazarus_core::net::crypto_init();
+    std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
+    if let Some(dir) = app.internal_data_path() {
+        platform::init(Dirs::under(dir));
+    }
+    // Marges système (barres, encoche, clavier) en pixels physiques [haut, droite, bas, gauche].
+    let a = app.clone();
+    insets::set_provider(move || system_insets(&a).unwrap_or([0.0; 4]));
+    let a = app.clone();
+    sysprefs::set_provider(move || system_prefs(&a).unwrap_or(sysprefs::Prefs { font_scale: 1.0, dark: None, high_contrast: false }));
+    let (lire, ecrire) = (app.clone(), app.clone());
+    clipboard::set_provider(
+        move || clipboard_get(&lire),
+        move |t| {
+            clipboard_set(&ecrire, t);
+        },
+    );
+    // Notifications : diffusion interne vers `Notif` (récepteur non exporté).
+    let a = app.clone();
+    notify::set_notifier(move |titre, texte| {
+        if broadcast(&a, "fr.lazarus.app.NOTIFIER", &[("titre", titre), ("texte", texte)], &[]).is_err() {
+            log::warn!("notification : envoi impossible");
+        }
+    });
+    if demander_permission_notifications(&app).is_err() {
+        log::warn!("permission des notifications : demande impossible");
+    }
+    // `am start … --es demo 1` : conversations factices, rien n'est enregistré.
+    let demo = launch_extra(&app, "demo").is_some();
+    if let Err(e) = lancer(app, demo) {
+        log::error!("démarrage : {e}");
+    }
+}
+
+fn lancer(app: AndroidApp, demo: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let handle = rt.handle().clone();
+    let base = if demo { Base::memoire()? } else { Base::ouvrir(&lazarus_core::dossiers::donnees()?.join("lazarus.db"))? };
+    eframe::run_native(
+        "Lazarus",
+        eframe::NativeOptions { android_app: Some(app), ..Default::default() },
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            let mut hub = Hub::new(base, Arc::new(move || ctx.request_repaint()))?;
+            if demo {
+                for r in Reseau::TOUS {
+                    let d = Demo::new(hub.emetteur(r), handle.clone());
+                    d.commander(Commande::Connecter);
+                    hub.ajouter(Box::new(d));
+                }
+            }
+            Ok(Box::new(App::new(hub)))
+        }),
+    )?;
+    Ok(())
+}
+
+/// `Configuration.fontScale` et `uiMode` (bits 0x30 : 0x20 = nuit, 0x10 = jour).
+fn system_prefs(app: &AndroidApp) -> Option<lazarus_ui::sysprefs::Prefs> {
+    use jni::objects::JObject;
+    use std::mem::ManuallyDrop;
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<lazarus_ui::sysprefs::Prefs> {
+        let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
+        let res =
+            env.call_method(&*activity, jni::jni_str!("getResources"), jni::jni_sig!("()Landroid/content/res/Resources;"), &[])?.l()?;
+        let conf =
+            env.call_method(&res, jni::jni_str!("getConfiguration"), jni::jni_sig!("()Landroid/content/res/Configuration;"), &[])?.l()?;
+        let font_scale = env.get_field(&conf, jni::jni_str!("fontScale"), jni::jni_sig!("F"))?.f()?;
+        let ui_mode = env.get_field(&conf, jni::jni_str!("uiMode"), jni::jni_sig!("I"))?.i()?;
+        let dark = match ui_mode & 0x30 {
+            0x20 => Some(true),
+            0x10 => Some(false),
+            _ => None,
+        };
+        Ok(lazarus_ui::sysprefs::Prefs { font_scale, dark, high_contrast: false })
+    })
+    .ok()
+}
+
+fn system_insets(app: &AndroidApp) -> Option<[f32; 4]> {
+    use jni::objects::JObject;
+    use std::mem::ManuallyDrop;
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<Option<[f32; 4]>> {
+        // `activity_as_ptr` est une référence globale : ne pas la libérer en fin de portée.
+        let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
+        let window = env.call_method(&*activity, jni::jni_str!("getWindow"), jni::jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
+        let decor = env.call_method(&window, jni::jni_str!("getDecorView"), jni::jni_sig!("()Landroid/view/View;"), &[])?.l()?;
+        let insets =
+            env.call_method(&decor, jni::jni_str!("getRootWindowInsets"), jni::jni_sig!("()Landroid/view/WindowInsets;"), &[])?.l()?;
+        if insets.is_null() {
+            return Ok(None);
+        }
+        let mut v = [0.0f32; 4];
+        for (i, name) in [
+            jni::jni_str!("getSystemWindowInsetTop"),
+            jni::jni_str!("getSystemWindowInsetRight"),
+            jni::jni_str!("getSystemWindowInsetBottom"),
+            jni::jni_str!("getSystemWindowInsetLeft"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            v[i] = env.call_method(&insets, name, jni::jni_sig!("()I"), &[])?.i()? as f32;
+        }
+        Ok(Some(v))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Broadcast explicite (paquet de l'app) avec des extras texte et booléens, reçu par un récepteur non exporté.
+fn broadcast(app: &AndroidApp, action: &str, textes: &[(&str, &str)], bools: &[(&str, bool)]) -> jni::errors::Result<()> {
+    use jni::objects::{JObject, JString, JValue};
+    use std::mem::ManuallyDrop;
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
+        let act = JString::from_str(env, action)?;
+        let intent =
+            env.new_object(jni::jni_str!("android/content/Intent"), jni::jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&act)])?;
+        // Intent explicite : le récepteur n'a pas de filtre, un paquet seul ne suffirait pas à le trouver.
+        let pkg = JString::from_str(env, "fr.lazarus.app")?;
+        let classe = JString::from_str(env, "fr.lazarus.app.Notif")?;
+        env.call_method(
+            &intent,
+            jni::jni_str!("setClassName"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
+            &[JValue::Object(&pkg), JValue::Object(&classe)],
+        )?;
+        for (k, v) in textes {
+            let (k, v) = (JString::from_str(env, k)?, JString::from_str(env, v)?);
+            env.call_method(
+                &intent,
+                jni::jni_str!("putExtra"),
+                jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
+                &[JValue::Object(&k), JValue::Object(&v)],
+            )?;
+        }
+        for (k, v) in bools {
+            let k = JString::from_str(env, k)?;
+            env.call_method(
+                &intent,
+                jni::jni_str!("putExtra"),
+                jni::jni_sig!("(Ljava/lang/String;Z)Landroid/content/Intent;"),
+                &[JValue::Object(&k), JValue::Bool(*v)],
+            )?;
+        }
+        env.call_method(
+            &*activity,
+            jni::jni_str!("sendBroadcast"),
+            jni::jni_sig!("(Landroid/content/Intent;)V"),
+            &[JValue::Object(&intent)],
+        )?;
+        Ok(())
+    })
+}
+
+/// Android 13+ : demande la permission d'afficher des notifications (sans effet avant, ou si déjà accordée / refusée
+/// définitivement : le système ne remontre pas la boîte de dialogue).
+fn demander_permission_notifications(app: &AndroidApp) -> jni::errors::Result<()> {
+    use jni::objects::{JObject, JObjectArray, JString, JValue};
+    use std::mem::ManuallyDrop;
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
+        let perm = JString::from_str(env, "android.permission.POST_NOTIFICATIONS")?;
+        // checkSelfPermission : 0 = accordée.
+        let etat = env
+            .call_method(
+                &*activity,
+                jni::jni_str!("checkSelfPermission"),
+                jni::jni_sig!("(Ljava/lang/String;)I"),
+                &[JValue::Object(&perm)],
+            )?
+            .i()?;
+        if etat == 0 {
+            return Ok(());
+        }
+        let vide = JString::from_str(env, "")?;
+        let tableau = JObjectArray::<JString>::new(env, 1, &vide)?;
+        tableau.set_element(env, 0, &perm)?;
+        env.call_method(
+            &*activity,
+            jni::jni_str!("requestPermissions"),
+            jni::jni_sig!("([Ljava/lang/String;I)V"),
+            &[JValue::Object(&tableau), JValue::Int(7)],
+        )?;
+        Ok(())
+    })
+}
+
+/// Lit un extra texte (`--es clé valeur`) de l'intent de lancement.
+fn launch_extra(app: &AndroidApp, cle: &str) -> Option<String> {
+    use jni::objects::{JObject, JString, JValue};
+    use std::mem::ManuallyDrop;
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+        let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
+        let intent = env.call_method(&*activity, jni::jni_str!("getIntent"), jni::jni_sig!("()Landroid/content/Intent;"), &[])?.l()?;
+        if intent.is_null() {
+            return Ok(None);
+        }
+        let key = JString::from_str(env, cle)?;
+        let v = env
+            .call_method(
+                &intent,
+                jni::jni_str!("getStringExtra"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(&key)],
+            )?
+            .l()?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let js = env.cast_local::<JString>(v)?;
+        Ok(Some(js.try_to_string(env)?))
+    })
+    .ok()
+    .flatten()
+}
+
+fn clipboard_manager<'a>(env: &mut jni::Env<'a>, app: &AndroidApp) -> jni::errors::Result<jni::objects::JObject<'a>> {
+    use jni::objects::{JObject, JString, JValue};
+    use std::mem::ManuallyDrop;
+    let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
+    let name = JString::from_str(env, "clipboard")?;
+    env.call_method(
+        &*activity,
+        jni::jni_str!("getSystemService"),
+        jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+        &[JValue::Object(&name)],
+    )?
+    .l()
+}
+
+/// Texte du presse-papiers (`ClipData.Item.coerceToText`).
+fn clipboard_get(app: &AndroidApp) -> Option<String> {
+    use jni::objects::{JObject, JString, JValue};
+    use std::mem::ManuallyDrop;
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+        let cm = clipboard_manager(env, app)?;
+        if cm.is_null() {
+            return Ok(None);
+        }
+        let clip = env.call_method(&cm, jni::jni_str!("getPrimaryClip"), jni::jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
+        if clip.is_null() || env.call_method(&clip, jni::jni_str!("getItemCount"), jni::jni_sig!("()I"), &[])?.i()? < 1 {
+            return Ok(None);
+        }
+        let item = env
+            .call_method(&clip, jni::jni_str!("getItemAt"), jni::jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?
+            .l()?;
+        let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
+        let cs = env
+            .call_method(
+                &item,
+                jni::jni_str!("coerceToText"),
+                jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/CharSequence;"),
+                &[JValue::Object(&activity)],
+            )?
+            .l()?;
+        if cs.is_null() {
+            return Ok(None);
+        }
+        let s = env.call_method(&cs, jni::jni_str!("toString"), jni::jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        let js = env.cast_local::<JString>(s)?;
+        Ok(Some(js.try_to_string(env)?))
+    })
+    .map_err(|e| log::warn!("presse-papiers (lecture) : {e}"))
+    .ok()
+    .flatten()
+}
+
+fn clipboard_set(app: &AndroidApp, text: &str) -> Option<()> {
+    use jni::objects::{JString, JValue};
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let cm = clipboard_manager(env, app)?;
+        let label = JString::from_str(env, "Lazarus")?;
+        let txt = JString::from_str(env, text)?;
+        let clip = env
+            .call_static_method(
+                jni::jni_str!("android/content/ClipData"),
+                jni::jni_str!("newPlainText"),
+                jni::jni_sig!("(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"),
+                &[JValue::Object(&label), JValue::Object(&txt)],
+            )?
+            .l()?;
+        env.call_method(&cm, jni::jni_str!("setPrimaryClip"), jni::jni_sig!("(Landroid/content/ClipData;)V"), &[JValue::Object(&clip)])?;
+        Ok(())
+    })
+    .map_err(|e| log::warn!("presse-papiers (écriture) : {e}"))
+    .ok()
+}

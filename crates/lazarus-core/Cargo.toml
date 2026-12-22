@@ -1,0 +1,20 @@
+[package]
+name = "lazarus-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Lazarus : modèle, base locale et contrat des connecteurs, sans interface"
+
+[dependencies]
+reqwest.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+getrandom.workspace = true
+log.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+dirs.workspace = true

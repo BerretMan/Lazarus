@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/lazarus-core", "crates/lazarus-ui", "apps/desktop", "apps/android"]
+default-members = ["apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+lazarus-core = { path = "crates/lazarus-core" }
+lazarus-ui = { path = "crates/lazarus-ui" }
+eframe = { version = "0.35.0", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["cookies", "rustls", "form", "json"] }
+# 0.43 et pas plus : `whatsapp-rust` impose libsqlite3-sys 0.40, et un binaire n'accepte qu'un seul SQLite.
+rusqlite = { version = "0.43", features = ["bundled"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
+thiserror = "2"
+getrandom = "0.3"
+log = "0.4"
+tokio-rustls = "0.26.6"
+webpki-roots = "1.0.12"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+strip = true
+# `unwind` (Cydera : `abort`) : une panique dans un connecteur ne doit pas fermer toute l'appli.
+panic = "unwind"

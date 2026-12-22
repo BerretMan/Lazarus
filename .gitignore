@@ -1,0 +1,12 @@
+/target/
+*.apk
+*.idsig
+*.jks
+*.keystore
+.env
+.env.*
+!.env.example
+node_modules/
+.wrangler/
+.dev.vars
+*.swp
