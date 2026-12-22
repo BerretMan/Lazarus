@@ -10,7 +10,11 @@ use std::sync::Arc;
 
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
-    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("lazarus"));
+    // Le journal Android est lisible par d'autres outils : grammers y écrit parfois un message entier en avertissement.
+    let filtre = android_logger::FilterBuilder::new().parse("info,grammers=error").build();
+    android_logger::init_once(
+        android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_filter(filtre).with_tag("lazarus"),
+    );
     lazarus_core::net::crypto_init();
     std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
     if let Some(dir) = app.internal_data_path() {
