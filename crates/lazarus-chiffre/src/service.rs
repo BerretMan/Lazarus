@@ -191,7 +191,7 @@ impl Vie<'_> {
 
     async fn ordre(&self, c: Commande) -> Result<(), Stop> {
         match c {
-            Commande::Envoyer { conv, texte, local } => match self.chiffrer(&conv, Some(&texte), Some(&local)).await {
+            Commande::Envoyer { conv, texte, local, .. } => match self.chiffrer(&conv, Some(&texte), Some(&local)).await {
                 Ok(()) => self.vider().await?,
                 Err(t) => {
                     echec(&self.e, conv, local);

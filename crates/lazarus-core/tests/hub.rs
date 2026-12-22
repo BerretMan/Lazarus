@@ -23,7 +23,7 @@ fn hub() -> (Hub, Arc<Mutex<Vec<Commande>>>) {
 
 fn msg(id: &str, moi: bool, date: i64) -> Message {
     let conv = IdConv::new(Reseau::Telegram, "a");
-    Message { conv, id: id.into(), auteur: "Alix".into(), moi, texte: format!("texte {id}"), date, etat: Etat::Envoye }
+    Message { conv, id: id.into(), auteur: "Alix".into(), moi, texte: format!("texte {id}"), date, etat: Etat::Envoye, media: None }
 }
 
 #[test]
@@ -160,4 +160,62 @@ fn un_nom_connu_n_est_pas_remplace_par_celui_du_message() {
     e.emettre(Evenement::Nom { conv: id.into(), nom: "Camille".into() });
     e.emettre(Evenement::Message { msg: m("3", false, "autre pseudo"), nouveau: false });
     assert_eq!(titre(&mut h), "Camille");
+}
+
+#[test]
+fn medias_du_telechargement_a_l_oubli() {
+    let (mut h, l) = hub();
+    let e = h.emetteur(Reseau::Telegram);
+    let c = IdConv::new(Reseau::Telegram, "a");
+    let photo = |r: &str| Some(Media { genre: Genre::Image, largeur: 4, hauteur: 3, reference: r.into(), fichier: None });
+    let avec = |r: &str| Message { texte: String::new(), media: photo(r), ..msg("1", false, 10) };
+    // Un ancien message texte reçoit son média, puis une adresse plus fraîche.
+    e.emettre(Evenement::Message { msg: msg("1", false, 10), nouveau: false });
+    e.emettre(Evenement::Message { msg: avec("vieux"), nouveau: false });
+    e.emettre(Evenement::Message { msg: avec("neuf"), nouveau: false });
+    e.media_pret("a".into(), "1".into(), b"octets");
+    e.emettre(Evenement::Message { msg: avec("trop tard"), nouveau: false });
+    e.avatar("a".into(), b"un");
+    e.avatar("a".into(), b"deux");
+    e.emettre(Evenement::MediaEchec { conv: "a".into(), id: "9".into() });
+    assert_eq!(h.relever().medias_echec, [(c.clone(), "9".to_string())]);
+    let k = h.base().messages(&c, 9).unwrap().remove(0).media.unwrap();
+    assert_eq!((k.reference.as_str(), h.medias().lire(&k.fichier.clone().unwrap()).unwrap()), ("neuf", b"octets".to_vec()));
+    let avatar = h.conversations().unwrap()[0].avatar.clone().unwrap();
+    assert_eq!(h.medias().lire(&avatar).unwrap(), b"deux");
+    assert_eq!(std::fs::read_dir(h.medias().dossier().join("telegram")).unwrap().count(), 2, "l'ancienne photo est effacée");
+
+    // Envoi d'une photo sans légende ; l'écho arrivé d'abord garde le fichier local.
+    h.envoyer_media(&c, "", Some(Media { reference: String::new(), ..k.clone() })).unwrap();
+    let Some(Commande::Envoyer { local, media: Some(_), .. }) = l.lock().unwrap().last().cloned() else { panic!() };
+    assert_eq!(h.conversations().unwrap()[0].apercu, "Photo");
+    e.emettre(Evenement::Message { msg: Message { id: "2".into(), moi: true, ..avec("x") }, nouveau: false });
+    e.emettre(Evenement::Accuse { conv: "a".into(), local, distant: Some("2".into()), etat: Etat::Envoye });
+    h.relever();
+    assert_eq!(h.base().message(&c, "2").unwrap().unwrap().media.unwrap().fichier, k.fichier);
+
+    for x in ["../lazarus.db", "telegram/../../x", "telegram/", "autre/00000000000000000000000000000000"] {
+        assert!(h.medias().chemin(x).is_none(), "{x}");
+    }
+    h.deconnecter(Reseau::Telegram).unwrap();
+    assert!(!h.medias().dossier().join("telegram").exists());
+}
+
+#[test]
+fn base_d_une_ancienne_version_completee() {
+    let d = std::env::temp_dir().join(id_local().replace(':', "-"));
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("lazarus.db");
+    let c = IdConv::new(Reseau::Telegram, "a");
+    drop(Base::ouvrir(&p).unwrap());
+    let cx = rusqlite::Connection::open(&p).unwrap();
+    for (t, k) in [("messages", "m_genre"), ("messages", "m_ref"), ("conversations", "avatar")] {
+        cx.execute_batch(&format!("ALTER TABLE {t} DROP COLUMN {k}")).unwrap();
+    }
+    cx.execute_batch("INSERT INTO messages(reseau,conv,id,auteur,moi,texte,date,etat) VALUES('telegram','a','1','',1,'avant',1,2)")
+        .unwrap();
+    drop(cx);
+    let b = Base::ouvrir(&p).unwrap();
+    assert_eq!(b.messages(&c, 9).unwrap()[0].texte, "avant");
+    std::fs::remove_dir_all(d).unwrap();
 }

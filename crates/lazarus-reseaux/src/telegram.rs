@@ -207,6 +207,7 @@ fn convertir(m: &MsgTg) -> Message {
         texte: texte(m),
         date: m.date().as_millisecond(),
         etat: Etat::Envoye,
+        media: None,
     }
 }
 
@@ -240,6 +241,7 @@ impl Vie {
             non_lus: 0,
             dernier: 0,
             apercu: String::new(),
+            avatar: None,
         };
         self.e.emettre(Evenement::Conversation { conv, non_lus });
     }
@@ -268,7 +270,7 @@ impl Vie {
                         let _ = tokio::time::timeout(Duration::from_secs(5), self.client.sign_out()).await;
                         return Ok(Fin::Deconnecte);
                     }
-                    Some(Commande::Envoyer { conv, texte, local }) => match self.pair(&conv).await {
+                    Some(Commande::Envoyer { conv, texte, local, .. }) => match self.pair(&conv).await {
                         None => echec(&self.e, conv, local),
                         Some(p) => {
                             // Dans la boucle, pas en tâche : l'ordre d'envoi doit être celui de la saisie.

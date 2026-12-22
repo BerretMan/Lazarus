@@ -277,7 +277,7 @@ impl Vie {
                 c = ordres.recv() => match c {
                     None => return Err("appli fermée".into()),
                     Some(Commande::Deconnecter) => return Ok(Fin::Deconnecte),
-                    Some(Commande::Envoyer { conv, texte, local }) => self.envoyer(conv, texte, local).await,
+                    Some(Commande::Envoyer { conv, texte, local, .. }) => self.envoyer(conv, texte, local).await,
                     Some(Commande::MarquerLu { conv }) => self.marquer_lu(&conv).await,
                     Some(Commande::ChargerHistorique { conv }) if chiffres(&conv) => {
                         match self.api.appel(Method::GET, &format!("direct_v2/threads/{conv}/?limit=20"), None).await {
@@ -366,7 +366,15 @@ impl Vie {
         };
         let non_lu = texte(&f["read_state"]).parse::<i64>().unwrap_or(0) > 0;
         let etait = if non_lu { !self.non_lus.insert(conv.clone()) } else { self.non_lus.remove(&conv) };
-        let c = Conversation { cle: IdConv::new(Reseau::Instagram, &*conv), titre, groupe, non_lus: 0, dernier: 0, apercu: String::new() };
+        let c = Conversation {
+            cle: IdConv::new(Reseau::Instagram, &*conv),
+            titre,
+            groupe,
+            non_lus: 0,
+            dernier: 0,
+            apercu: String::new(),
+            avatar: None,
+        };
         // Instagram dit « non lu » sans nombre : 1 à la connexion, puis Lazarus compte lui-même.
         let compteur = (histoire && !etait).then_some(u32::from(non_lu));
         self.e.emettre(Evenement::Conversation { conv: c, non_lus: compteur });
@@ -399,6 +407,7 @@ impl Vie {
                 texte: t,
                 date: date(&i["timestamp"]),
                 etat: Etat::Envoye,
+                media: None,
             };
             self.e.emettre(Evenement::Message { msg, nouveau: !histoire && !de_moi });
         }

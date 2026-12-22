@@ -1,5 +1,6 @@
 //! Contrat entre l'appli et un réseau. L'interface ne connaît que ces types.
-use crate::modele::{Conversation, Etat, Message, Reseau};
+use crate::medias::Medias;
+use crate::modele::{Conversation, Etat, Media, Message, Reseau};
 use std::sync::{Arc, mpsc};
 
 /// Ordre donné à un connecteur. Jamais bloquant : la réponse arrive sous forme d'`Evenement`.
@@ -11,9 +12,24 @@ pub enum Commande {
     Repondre(String),
     Envoyer {
         conv: String,
+        /// Légende si `media` est présent ; peut alors être vide.
         texte: String,
         local: String,
+        /// Déjà sur le disque : `fichier` est toujours rempli.
+        media: Option<Media>,
     },
+    /// Télécharge le média d'un message ; réponse : `MediaPret` ou `MediaEchec`.
+    ChargerMedia {
+        conv: String,
+        id: String,
+        media: Media,
+    },
+    /// La conversation est visible et sa photo de profil inconnue ; réponse : `Avatar`.
+    ChargerAvatar {
+        conv: String,
+    },
+    /// Lazarus : change ma photo de profil (nom donné par `Medias::ranger`), `None` la retire.
+    MaPhoto(Option<String>),
     MarquerLu {
         conv: String,
     },
@@ -39,6 +55,9 @@ impl std::fmt::Debug for Commande {
             Commande::Connecter => "Connecter",
             Commande::Repondre(_) => "Repondre(…)",
             Commande::Envoyer { .. } => "Envoyer(…)",
+            Commande::ChargerMedia { .. } => "ChargerMedia(…)",
+            Commande::ChargerAvatar { .. } => "ChargerAvatar",
+            Commande::MaPhoto(_) => "MaPhoto",
             Commande::MarquerLu { .. } => "MarquerLu",
             Commande::ChargerHistorique { .. } => "ChargerHistorique",
             Commande::AjouterContact(_) => "AjouterContact(…)",
@@ -118,6 +137,21 @@ pub enum Evenement {
         distant: Option<String>,
         etat: Etat,
     },
+    /// Média téléchargé et rangé.
+    MediaPret {
+        conv: String,
+        id: String,
+        fichier: String,
+    },
+    MediaEchec {
+        conv: String,
+        id: String,
+    },
+    /// Photo de profil rangée ; `None` : la personne n'en a pas.
+    Avatar {
+        conv: String,
+        fichier: Option<String>,
+    },
     /// Lu ailleurs (téléphone officiel…).
     LuAilleurs {
         conv: String,
@@ -141,12 +175,45 @@ pub trait Connecteur: Send {
 pub struct Emetteur {
     pub reseau: Reseau,
     tx: mpsc::Sender<(Reseau, Evenement)>,
+    medias: Arc<Medias>,
     reveil: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Emetteur {
+    /// Médias dans un dossier jetable : pour les tests. L'appli passe par `Hub::emetteur`.
     pub fn new(reseau: Reseau, tx: mpsc::Sender<(Reseau, Evenement)>, reveil: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { reseau, tx, reveil }
+        Self::avec_medias(reseau, tx, Arc::new(Medias::provisoire()), reveil)
+    }
+
+    pub fn avec_medias(
+        reseau: Reseau,
+        tx: mpsc::Sender<(Reseau, Evenement)>,
+        medias: Arc<Medias>,
+        reveil: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self { reseau, tx, medias, reveil }
+    }
+
+    pub fn medias(&self) -> &Arc<Medias> {
+        &self.medias
+    }
+
+    /// Range un média téléchargé et l'annonce.
+    pub fn media_pret(&self, conv: String, id: String, octets: &[u8]) {
+        self.emettre(match self.medias.ranger(self.reseau, octets) {
+            Ok(fichier) => Evenement::MediaPret { conv, id, fichier },
+            Err(e) => {
+                log::warn!("{} : média : {e}", self.reseau.cle());
+                Evenement::MediaEchec { conv, id }
+            }
+        });
+    }
+
+    /// Range une photo de profil et l'annonce.
+    pub fn avatar(&self, conv: String, octets: &[u8]) {
+        if let Ok(f) = self.medias.ranger(self.reseau, octets) {
+            self.emettre(Evenement::Avatar { conv, fichier: Some(f) });
+        }
     }
 
     pub fn emettre(&self, e: Evenement) {

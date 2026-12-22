@@ -4,6 +4,7 @@ pub mod connecteur;
 pub mod demo;
 pub mod dossiers;
 pub mod hub;
+pub mod medias;
 pub mod modele;
 pub mod net;
 pub mod pilote;

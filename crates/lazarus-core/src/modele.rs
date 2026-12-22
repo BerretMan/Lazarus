@@ -63,6 +63,8 @@ pub struct Conversation {
     /// Date du dernier message (ms depuis 1970), 0 si aucun.
     pub dernier: i64,
     pub apercu: String,
+    /// Photo de profil : nom donné par `Medias::ranger`. Rempli par la base ; un connecteur passe par `Evenement::Avatar`.
+    pub avatar: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,6 +86,47 @@ impl Etat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Genre {
+    Image = 1,
+    /// Animation muette en boucle : vrai GIF, WebP animé, ou petit MP4 (WhatsApp, Telegram).
+    Gif = 2,
+    /// Affichée comme une vignette « vidéo », sans lecture.
+    Video = 3,
+}
+
+impl Genre {
+    pub fn depuis(n: i64) -> Option<Self> {
+        match n {
+            1 => Some(Genre::Image),
+            2 => Some(Genre::Gif),
+            3 => Some(Genre::Video),
+            _ => None,
+        }
+    }
+
+    pub fn nom(self) -> &'static str {
+        match self {
+            Genre::Image => "Photo",
+            Genre::Gif => "GIF",
+            Genre::Video => "Vidéo",
+        }
+    }
+}
+
+/// Média joint à un message. Le texte du message est alors sa légende, vide s'il n'y en a pas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    pub genre: Genre,
+    /// Taille en pixels, 0 si inconnue : elle réserve la place avant le téléchargement.
+    pub largeur: u32,
+    pub hauteur: u32,
+    /// De quoi le retélécharger. Opaque : seul le connecteur qui l'a écrit la relit. Peut contenir une clé.
+    pub reference: String,
+    /// Nom donné par `Medias::ranger` ; `None` tant qu'il n'est pas sur le disque.
+    pub fichier: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     pub conv: IdConv,
@@ -94,6 +137,7 @@ pub struct Message {
     pub texte: String,
     pub date: i64,
     pub etat: Etat,
+    pub media: Option<Media>,
 }
 
 pub fn maintenant() -> i64 {

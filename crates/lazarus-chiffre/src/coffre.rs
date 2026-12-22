@@ -456,6 +456,7 @@ impl Coffre {
                 texte,
                 date: c.date.clamp(0, maintenant()), // une horloge en avance ne doit pas rester en bas du fil
                 etat: Etat::Envoye,
+                media: None,
             };
             if base::enregistrer_message(&tx, &msg, true)? && avant.is_some() {
                 recu = Recu::Message(msg);
@@ -516,7 +517,7 @@ fn ranger(cx: &Connection, id: &str, t: &Ticket, e: EtatContact) -> Res<()> {
 
 fn ouvrir_conversation(cx: &Connection, id: &str, nom: &str, apercu: &str, non_lus: Option<u32>) -> Res<()> {
     let cle = IdConv::new(Reseau::Lazarus, id);
-    let c = Conversation { cle, titre: nom.into(), groupe: false, non_lus: 0, dernier: maintenant(), apercu: apercu.into() };
+    let c = Conversation { cle, titre: nom.into(), groupe: false, non_lus: 0, dernier: maintenant(), apercu: apercu.into(), avatar: None };
     Ok(base::enregistrer_conversation(cx, &c, non_lus)?)
 }
 

@@ -1,7 +1,8 @@
 //! Relie les connecteurs à la base : seul point d'entrée de l'interface.
 use crate::base::{self, Base, Res};
 use crate::connecteur::{Commande, Connecteur, Emetteur, EtatConnexion, Evenement};
-use crate::modele::{Conversation, Etat, IdConv, Message, Reseau, id_local, maintenant};
+use crate::medias::Medias;
+use crate::modele::{Conversation, Etat, IdConv, Media, Message, Reseau, id_local, maintenant};
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 
@@ -15,6 +16,10 @@ pub struct Releve {
     /// Messages arrivés en direct, à notifier.
     pub nouveaux: Vec<Message>,
     pub avis: Vec<(Reseau, String)>,
+    /// Médias que le connecteur n'a pas pu télécharger.
+    pub medias_echec: Vec<(IdConv, String)>,
+    /// Réseaux dont l'état de connexion a changé.
+    pub etats: Vec<Reseau>,
 }
 
 pub struct Hub {
@@ -35,7 +40,11 @@ impl Hub {
     }
 
     pub fn emetteur(&self, r: Reseau) -> Emetteur {
-        Emetteur::new(r, self.tx.clone(), self.reveil.clone())
+        Emetteur::avec_medias(r, self.tx.clone(), self.base.medias.clone(), self.reveil.clone())
+    }
+
+    pub fn medias(&self) -> &Arc<Medias> {
+        &self.base.medias
     }
 
     pub fn ajouter(&mut self, c: Box<dyn Connecteur>) {
@@ -66,8 +75,14 @@ impl Hub {
 
     /// Enregistre le message avant de l'envoyer : il reste visible même si l'appli s'arrête aussitôt.
     pub fn envoyer(&self, conv: &IdConv, texte: &str) -> Res<()> {
+        self.envoyer_media(conv, texte, None)
+    }
+
+    /// `media.fichier` doit déjà être rangé (`medias().ranger`).
+    pub fn envoyer_media(&self, conv: &IdConv, texte: &str, media: Option<Media>) -> Res<()> {
         let texte = texte.trim();
-        if texte.is_empty() || !self.connecteurs.contains_key(&conv.reseau) {
+        let media = media.filter(|m| m.fichier.is_some());
+        if (texte.is_empty() && media.is_none()) || !self.connecteurs.contains_key(&conv.reseau) {
             return Ok(());
         }
         let m = Message {
@@ -78,9 +93,10 @@ impl Hub {
             texte: texte.into(),
             date: maintenant(),
             etat: Etat::EnCours,
+            media,
         };
         base::enregistrer_message(&self.base.cx, &m, false)?;
-        self.commander(conv.reseau, Commande::Envoyer { conv: m.conv.id, texte: m.texte, local: m.id });
+        self.commander(conv.reseau, Commande::Envoyer { conv: m.conv.id, texte: m.texte, local: m.id, media: m.media });
         Ok(())
     }
 
@@ -88,7 +104,7 @@ impl Hub {
     pub fn renvoyer(&self, conv: &IdConv, id: &str) -> Res<()> {
         let Some(m) = self.base.message(conv, id)?.filter(|m| m.moi && m.etat == Etat::Echec) else { return Ok(()) };
         self.base.supprimer_message(conv, id)?;
-        self.envoyer(conv, &m.texte)
+        self.envoyer_media(conv, &m.texte, m.media)
     }
 
     pub fn ouvrir(&self, conv: &IdConv) -> Res<()> {
@@ -145,6 +161,7 @@ impl Hub {
                     b.oublier_reseau(r)?;
                 }
                 self.etats.insert(r, s);
+                rel.etats.push(r);
             }
             Evenement::Conversation { mut conv, non_lus } => {
                 conv.cle.reseau = r;
@@ -163,6 +180,13 @@ impl Hub {
             Evenement::Ouvrir { conv } => rel.ouvrir = Some(cle(conv)),
             Evenement::Accuse { conv, local, distant, etat } => {
                 b.accuser(&cle(conv), &local, distant.as_deref(), etat)?;
+            }
+            Evenement::MediaPret { conv, id, fichier } => b.media_pret(&cle(conv), &id, &fichier)?,
+            Evenement::MediaEchec { conv, id } => rel.medias_echec.push((cle(conv), id)),
+            Evenement::Avatar { conv, fichier } => {
+                if let Some(ancien) = b.changer_avatar(&cle(conv), fichier.as_deref())? {
+                    b.medias.supprimer(&ancien);
+                }
             }
             Evenement::Nom { conv, nom } => b.nommer(&cle(conv), &nom)?,
             Evenement::LuAilleurs { conv } => b.marquer_lu(&cle(conv))?,

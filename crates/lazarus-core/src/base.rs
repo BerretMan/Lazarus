@@ -1,7 +1,9 @@
 //! Base locale SQLite. Toutes les écritures sont idempotentes : rejouer un événement ne change rien.
-use crate::modele::{Conversation, Etat, IdConv, Message, Reseau};
+use crate::medias::Medias;
+use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub type Res<T> = rusqlite::Result<T>;
@@ -20,6 +22,30 @@ CREATE TABLE IF NOT EXISTS contacts(
   relais TEXT NOT NULL DEFAULT '', boite TEXT NOT NULL DEFAULT '', depot TEXT NOT NULL DEFAULT '', vu INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS reglages(cle TEXT PRIMARY KEY, valeur TEXT NOT NULL) WITHOUT ROWID;
 ";
+
+/// Colonnes ajoutées après la première version : une base existante les reçoit à l'ouverture.
+const AJOUTS: [(&str, &str, &str); 6] = [
+    ("messages", "m_genre", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "m_large", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "m_haut", "INTEGER NOT NULL DEFAULT 0"),
+    ("messages", "m_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "m_fichier", "TEXT NOT NULL DEFAULT ''"),
+    ("conversations", "avatar", "TEXT NOT NULL DEFAULT ''"),
+];
+
+const COLONNES: &str = "id,auteur,moi,texte,date,etat,m_genre,m_large,m_haut,m_ref,m_fichier";
+
+fn preparer(cx: &Connection) -> Res<()> {
+    cx.execute_batch(SCHEMA)?;
+    // Verrou d'écriture : deux connexions peuvent s'ouvrir en même temps.
+    cx.execute_batch("BEGIN IMMEDIATE")?;
+    let r = AJOUTS.iter().try_for_each(|(table, col, def)| {
+        let la: i64 = cx.query_row("SELECT count(*) FROM pragma_table_info(?1) WHERE name=?2", [table, col], |r| r.get(0))?;
+        if la == 0 { cx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}")) } else { Ok(()) }
+    });
+    cx.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    r
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EtatContact {
@@ -51,6 +77,7 @@ pub struct Contact {
 
 pub struct Base {
     pub cx: Connection,
+    pub medias: Arc<Medias>,
 }
 
 /// Ouvre une connexion réglée comme il faut (plusieurs connexions sur le même fichier sont permises).
@@ -62,25 +89,25 @@ pub fn ouvrir_connexion(p: &Path) -> Res<Connection> {
     // FULL : un état de chiffrement confirmé ne doit pas disparaître après une coupure de courant.
     cx.pragma_update(None, "synchronous", "FULL")?;
     cx.pragma_update(None, "secure_delete", "ON")?;
-    cx.execute_batch(SCHEMA)?;
+    preparer(&cx)?;
     Ok(cx)
 }
 
 impl Base {
     pub fn ouvrir(p: &Path) -> Res<Self> {
-        Ok(Self { cx: ouvrir_connexion(p)? })
+        Ok(Self { cx: ouvrir_connexion(p)?, medias: Arc::new(Medias::new(p.with_file_name("medias"))) })
     }
 
     pub fn memoire() -> Res<Self> {
         let cx = Connection::open_in_memory()?;
-        cx.execute_batch(SCHEMA)?;
-        Ok(Self { cx })
+        preparer(&cx)?;
+        Ok(Self { cx, medias: Arc::new(Medias::provisoire()) })
     }
 
     pub fn conversations(&self) -> Res<Vec<Conversation>> {
-        let mut s = self
-            .cx
-            .prepare_cached("SELECT reseau,id,titre,groupe,non_lus,dernier,apercu FROM conversations ORDER BY dernier DESC, titre")?;
+        let mut s = self.cx.prepare_cached(
+            "SELECT reseau,id,titre,groupe,non_lus,dernier,apercu,avatar FROM conversations ORDER BY dernier DESC, titre",
+        )?;
         let l = s.query_map([], |r| {
             let Some(reseau) = Reseau::depuis_cle(&r.get::<_, String>(0)?) else { return Ok(None) };
             Ok(Some(Conversation {
@@ -90,6 +117,7 @@ impl Base {
                 non_lus: r.get(4)?,
                 dernier: r.get(5)?,
                 apercu: r.get(6)?,
+                avatar: Some(r.get::<_, String>(7)?).filter(|a| !a.is_empty()),
             }))
         })?;
         l.filter_map(Res::transpose).collect()
@@ -97,9 +125,9 @@ impl Base {
 
     /// Les `max` derniers messages, du plus ancien au plus récent.
     pub fn messages(&self, c: &IdConv, max: u32) -> Res<Vec<Message>> {
-        let mut s = self.cx.prepare_cached(
-            "SELECT id,auteur,moi,texte,date,etat FROM messages WHERE reseau=?1 AND conv=?2 ORDER BY date DESC, id DESC LIMIT ?3",
-        )?;
+        let mut s = self
+            .cx
+            .prepare_cached(&format!("SELECT {COLONNES} FROM messages WHERE reseau=?1 AND conv=?2 ORDER BY date DESC, id DESC LIMIT ?3"))?;
         let mut l = s.query_map(params![c.reseau.cle(), c.id, max], |r| lire_message(c, r))?.collect::<Res<Vec<_>>>()?;
         l.reverse();
         Ok(l)
@@ -131,8 +159,8 @@ impl Base {
     }
 
     pub fn message(&self, c: &IdConv, id: &str) -> Res<Option<Message>> {
-        let sql = "SELECT id,auteur,moi,texte,date,etat FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3";
-        self.cx.query_row(sql, params![c.reseau.cle(), c.id, id], |r| lire_message(c, r)).optional()
+        let sql = format!("SELECT {COLONNES} FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3");
+        self.cx.query_row(&sql, params![c.reseau.cle(), c.id, id], |r| lire_message(c, r)).optional()
     }
 
     pub fn supprimer_message(&self, c: &IdConv, id: &str) -> Res<()> {
@@ -149,6 +177,12 @@ impl Base {
                 let n =
                     tx.execute("UPDATE OR IGNORE messages SET id=?4 WHERE reseau=?1 AND conv=?2 AND id=?3", params![r, c.id, local, d])?;
                 if n == 0 {
+                    // Le fichier que je viens d'envoyer évite de le retélécharger.
+                    tx.execute(
+                        "UPDATE messages SET m_fichier=(SELECT m_fichier FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3)
+                         WHERE reseau=?1 AND conv=?2 AND id=?4 AND m_fichier=''",
+                        params![r, c.id, local, d],
+                    )?;
                     tx.execute("DELETE FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3", params![r, c.id, local])?;
                 }
                 d
@@ -161,6 +195,21 @@ impl Base {
             params![r, c.id, id, etat as i64],
         )
         .map(drop)
+    }
+
+    pub fn media_pret(&self, c: &IdConv, id: &str, fichier: &str) -> Res<()> {
+        let sql = "UPDATE messages SET m_fichier=?4 WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_genre<>0";
+        self.cx.execute(sql, params![c.reseau.cle(), c.id, id, fichier]).map(drop)
+    }
+
+    /// Remplace la photo de profil ; renvoie l'ancien fichier, devenu inutile.
+    pub fn changer_avatar(&self, c: &IdConv, fichier: Option<&str>) -> Res<Option<String>> {
+        let cle = params![c.reseau.cle(), c.id];
+        let avant: Option<String> =
+            self.cx.query_row("SELECT avatar FROM conversations WHERE reseau=?1 AND id=?2", cle, |r| r.get(0)).optional()?;
+        let f = fichier.unwrap_or_default();
+        self.cx.execute("UPDATE conversations SET avatar=?3 WHERE reseau=?1 AND id=?2", params![c.reseau.cle(), c.id, f])?;
+        Ok(avant.filter(|a| !a.is_empty() && a != f))
     }
 
     pub fn nommer(&self, c: &IdConv, nom: &str) -> Res<()> {
@@ -197,6 +246,7 @@ impl Base {
         if r == Reseau::Lazarus {
             self.cx.execute("DELETE FROM contacts", [])?;
         }
+        self.medias.oublier(r);
         self.cx.execute_batch("RELEASE oubli")
     }
 
@@ -218,6 +268,16 @@ fn lire_message(c: &IdConv, r: &Row<'_>) -> Res<Message> {
         texte: r.get(3)?,
         date: r.get(4)?,
         etat: Etat::depuis(r.get(5)?),
+        media: match Genre::depuis(r.get(6)?) {
+            Some(genre) => Some(Media {
+                genre,
+                largeur: r.get(7)?,
+                hauteur: r.get(8)?,
+                reference: r.get(9)?,
+                fichier: Some(r.get::<_, String>(10)?).filter(|f| !f.is_empty()),
+            }),
+            None => None,
+        },
     })
 }
 
@@ -239,10 +299,22 @@ pub fn enregistrer_conversation(cx: &Connection, c: &Conversation, non_lus: Opti
 /// Prend une `Connection` : le module de chiffrement l'appelle dans sa propre transaction.
 pub fn enregistrer_message(cx: &Connection, m: &Message, compter: bool) -> Res<bool> {
     let r = m.conv.reseau.cle();
+    let k = m.media.as_ref();
+    let (genre, large, haut) = k.map_or((0, 0, 0), |k| (k.genre as i64, k.largeur, k.hauteur));
+    let (reference, fichier) = k.map_or(("", ""), |k| (k.reference.as_str(), k.fichier.as_deref().unwrap_or_default()));
     let nouveau = cx.execute(
-        "INSERT OR IGNORE INTO messages(reseau,conv,id,auteur,moi,texte,date,etat) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![r, m.conv.id, m.id, m.auteur, m.moi, m.texte, m.date, m.etat as i64],
+        "INSERT OR IGNORE INTO messages(reseau,conv,id,auteur,moi,texte,date,etat,m_genre,m_large,m_haut,m_ref,m_fichier)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![r, m.conv.id, m.id, m.auteur, m.moi, m.texte, m.date, m.etat as i64, genre, large, haut, reference, fichier],
     )? > 0;
+    // Message déjà connu : on rafraîchit de quoi télécharger son média, une adresse finit par expirer.
+    if !nouveau && k.is_some() {
+        cx.execute(
+            "UPDATE messages SET texte=?4,m_genre=?5,m_large=?6,m_haut=?7,m_ref=?8
+             WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_fichier='' AND ?8<>''",
+            params![r, m.conv.id, m.id, m.texte, genre, large, haut, reference],
+        )?;
+    }
     if nouveau {
         cx.execute(
             "INSERT OR IGNORE INTO conversations(reseau,id,titre) VALUES(?1,?2,?3)",
@@ -258,7 +330,7 @@ pub fn enregistrer_message(cx: &Connection, m: &Message, compter: bool) -> Res<b
         cx.execute(
             "UPDATE conversations SET apercu=CASE WHEN ?3>=dernier THEN ?4 ELSE apercu END, dernier=max(dernier,?3), non_lus=non_lus+?5
              WHERE reseau=?1 AND id=?2",
-            params![r, m.conv.id, m.date, apercu(&m.texte), u32::from(compter && !m.moi)],
+            params![r, m.conv.id, m.date, apercu_message(&m.texte, k.map(|k| k.genre)), u32::from(compter && !m.moi)],
         )?;
     }
     Ok(nouveau)
@@ -273,13 +345,26 @@ fn titre_provisoire(c: &IdConv) -> String {
 }
 
 fn rafraichir(cx: &Connection, c: &IdConv) -> Res<()> {
-    let sql = "SELECT texte,date FROM messages WHERE reseau=?1 AND conv=?2 ORDER BY date DESC, id DESC LIMIT 1";
-    let d: Option<(String, i64)> = cx.query_row(sql, params![c.reseau.cle(), c.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-    let (t, d) = d.unwrap_or_default();
-    cx.execute("UPDATE conversations SET apercu=?3, dernier=?4 WHERE reseau=?1 AND id=?2", params![c.reseau.cle(), c.id, apercu(&t), d])
-        .map(drop)
+    let sql = "SELECT texte,date,m_genre FROM messages WHERE reseau=?1 AND conv=?2 ORDER BY date DESC, id DESC LIMIT 1";
+    let d: Option<(String, i64, i64)> =
+        cx.query_row(sql, params![c.reseau.cle(), c.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let (t, d, g) = d.unwrap_or_default();
+    cx.execute(
+        "UPDATE conversations SET apercu=?3, dernier=?4 WHERE reseau=?1 AND id=?2",
+        params![c.reseau.cle(), c.id, apercu_message(&t, Genre::depuis(g)), d],
+    )
+    .map(drop)
 }
 
 pub fn apercu(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+}
+
+/// « Photo », ou « Photo : légende ».
+fn apercu_message(t: &str, g: Option<Genre>) -> String {
+    match (g, apercu(t)) {
+        (None, t) => t,
+        (Some(g), t) if t.is_empty() => g.nom().into(),
+        (Some(g), t) => format!("{} : {t}", g.nom()),
+    }
 }

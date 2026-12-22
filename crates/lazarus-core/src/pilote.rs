@@ -179,7 +179,7 @@ mod tests {
             l
         };
         // Hors connexion, un envoi échoue tout de suite au lieu de se perdre.
-        p.commander(Commande::Envoyer { conv: "a".into(), texte: "t".into(), local: "l".into() });
+        p.commander(Commande::Envoyer { conv: "a".into(), texte: "t".into(), local: "l".into(), media: None });
         assert!(matches!(&etats(1).await[0], Evenement::Accuse { etat: Etat::Echec, .. }));
         p.commander(Commande::Connecter);
         let l = etats(6).await;

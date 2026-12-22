@@ -239,6 +239,7 @@ impl Vie {
             non_lus: 0,
             dernier: 0,
             apercu: String::new(),
+            avatar: None,
         };
         self.e.emettre(Evenement::Conversation { conv, non_lus });
     }
@@ -267,7 +268,7 @@ impl Vie {
                         let _ = tokio::time::timeout(Duration::from_secs(10), self.client.logout()).await;
                         return Ok(Fin::Deconnecte);
                     }
-                    Some(Commande::Envoyer { conv, texte, local }) => self.envoyer(conv, texte, local).await,
+                    Some(Commande::Envoyer { conv, texte, local, .. }) => self.envoyer(conv, texte, local).await,
                     Some(Commande::MarquerLu { conv }) => self.marquer_lu(&conv),
                     // L'historique arrive de lui-même après l'appairage.
                     Some(_) => {}
@@ -428,6 +429,7 @@ impl Vie {
                 texte,
                 date: m.info.timestamp.as_millis(),
                 etat: Etat::Envoye,
+                media: None,
             },
             nouveau: !s.is_from_me,
         });
@@ -455,7 +457,7 @@ impl Vie {
             };
             let etat = if moi && lu { Etat::Lu } else { Etat::Envoye };
             let conv = IdConv::new(Reseau::WhatsApp, conv.clone());
-            self.e.emettre(Evenement::Message { msg: Message { conv, id, auteur, moi, texte, date, etat }, nouveau: false });
+            self.e.emettre(Evenement::Message { msg: Message { conv, id, auteur, moi, texte, date, etat, media: None }, nouveau: false });
         }
     }
 }
