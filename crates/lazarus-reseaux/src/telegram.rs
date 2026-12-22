@@ -1,7 +1,6 @@
 //! Telegram par MTProto (`grammers`), API ouverte aux clients tiers.
 use grammers_client::client::UpdateStream;
-use grammers_client::media::Media;
-use grammers_client::message::Message as MsgTg;
+use grammers_client::message::{InputMessage, Message as MsgTg};
 use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_client::{Client, SignInError, tl};
@@ -9,8 +8,9 @@ use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
 use grammers_session::types::{ChannelState, DcOption, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState};
 use grammers_session::{BoxFuture, Session as SessionTg, SessionData};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
-use lazarus_core::modele::{Conversation, Etat, IdConv, Message, Reseau};
-use lazarus_core::pilote::{Fin, Ordres, Session, demander, echec};
+use lazarus_core::modele::{Conversation, Etat, IdConv, Media, Message, Reseau};
+use lazarus_core::pilote::{Fin, Ordres, Session, demander};
+use medias::{Fichier, Jointe};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
@@ -18,9 +18,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::sync::{Semaphore, mpsc};
+
+mod medias;
 
 const MAX_DIALOGUES: usize = 100;
 const MAX_HISTORIQUE: usize = 60;
+const TELECHARGEMENTS: usize = 3;
+/// Une petite photo de profil pèse une dizaine de kilo-octets.
+const MAX_AVATAR: usize = 1024 * 1024;
+/// Entre deux photos de profil : la liste en demande beaucoup d'un coup.
+const PAUSE_AVATAR: Duration = Duration::from_millis(300);
 
 pub struct Telegram {
     fichier: PathBuf,
@@ -78,10 +86,18 @@ impl Session for Telegram {
             }
             let moi = client.get_me().await.map_err(lisible)?;
             let flux = client.stream_updates(updates, UpdatesConfiguration { catch_up: true }).await.map_err(|x| x.to_string())?;
-            let mut v = Vie { client: client.clone(), e: e.clone(), session: session.clone(), pairs: HashMap::new() };
+            let (avatars, file) = mpsc::unbounded_channel();
+            let mut v = Vie {
+                client: client.clone(),
+                e: e.clone(),
+                session: session.clone(),
+                pairs: HashMap::new(),
+                photos: HashMap::new(),
+                avatars,
+            };
             v.dialogues().await.map_err(lisible)?;
             e.etat(EtatConnexion::Connecte { compte: moi.full_name() });
-            v.boucle(flux, &mut ordres).await
+            v.boucle(flux, &mut ordres, file).await
         }
         .await;
         handle.quit();
@@ -101,6 +117,8 @@ fn lisible(x: InvocationError) -> String {
         InvocationError::Rpc(r) if r.name == "FLOOD_WAIT" => {
             format!("Telegram demande d'attendre {} s.", r.value.unwrap_or_default())
         }
+        InvocationError::Rpc(r) if r.name == "MEDIA_CAPTION_TOO_LONG" => "Légende trop longue pour Telegram.".into(),
+        InvocationError::Rpc(r) if r.name.starts_with("PHOTO_") || r.name.starts_with("IMAGE_") => "Image refusée par Telegram.".into(),
         _ => x.to_string(),
     }
 }
@@ -154,6 +172,54 @@ struct Vie {
     e: Emetteur,
     session: Arc<SessionFichier>,
     pairs: HashMap<String, PeerRef>,
+    /// Photo de profil actuelle de chaque conversation vue ; `None` : elle n'en a pas.
+    photos: HashMap<String, Option<Portrait>>,
+    avatars: mpsc::UnboundedSender<VoirAvatar>,
+}
+
+/// Identifiant de la photo et centre de données qui la garde.
+type Portrait = (i64, i32);
+
+struct VoirAvatar {
+    conv: String,
+    pair: PeerRef,
+    /// `None` : inconnue, à demander.
+    photo: Option<Option<Portrait>>,
+    /// Photo changée, et non demande de l'interface.
+    auto: bool,
+}
+
+/// Émet `sinon` s'il disparaît avant `fini` (erreur, panique, coupure) : l'interface n'attend jamais pour rien.
+struct Filet {
+    e: Emetteur,
+    sinon: Option<Evenement>,
+}
+
+impl Filet {
+    fn new(e: &Emetteur, sinon: Evenement) -> Self {
+        Self { e: e.clone(), sinon: Some(sinon) }
+    }
+
+    fn fini(mut self) {
+        self.sinon = None;
+    }
+}
+
+impl Drop for Filet {
+    fn drop(&mut self) {
+        if let Some(x) = self.sinon.take() {
+            self.e.emettre(x);
+        }
+    }
+}
+
+struct Envoi {
+    conv: String,
+    local: String,
+    pair: PeerRef,
+    texte: String,
+    media: Option<Media>,
+    filet: Filet,
 }
 
 fn cle(p: PeerId) -> String {
@@ -174,40 +240,127 @@ fn nom(p: &Peer) -> String {
     }
 }
 
-fn texte(m: &MsgTg) -> String {
-    let etiquette = match m.media() {
-        None | Some(Media::WebPage(_)) => None,
-        Some(Media::Photo(_)) => Some("[photo]"),
-        Some(Media::Sticker(_)) => Some("[autocollant]"),
-        Some(Media::Contact(_)) => Some("[contact]"),
-        Some(Media::Poll(_)) => Some("[sondage]"),
-        Some(Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_)) => Some("[position]"),
-        Some(Media::Document(d)) => Some(match d.mime_type().unwrap_or_default() {
-            "audio/ogg" => "[vocal]",
-            t if t.starts_with("audio/") => "[audio]",
-            t if t.starts_with("video/") => "[vidéo]",
-            _ => "[fichier]",
-        }),
-        Some(_) => Some("[pièce jointe]"),
-    };
-    match (etiquette, m.text()) {
-        (None, "") => "[message de service]".into(),
-        (None, t) => t.into(),
-        (Some(x), "") => x.into(),
-        (Some(x), t) => format!("{x} {t}"),
+/// `None` : la réponse ne dit rien de sûr (compte vu de loin, « min »).
+fn portrait(p: &Peer) -> Option<Option<Portrait>> {
+    let groupe = |x: &tl::types::ChatPhoto| (x.photo_id, x.dc_id);
+    Some(match p {
+        Peer::User(u) => match &u.raw {
+            tl::enums::User::User(x) if x.min && !x.apply_min_photo => return None,
+            _ => u.photo().map(|x| (x.photo_id, x.dc_id)),
+        },
+        Peer::Group(g) => g.photo().map(groupe),
+        Peer::Channel(c) => c.photo().map(groupe),
+        Peer::Community(c) => c.photo().map(groupe),
+    })
+}
+
+fn service(a: &tl::enums::MessageAction) -> String {
+    use tl::enums::{MessageAction as A, PhoneCallDiscardReason as Fin};
+    match a {
+        A::PhoneCall(x) => match (&x.reason, x.duration) {
+            (Some(Fin::Missed | Fin::Busy), _) => "[appel manqué]".into(),
+            (_, Some(d)) => format!("[appel, {} min {:02} s]", d.max(0) / 60, d.max(0) % 60),
+            _ => "[appel]".into(),
+        },
+        A::ChatCreate(_) | A::ChannelCreate(_) => "[groupe créé]".into(),
+        A::ChatEditTitle(x) => format!("[nouveau nom du groupe : {}]", x.title),
+        A::ChatEditPhoto(_) => "[nouvelle photo du groupe]".into(),
+        A::ChatAddUser(_) | A::ChatJoinedByLink(_) | A::ChatJoinedByRequest => "[nouveau membre]".into(),
+        A::ChatDeleteUser(_) => "[départ d'un membre]".into(),
+        A::PinMessage => "[message épinglé]".into(),
+        A::ContactSignUp => "[a rejoint Telegram]".into(),
+        _ => "[message de service]".into(),
+    }
+}
+
+/// Texte et média à montrer. Avec un média, le texte n'est que sa légende.
+fn contenu(j: Jointe, action: Option<&tl::enums::MessageAction>, texte: &str) -> (String, Option<Media>) {
+    match (j, texte) {
+        (Jointe::Media(m), t) => (t.into(), Some(m)),
+        (Jointe::Etiquette(x), "") => (x, None),
+        (Jointe::Etiquette(x), t) => (format!("{x} {t}"), None),
+        (Jointe::Rien, "") => (action.map_or_else(|| "[contenu non pris en charge]".into(), service), None),
+        (Jointe::Rien, t) => (t.into(), None),
     }
 }
 
 fn convertir(m: &MsgTg) -> Message {
+    let (texte, media) = contenu(medias::jointe(m.media().as_ref()), m.action(), m.text());
     Message {
         conv: IdConv::new(Reseau::Telegram, cle(m.peer_id())),
         id: m.id().to_string(),
         auteur: m.sender().map(nom).unwrap_or_default(),
         moi: m.outgoing(),
-        texte: texte(m),
+        texte,
         date: m.date().as_millisecond(),
         etat: Etat::Envoye,
-        media: None,
+        media,
+    }
+}
+
+/// Envoie dans l'ordre de la saisie, hors de la boucle : une grosse image ne retarde pas la réception.
+async fn envois(c: Client, e: Emetteur, mut file: mpsc::UnboundedReceiver<Envoi>) {
+    while let Some(Envoi { conv, local, pair, texte, media, filet }) = file.recv().await {
+        match expedier(&c, &e, pair, texte, media).await {
+            Ok(id) => {
+                filet.fini();
+                // 0 : parti, mais Telegram n'a pas redonné le message.
+                let distant = (id != 0).then(|| id.to_string());
+                e.emettre(Evenement::Accuse { conv, local, distant, etat: Etat::Envoye });
+            }
+            Err(t) => e.emettre(Evenement::Avis(t)),
+        }
+    }
+}
+
+async fn expedier(c: &Client, e: &Emetteur, pair: PeerRef, texte: String, media: Option<Media>) -> Result<i32, String> {
+    let muet = |_| "Telegram ne répond pas.".to_string();
+    let mut m = InputMessage::new().text(texte);
+    if let Some(k) = media {
+        let perdue = "Image introuvable, message non envoyé.";
+        let octets = e.medias().lire(k.fichier.as_deref().ok_or(perdue)?).map_err(|_| perdue)?;
+        let format = medias::format(&octets, k.genre)?;
+        // Laisse sa chance à une connexion lente (32 Kio/s), sans bloquer la file pour toujours.
+        let delai = Duration::from_secs(60 + octets.len() as u64 / (32 * 1024));
+        let mut flux = octets.as_slice();
+        let depose = tokio::time::timeout(delai, c.upload_stream(&mut flux, octets.len(), format.0.into())).await.map_err(muet)?;
+        let depose = depose.map_err(|_| "L'envoi du fichier a échoué.")?;
+        m = m.media(medias::piece(depose.raw, format, &k, octets.len()));
+    }
+    let r = tokio::time::timeout(Duration::from_secs(30), c.send_message(pair, m)).await.map_err(muet)?;
+    r.map(|m| m.id()).map_err(lisible)
+}
+
+/// Une photo de profil à la fois, avec une pause.
+async fn avatars(c: Client, e: Emetteur, s: Arc<SessionFichier>, mut file: mpsc::UnboundedReceiver<VoirAvatar>) {
+    while let Some(VoirAvatar { conv, pair, photo, auto }) = file.recv().await {
+        let photo = match photo {
+            Some(p) => p,
+            None => match c.resolve_peer(pair).await {
+                Ok(p) => portrait(&p).flatten(),
+                Err(_) => continue,
+            },
+        };
+        let id = photo.map_or(0, |p| p.0);
+        // Plusieurs messages d'affilée signalent le même changement.
+        if auto && s.photo(&conv) == Some(id) {
+            continue;
+        }
+        match photo {
+            None => {
+                s.noter_photo(&conv, 0);
+                e.emettre(Evenement::Avatar { conv, fichier: None });
+                continue; // aucune requête : pas de pause
+            }
+            Some((id, dc)) => match medias::simple(&c, &Fichier::portrait(pair, id, dc), MAX_AVATAR).await {
+                Ok(o) => {
+                    s.noter_photo(&conv, id);
+                    e.avatar(conv, &o);
+                }
+                Err(t) => log::warn!("telegram : photo de profil : {t}"),
+            },
+        }
+        tokio::time::sleep(PAUSE_AVATAR).await;
     }
 }
 
@@ -233,7 +386,7 @@ impl Vie {
         Ok(())
     }
 
-    fn conversation(&self, p: &Peer, non_lus: Option<u32>) {
+    fn conversation(&mut self, p: &Peer, non_lus: Option<u32>) {
         let conv = Conversation {
             cle: IdConv::new(Reseau::Telegram, cle(p.id())),
             titre: nom(p),
@@ -243,7 +396,16 @@ impl Vie {
             apercu: String::new(),
             avatar: None,
         };
+        let id = conv.cle.id.clone();
         self.e.emettre(Evenement::Conversation { conv, non_lus });
+        let Some(photo) = portrait(p) else { return };
+        self.photos.insert(id.clone(), photo);
+        // Déjà montrée, mais changée depuis : l'interface ne la redemandera pas.
+        if self.session.photo(&id).is_some_and(|vue| vue != photo.map_or(0, |p| p.0))
+            && let Some(&pair) = self.pairs.get(&id)
+        {
+            let _ = self.avatars.send(VoirAvatar { conv: id, pair, photo: Some(photo), auto: true });
+        }
     }
 
     async fn pair(&self, conv: &str) -> Option<PeerRef> {
@@ -254,41 +416,61 @@ impl Vie {
         self.session.peer_ref(id).await.ok().flatten()
     }
 
-    async fn boucle(&mut self, mut flux: UpdateStream, ordres: &mut Ordres) -> Result<Fin, String> {
+    async fn boucle(
+        &mut self,
+        mut flux: UpdateStream,
+        ordres: &mut Ordres,
+        file_avatars: mpsc::UnboundedReceiver<VoirAvatar>,
+    ) -> Result<Fin, String> {
         // Les ordres tournent dans leurs tâches : un historique lent ne bloque ni la réception ni un envoi.
         let mut taches = tokio::task::JoinSet::new();
+        let (envoyer, file) = mpsc::unbounded_channel();
+        taches.spawn(envois(self.client.clone(), self.e.clone(), file));
+        taches.spawn(avatars(self.client.clone(), self.e.clone(), self.session.clone(), file_avatars));
+        let places = Arc::new(Semaphore::new(TELECHARGEMENTS));
         loop {
             tokio::select! {
                 u = flux.next() => {
                     self.nouvelle(u.map_err(lisible)?);
                     flux.sync_update_state().await.map_err(|x| x.to_string())?;
                 }
-                Some(_) = taches.join_next(), if !taches.is_empty() => {}
+                Some(_) = taches.join_next(), if !taches.is_empty() => {
+                    // Une panique a emporté une file : sans elle, plus rien ne partirait. Le pilote relance tout.
+                    if envoyer.is_closed() || self.avatars.is_closed() {
+                        return Err("erreur interne du connecteur".into());
+                    }
+                }
                 c = ordres.recv() => match c {
                     None => return Err("appli fermée".into()),
                     Some(Commande::Deconnecter) => {
                         let _ = tokio::time::timeout(Duration::from_secs(5), self.client.sign_out()).await;
                         return Ok(Fin::Deconnecte);
                     }
-                    Some(Commande::Envoyer { conv, texte, local, .. }) => match self.pair(&conv).await {
-                        None => echec(&self.e, conv, local),
-                        Some(p) => {
-                            // Dans la boucle, pas en tâche : l'ordre d'envoi doit être celui de la saisie.
-                            let r = tokio::time::timeout(Duration::from_secs(30), self.client.send_message(p, texte)).await;
-                            match r {
-                                Ok(Ok(m)) => self.e.emettre(Evenement::Accuse {
-                                    conv,
-                                    local,
-                                    distant: Some(m.id().to_string()),
-                                    etat: Etat::Envoye,
-                                }),
-                                Ok(Err(x)) => {
-                                    echec(&self.e, conv, local);
-                                    self.e.emettre(Evenement::Avis(lisible(x)));
-                                }
-                                Err(_) => echec(&self.e, conv, local),
-                            }
+                    Some(Commande::Envoyer { conv, texte, local, media }) => {
+                        let sinon = Evenement::Accuse { conv: conv.clone(), local: local.clone(), distant: None, etat: Etat::Echec };
+                        let filet = Filet::new(&self.e, sinon);
+                        if let Some(pair) = self.pair(&conv).await {
+                            let _ = envoyer.send(Envoi { conv, local, pair, texte, media, filet });
                         }
+                    }
+                    Some(Commande::ChargerMedia { conv, id, media }) => {
+                        let filet = Filet::new(&self.e, Evenement::MediaEchec { conv: conv.clone(), id: id.clone() });
+                        let pair = self.pair(&conv).await;
+                        let (c, e, places) = (self.client.clone(), self.e.clone(), places.clone());
+                        taches.spawn(async move {
+                            let Ok(_place) = places.acquire().await else { return };
+                            match medias::telecharger(&c, pair, &id, &media.reference).await {
+                                Ok(o) => {
+                                    filet.fini();
+                                    e.media_pret(conv, id, &o);
+                                }
+                                Err(t) => log::warn!("telegram : média : {t}"),
+                            }
+                        });
+                    }
+                    Some(Commande::ChargerAvatar { conv }) => if let Some(pair) = self.pair(&conv).await {
+                        let photo = self.photos.get(&conv).copied();
+                        let _ = self.avatars.send(VoirAvatar { conv, pair, photo, auto: false });
                     },
                     Some(Commande::MarquerLu { conv }) => if let Some(p) = self.pair(&conv).await {
                         let c = self.client.clone();
@@ -348,17 +530,22 @@ struct Contenu {
     centres: Vec<DcOption>,
     pairs: Vec<PeerInfo>,
     suivi: UpdatesState,
+    /// Photo de profil déjà téléchargée par conversation (0 : aucune), pour remarquer un changement.
+    #[serde(default)]
+    photos: HashMap<String, i64>,
 }
 
 pub struct SessionFichier {
     fichier: PathBuf,
     donnees: Mutex<SessionData>,
+    photos: Mutex<HashMap<String, i64>>,
     modifie: AtomicBool,
 }
 
 impl SessionFichier {
     pub fn ouvrir(fichier: &Path) -> io::Result<Self> {
         let mut d = SessionData::default();
+        let mut photos = HashMap::new();
         match std::fs::read(fichier) {
             Ok(b) => {
                 let c: Contenu = serde_json::from_slice(&b)?;
@@ -366,15 +553,29 @@ impl SessionFichier {
                 d.dc_options.extend(c.centres.into_iter().map(|o| (o.id, o)));
                 d.peer_infos = c.pairs.into_iter().map(|p| (p.id(), p)).collect();
                 d.updates_state = c.suivi;
+                photos = c.photos;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(Self { fichier: fichier.into(), donnees: Mutex::new(d), modifie: AtomicBool::new(false) })
+        Ok(Self { fichier: fichier.into(), donnees: Mutex::new(d), photos: Mutex::new(photos), modifie: AtomicBool::new(false) })
     }
 
     fn d(&self) -> MutexGuard<'_, SessionData> {
         self.donnees.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn vues(&self) -> MutexGuard<'_, HashMap<String, i64>> {
+        self.photos.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn photo(&self, conv: &str) -> Option<i64> {
+        self.vues().get(conv).copied()
+    }
+
+    fn noter_photo(&self, conv: &str, id: i64) {
+        self.vues().insert(conv.into(), id);
+        self.modifie.store(true, Ordering::SeqCst);
     }
 
     fn connecte(&self) -> bool {
@@ -390,6 +591,7 @@ impl SessionFichier {
                 centres: d.dc_options.values().cloned().collect(),
                 pairs: d.peer_infos.values().cloned().collect(),
                 suivi: d.updates_state.clone(),
+                photos: self.vues().clone(),
             }
         };
         lazarus_core::dossiers::ecrire_prive(&self.fichier, &serde_json::to_vec(&c)?)
@@ -475,6 +677,43 @@ impl SessionTg for SessionFichier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lazarus_core::modele::Genre;
+
+    #[test]
+    fn legende_seule_avec_un_media() {
+        let m = || Media { genre: Genre::Image, largeur: 1, hauteur: 1, reference: "{}".into(), fichier: None };
+        assert_eq!(contenu(Jointe::Media(m()), None, "vacances"), ("vacances".into(), Some(m())));
+        assert_eq!(contenu(Jointe::Media(m()), None, ""), (String::new(), Some(m())));
+        assert_eq!(contenu(Jointe::Etiquette("[vocal]".into()), None, "t"), ("[vocal] t".into(), None));
+        assert_eq!(contenu(Jointe::Rien, None, "t"), ("t".into(), None));
+        assert_eq!(contenu(Jointe::Rien, None, "").0, "[contenu non pris en charge]");
+        assert_eq!(contenu(Jointe::Rien, Some(&tl::enums::MessageAction::PinMessage), "").0, "[message épinglé]");
+    }
+
+    #[test]
+    fn filet_repond_sauf_si_fini() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e = Emetteur::new(Reseau::Telegram, tx, Arc::new(|| {}));
+        let echec = || Evenement::MediaEchec { conv: "a".into(), id: "1".into() };
+        drop(Filet::new(&e, echec()));
+        Filet::new(&e, echec()).fini();
+        assert_eq!(rx.try_iter().map(|(_, x)| x).collect::<Vec<_>>(), [echec()]);
+    }
+
+    /// Le client n'a pas de réseau : une erreur ici prouve que rien n'a été demandé à Telegram.
+    #[tokio::test]
+    async fn image_perdue_rien_n_est_envoye() {
+        let s = SessionFichier::ouvrir(Path::new("/inexistant/lazarus-tg.json")).unwrap();
+        let c = Client::new(SenderPool::new(Arc::new(s), 1).handle);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let e = Emetteur::new(Reseau::Telegram, tx, Arc::new(|| {}));
+        let pair = PeerRef { id: PeerId::user_unchecked(5), auth: Default::default() };
+        for fichier in [None, Some("telegram/00000000000000000000000000000000".into())] {
+            let m = Media { genre: Genre::Image, largeur: 1, hauteur: 1, reference: String::new(), fichier };
+            let r = expedier(&c, &e, pair, "légende".into(), Some(m)).await;
+            assert_eq!(r, Err("Image introuvable, message non envoyé.".into()));
+        }
+    }
 
     #[tokio::test]
     async fn session_relue_a_l_identique() {
@@ -490,10 +729,12 @@ mod tests {
         let moi = PeerInfo::User { id: 42, auth: None, bot: Some(false), is_self: Some(true) };
         s.cache_peer(moi.clone()).await.unwrap();
         s.set_update_state(UpdateState::Channel { id: 5, pts: 9 }).await.unwrap();
+        s.noter_photo("42", 7);
         s.sauver_si_besoin();
         let r = SessionFichier::ouvrir(&f).unwrap();
         assert!(r.connecte());
         assert_eq!(r.home_dc_id().unwrap(), 4);
+        assert_eq!((r.photo("42"), r.photo("43")), (Some(7), None));
         assert_eq!(r.dc_option(4).unwrap().unwrap(), dc);
         assert_eq!(r.peer(PeerId::self_user()).await.unwrap(), Some(moi));
         assert_eq!(r.updates_state().await.unwrap().channels, [ChannelState { id: 5, pts: 9 }]);
