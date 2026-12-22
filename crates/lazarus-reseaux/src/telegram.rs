@@ -1,11 +1,12 @@
 //! Telegram par MTProto (`grammers`), API ouverte aux clients tiers.
+use actions::Action;
 use grammers_client::client::UpdateStream;
 use grammers_client::message::{InputMessage, Message as MsgTg};
 use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_client::{Client, SignInError, tl};
 use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
-use grammers_session::types::{ChannelState, DcOption, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState};
+use grammers_session::types::{ChannelState, DcOption, PeerId, PeerInfo, PeerKind, PeerRef, UpdateState, UpdatesState};
 use grammers_session::{BoxFuture, Session as SessionTg, SessionData};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::modele::{Conversation, Etat, IdConv, Media, Message, Reseau};
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 
+mod actions;
 mod medias;
 
 const MAX_DIALOGUES: usize = 100;
@@ -87,6 +89,7 @@ impl Session for Telegram {
             let moi = client.get_me().await.map_err(lisible)?;
             let flux = client.stream_updates(updates, UpdatesConfiguration { catch_up: true }).await.map_err(|x| x.to_string())?;
             let (avatars, file) = mpsc::unbounded_channel();
+            let (reactions, a_relire) = mpsc::unbounded_channel();
             let mut v = Vie {
                 client: client.clone(),
                 e: e.clone(),
@@ -94,10 +97,11 @@ impl Session for Telegram {
                 pairs: HashMap::new(),
                 photos: HashMap::new(),
                 avatars,
+                reactions,
             };
             v.dialogues().await.map_err(lisible)?;
             e.etat(EtatConnexion::Connecte { compte: moi.full_name() });
-            v.boucle(flux, &mut ordres, file).await
+            v.boucle(flux, &mut ordres, file, a_relire).await
         }
         .await;
         handle.quit();
@@ -119,6 +123,15 @@ fn lisible(x: InvocationError) -> String {
         }
         InvocationError::Rpc(r) if r.name == "MEDIA_CAPTION_TOO_LONG" => "Légende trop longue pour Telegram.".into(),
         InvocationError::Rpc(r) if r.name.starts_with("PHOTO_") || r.name.starts_with("IMAGE_") => "Image refusée par Telegram.".into(),
+        InvocationError::Rpc(r) => match r.name.as_str() {
+            "MESSAGE_EDIT_TIME_EXPIRED" => "Trop tard : Telegram ne permet plus de modifier ce message.".into(),
+            "MESSAGE_AUTHOR_REQUIRED" => "Seul l'auteur peut modifier ce message.".into(),
+            "MESSAGE_DELETE_FORBIDDEN" => "Telegram refuse de supprimer ce message.".into(),
+            "MESSAGE_ID_INVALID" => "Ce message n'existe plus.".into(),
+            "MESSAGE_TOO_LONG" => "Message trop long pour Telegram.".into(),
+            "REACTION_INVALID" => "Telegram n'accepte pas cet emoji comme réaction ici.".into(),
+            _ => x.to_string(),
+        },
         _ => x.to_string(),
     }
 }
@@ -175,6 +188,14 @@ struct Vie {
     /// Photo de profil actuelle de chaque conversation vue ; `None` : elle n'en a pas.
     photos: HashMap<String, Option<Portrait>>,
     avatars: mpsc::UnboundedSender<VoirAvatar>,
+    reactions: mpsc::UnboundedSender<VoirReactions>,
+}
+
+/// Réactions d'un message, à relire auprès de Telegram.
+struct VoirReactions {
+    conv: String,
+    pair: PeerRef,
+    id: i32,
 }
 
 /// Identifiant de la photo et centre de données qui la garde.
@@ -298,6 +319,25 @@ fn convertir(m: &MsgTg) -> Message {
     }
 }
 
+/// Message d'historique, peut-être déjà connu : tout ce qui a pu lui arriver pendant notre absence.
+fn deja_ecrit(e: &Emetteur, m: &MsgTg) {
+    let msg = convertir(m);
+    let (conv, id, texte) = (msg.conv.id.clone(), msg.id.clone(), msg.texte.clone());
+    e.emettre(Evenement::Message { msg, nouveau: false });
+    if actions::retouche(&m.raw) {
+        e.emettre(Evenement::Modifie { conv: conv.clone(), id: id.clone(), texte });
+    }
+    if let Some(liste) = actions::totaux(actions::reactions(m)) {
+        e.emettre(Evenement::Reactions { conv, id, liste });
+    }
+}
+
+/// `conv` = `None` : Telegram ne dit pas où, sauf pour un canal ou un supergroupe.
+fn retires(canal: Option<i64>, ids: &[i32]) -> Vec<Evenement> {
+    let conv = canal.map(|c| cle(PeerId::channel_unchecked(c)));
+    ids.iter().map(|id| Evenement::Supprime { conv: conv.clone(), id: id.to_string() }).collect()
+}
+
 /// Envoie dans l'ordre de la saisie, hors de la boucle : une grosse image ne retarde pas la réception.
 async fn envois(c: Client, e: Emetteur, mut file: mpsc::UnboundedReceiver<Envoi>) {
     while let Some(Envoi { conv, local, pair, texte, media, filet }) = file.recv().await {
@@ -379,7 +419,7 @@ impl Vie {
             };
             self.conversation(&d.peer, Some(non_lus));
             if let Some(m) = &d.last_message {
-                self.e.emettre(Evenement::Message { msg: convertir(m), nouveau: false });
+                deja_ecrit(&self.e, m);
             }
             self.e.emettre(Evenement::LusJusqua { conv: id, id: lus.into() });
         }
@@ -421,22 +461,26 @@ impl Vie {
         mut flux: UpdateStream,
         ordres: &mut Ordres,
         file_avatars: mpsc::UnboundedReceiver<VoirAvatar>,
+        file_reactions: mpsc::UnboundedReceiver<VoirReactions>,
     ) -> Result<Fin, String> {
         // Les ordres tournent dans leurs tâches : un historique lent ne bloque ni la réception ni un envoi.
         let mut taches = tokio::task::JoinSet::new();
         let (envoyer, file) = mpsc::unbounded_channel();
         taches.spawn(envois(self.client.clone(), self.e.clone(), file));
         taches.spawn(avatars(self.client.clone(), self.e.clone(), self.session.clone(), file_avatars));
+        let (agir, file) = mpsc::unbounded_channel();
+        taches.spawn(actions::actions(self.client.clone(), self.e.clone(), file));
+        taches.spawn(actions::relire(self.client.clone(), self.e.clone(), file_reactions));
         let places = Arc::new(Semaphore::new(TELECHARGEMENTS));
         loop {
             tokio::select! {
                 u = flux.next() => {
-                    self.nouvelle(u.map_err(lisible)?);
+                    self.nouvelle(u.map_err(lisible)?).await;
                     flux.sync_update_state().await.map_err(|x| x.to_string())?;
                 }
                 Some(_) = taches.join_next(), if !taches.is_empty() => {
                     // Une panique a emporté une file : sans elle, plus rien ne partirait. Le pilote relance tout.
-                    if envoyer.is_closed() || self.avatars.is_closed() {
+                    if envoyer.is_closed() || agir.is_closed() || self.avatars.is_closed() || self.reactions.is_closed() {
                         return Err("erreur interne du connecteur".into());
                     }
                 }
@@ -481,17 +525,40 @@ impl Vie {
                         taches.spawn(async move {
                             let mut it = c.iter_messages(p).limit(MAX_HISTORIQUE);
                             while let Ok(Some(m)) = it.next().await {
-                                e.emettre(Evenement::Message { msg: convertir(&m), nouveau: false });
+                                deja_ecrit(&e, &m);
                             }
                         });
                     },
+                    Some(o @ (Commande::Reagir { .. } | Commande::Supprimer { .. } | Commande::Modifier { .. })) => {
+                        let pair = match &o {
+                            Commande::Reagir { conv, .. } | Commande::Supprimer { conv, .. } | Commande::Modifier { conv, .. } => {
+                                self.pair(conv).await
+                            }
+                            _ => None,
+                        };
+                        let _ = agir.send(Action::new(&self.e, o, pair));
+                    }
                     Some(_) => {}
                 }
             }
         }
     }
 
-    fn nouvelle(&mut self, u: Update) {
+    /// Réactions annoncées en direct.
+    async fn reagi(&self, p: PeerId, id: i32, r: Option<&tl::enums::MessageReactions>) {
+        let conv = cle(p);
+        // Une chaîne de diffusion n'est pas suivie : `photos` connaît toutes les conversations montrées.
+        if p.kind() == PeerKind::Channel && !self.photos.contains_key(&conv) {
+            return;
+        }
+        if let Some(liste) = actions::totaux(r) {
+            self.e.emettre(Evenement::Reactions { conv, id: id.to_string(), liste });
+        } else if let Some(pair) = self.pair(&conv).await {
+            let _ = self.reactions.send(VoirReactions { conv, pair, id });
+        }
+    }
+
+    async fn nouvelle(&mut self, u: Update) {
         match u {
             Update::NewMessage(m) => {
                 if let Some(p) = m.peer() {
@@ -502,7 +569,17 @@ impl Vie {
                 }
                 self.e.emettre(Evenement::Message { msg: convertir(&m), nouveau: !m.outgoing() });
             }
+            // Arrive aussi pour un simple changement de réactions ou d'aperçu : le texte est alors le même, sans effet.
+            Update::MessageEdited(m) => {
+                let Message { conv, id, texte, .. } = convertir(&m);
+                self.e.emettre(Evenement::Modifie { conv: conv.id, id, texte });
+                self.reagi(m.peer_id(), m.id(), actions::reactions(&m)).await;
+            }
+            Update::MessageDeleted(d) => {
+                retires(d.channel_id(), d.messages()).into_iter().for_each(|x| self.e.emettre(x));
+            }
             Update::Raw(r) => match r.raw {
+                tl::enums::Update::MessageReactions(x) => self.reagi(x.peer.into(), x.msg_id, Some(&x.reactions)).await,
                 tl::enums::Update::ReadHistoryOutbox(x) => {
                     self.e.emettre(Evenement::LusJusqua { conv: cle(x.peer.into()), id: x.max_id.into() });
                 }
@@ -688,6 +765,16 @@ mod tests {
         assert_eq!(contenu(Jointe::Rien, None, "t"), ("t".into(), None));
         assert_eq!(contenu(Jointe::Rien, None, "").0, "[contenu non pris en charge]");
         assert_eq!(contenu(Jointe::Rien, Some(&tl::enums::MessageAction::PinMessage), "").0, "[message épinglé]");
+    }
+
+    #[test]
+    fn suppressions_et_identifiants() {
+        let s = |conv: Option<&str>, id: &str| Evenement::Supprime { conv: conv.map(Into::into), id: id.into() };
+        assert_eq!(retires(None, &[3, 4]), [s(None, "3"), s(None, "4")]);
+        assert_eq!(retires(Some(1234567890), &[3]), [s(Some("-1001234567890"), "3")]);
+        // Le préfixe « -100 » ne suffit pas à reconnaître un canal : seule la valeur (au-delà de -10^12) tranche.
+        assert_eq!(cle(PeerId::channel_unchecked(10_000_000_001)), "-1010000000001");
+        assert_eq!(cle(PeerId::chat_unchecked(1_001_234_567)), "-1001234567");
     }
 
     #[test]

@@ -388,7 +388,7 @@ pub fn piece(file: tl::enums::InputFile, (nom, mime): (&str, &str), m: &Media, o
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use grammers_mtsender::RpcError;
 
@@ -567,7 +567,7 @@ mod tests {
     }
 
     /// Client sans réseau : le `runner` n'est jamais lancé.
-    fn hors_ligne() -> Client {
+    pub fn hors_ligne() -> Client {
         let s = super::super::SessionFichier::ouvrir(std::path::Path::new("/inexistant/lazarus-tg.json")).unwrap();
         Client::new(grammers_mtsender::SenderPool::new(std::sync::Arc::new(s), 1).handle)
     }
