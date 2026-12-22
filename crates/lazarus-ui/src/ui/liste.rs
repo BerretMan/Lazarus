@@ -79,7 +79,11 @@ pub fn afficher(ui: &mut egui::Ui, f: &mut Filtre, reseaux: &[Reseau], l: &[Conv
     if vus.is_empty() {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            let t = if l.is_empty() { "Aucune conversation.\nReliez un compte pour commencer." } else { "Aucun résultat." };
+            let t = if l.is_empty() {
+                "Aucune conversation.\nReliez un compte ou ajoutez un contact dans Comptes."
+            } else {
+                "Aucun résultat."
+            };
             ui.label(egui::RichText::new(t).color(theme::MUTED()));
         });
         return None;

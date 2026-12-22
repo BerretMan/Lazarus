@@ -10,6 +10,8 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct Comptes {
     saisies: HashMap<Reseau, String>,
+    /// Dernière question affichée.
+    question: Option<(Reseau, String)>,
     ticket_recu: String,
     /// Moment de la dernière copie, pour le confirmer sur le bouton.
     copie: Option<f64>,
@@ -77,6 +79,11 @@ impl Comptes {
                 note(ui, &d.aide);
                 let s = self.saisies.entry(r).or_default();
                 let rep = ui.add(egui::TextEdit::singleline(s).password(d.secret).desired_width(320.0).margin(egui::vec2(10.0, 8.0)));
+                // Une nouvelle question prend le clavier, une seule fois.
+                if self.question.as_ref() != Some(&(r, d.titre.clone())) {
+                    self.question = Some((r, d.titre.clone()));
+                    rep.request_focus();
+                }
                 let entree = rep.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (theme::bouton_ex(ui, "Valider", Role::Primary, k, false, !s.trim().is_empty()) || entree) && !s.trim().is_empty() {
                     return Some(Action::Commander(r, Commande::Repondre(std::mem::take(s).trim().to_string())));
@@ -124,6 +131,13 @@ impl Comptes {
                     return Some(Action::Commander(r, Commande::Connecter));
                 }
                 self.confirmer = Some((r, false));
+            }
+            // Rien n'est encore relié : abandonner ne détruit rien, donc pas de confirmation.
+            if matches!(etat, EtatConnexion::Attend(_) | EtatConnexion::Qr { .. } | EtatConnexion::Code { .. }) {
+                return theme::bouton(ui, "Annuler", Role::Normal, k, false).then(|| {
+                    self.saisies.remove(&r);
+                    Action::Deconnecter(r)
+                });
             }
             if relie && theme::bouton(ui, "Déconnecter…", Role::Normal, k, false) {
                 self.confirmer = Some((r, true));

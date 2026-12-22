@@ -28,7 +28,7 @@ pub fn retour(ui: &mut egui::Ui) -> bool {
     rep.clicked()
 }
 
-pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, mobile: bool, a: &mut Actions) {
+pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, fiche: bool, mobile: bool, a: &mut Actions) {
     ui.horizontal(|ui| {
         if mobile && retour(ui) {
             a.retour = true;
@@ -51,7 +51,7 @@ pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, mo
         });
         if c.cle.reseau.chiffre() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                a.details |= ui.button("Contact").on_hover_text("Numéro de sécurité et blocage").clicked();
+                a.details |= ui.button(if fiche { "Fermer" } else { "Contact" }).on_hover_text("Numéro de sécurité et blocage").clicked();
             });
         }
     });
@@ -74,7 +74,7 @@ pub fn demande(ui: &mut egui::Ui, nom: &str, a: &mut Actions) {
 /// Page du contact : numéro de sécurité à comparer, et blocage.
 pub fn fiche(ui: &mut egui::Ui, nom: &str, k: Option<&Contact>, bloquer: &mut bool, a: &mut Actions) {
     egui::ScrollArea::vertical().id_salt("fiche").auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(560.0);
+        ui.set_max_width(ui.available_width().min(560.0));
         ui.add_space(8.0);
         ui.label(RichText::new("Numéro de sécurité").font(theme::bold(17.0)));
         match k.filter(|k| !k.securite.is_empty()) {

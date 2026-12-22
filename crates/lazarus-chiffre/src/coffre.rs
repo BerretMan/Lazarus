@@ -287,7 +287,7 @@ impl Coffre {
         let avant = etat(&tx, &id)?;
         ranger(&tx, &id, &t, EtatContact::Accepte)?;
         tx.execute("UPDATE contacts SET etat=?2 WHERE id=?1", params![id, EtatContact::Accepte as i64])?;
-        ouvrir_conversation(&tx, &id, &t.nom)?;
+        ouvrir_conversation(&tx, &id, &t.nom, "", None)?;
         securiser(&tx, &id)?;
         tx.commit()?;
         Ok((id, avant != Some(EtatContact::Accepte)))
@@ -443,7 +443,7 @@ impl Coffre {
         tx.execute("UPDATE contacts SET vu=1 WHERE id=?1", [&de])?;
         securiser(&tx, &de)?;
         if avant.is_none() {
-            ouvrir_conversation(&tx, &de, &nom)?;
+            ouvrir_conversation(&tx, &de, &nom, "Demande de contact", c.texte.is_none().then_some(1))?;
         }
         let nom: String = tx.query_row("SELECT nom FROM contacts WHERE id=?1", [&de], |r| r.get(0))?;
         let mut recu = if avant.is_none() { Recu::Demande(nom.clone()) } else { Recu::Rien };
@@ -514,10 +514,10 @@ fn ranger(cx: &Connection, id: &str, t: &Ticket, e: EtatContact) -> Res<()> {
     Ok(())
 }
 
-fn ouvrir_conversation(cx: &Connection, id: &str, nom: &str) -> Res<()> {
+fn ouvrir_conversation(cx: &Connection, id: &str, nom: &str, apercu: &str, non_lus: Option<u32>) -> Res<()> {
     let cle = IdConv::new(Reseau::Lazarus, id);
-    let c = Conversation { cle, titre: nom.into(), groupe: false, non_lus: 0, dernier: maintenant(), apercu: String::new() };
-    Ok(base::enregistrer_conversation(cx, &c, None)?)
+    let c = Conversation { cle, titre: nom.into(), groupe: false, non_lus: 0, dernier: maintenant(), apercu: apercu.into() };
+    Ok(base::enregistrer_conversation(cx, &c, non_lus)?)
 }
 
 /// Calcule une fois le numéro de sécurité (60 chiffres), dès que la clé du contact est connue.

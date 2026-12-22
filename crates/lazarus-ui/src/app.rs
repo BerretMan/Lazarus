@@ -92,6 +92,7 @@ impl App {
 
     fn choisir(&mut self, c: Option<IdConv>) {
         self.garder_brouillon();
+        self.avis = None;
         self.voir_comptes = false;
         self.messages.clear();
         self.brouillon.clear();
@@ -214,7 +215,7 @@ impl App {
             .id_salt("comptes")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_max_width(640.0);
+                ui.set_max_width(ui.available_width().min(640.0));
                 self.comptes.afficher(ui, &self.hub)
             })
             .inner;
@@ -240,7 +241,7 @@ impl App {
             return;
         };
         let mut a = fil::Actions::default();
-        fil::entete(ui, &c, self.contact.as_ref(), mobile, &mut a);
+        fil::entete(ui, &c, self.contact.as_ref(), self.fiche, mobile, &mut a);
         ui.separator();
         if self.fiche {
             fil::fiche(ui, &c.titre, self.contact.as_ref(), &mut self.bloquer, &mut a);
@@ -315,7 +316,7 @@ impl App {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
-        egui::Area::new(egui::Id::new("avis")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, 12.0]).show(
+        egui::Area::new(egui::Id::new("avis")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -72.0]).show(
             ctx,
             |ui| {
                 theme::card_ex(ui, theme::CARD(), egui::Stroke::new(1.0, theme::WARN()), 4, Margin::same(12), |ui| {
