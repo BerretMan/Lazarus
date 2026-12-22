@@ -35,6 +35,11 @@ impl Reseau {
         }
     }
 
+    /// Instagram n'offre aucune voie sûre pour envoyer une image depuis l'extérieur.
+    pub fn envoie_images(self) -> bool {
+        self != Reseau::Instagram
+    }
+
     /// Seul Lazarus est présenté comme chiffré par l'appli : aucun cadenas ailleurs.
     pub fn chiffre(self) -> bool {
         self == Reseau::Lazarus

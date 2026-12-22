@@ -391,7 +391,14 @@ impl Galerie {
                 self.enregistrer(&f);
             }
             if genre == Genre::Video {
-                u.label(egui::RichText::new("Première image. Enregistrez la vidéo pour la lire.").color(Color32::WHITE));
+                // Instagram ne donne que l'image fixe.
+                let film = self.medias.chemin(&f).is_some_and(|p| debut_mp4(&p));
+                let t = if film {
+                    "Première image. Enregistrez la vidéo pour la lire."
+                } else {
+                    "Aperçu. La vidéo se lit dans l'appli d'origine."
+                };
+                u.label(egui::RichText::new(t).color(Color32::WHITE));
             }
             if fond.clicked() && !fond.interact_pointer_pos().is_some_and(|p| image.contains(p)) {
                 self.grand = None;
@@ -459,6 +466,11 @@ impl Galerie {
     pub fn pieces(&self) -> Vec<(But, Result<Piece, String>)> {
         self.pieces.try_iter().collect()
     }
+}
+
+fn debut_mp4(p: &std::path::Path) -> bool {
+    let mut b = [0; 12];
+    std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok() && decodage::est_mp4(&b)
 }
 
 fn lire_fichier(p: &std::path::Path) -> Result<Vec<u8>, String> {

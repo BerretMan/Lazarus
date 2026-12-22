@@ -91,6 +91,7 @@ async fn piloter<S: Session>(s: Arc<S>, rx: Arc<Mutex<mpsc::UnboundedReceiver<Co
                     e.etat(EtatConnexion::Absent);
                     (actif, attente) = (false, None);
                 }
+                Commande::ChargerMedia { conv, id, .. } => e.emettre(Evenement::MediaEchec { conv, id }),
                 // Un clic sans effet et sans explication serait pire qu'un refus.
                 Commande::AjouterContact(_) | Commande::AccepterContact { .. } | Commande::BloquerContact { .. } => {
                     e.emettre(Evenement::Avis("Hors ligne. Réessayez une fois la connexion revenue.".into()));

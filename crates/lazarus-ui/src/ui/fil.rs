@@ -3,7 +3,7 @@ use super::galerie::{But, Galerie};
 use super::{couleur, icone, liste, theme};
 use eframe::egui::{self, Key, Modifiers, RichText};
 use lazarus_core::base::Contact;
-use lazarus_core::modele::{Conversation, Etat, Genre, Media, Message};
+use lazarus_core::modele::{Conversation, Etat, Genre, Media, Message, Reseau};
 
 #[derive(Default)]
 pub struct Actions {
@@ -130,7 +130,7 @@ pub fn saisie(
     ui: &mut egui::Ui,
     brouillon: &mut String,
     piece: Option<&Media>,
-    reseau: &str,
+    reseau: Reseau,
     mobile: bool,
     a: &mut Actions,
     g: &mut Galerie,
@@ -151,7 +151,7 @@ pub fn saisie(
         let cote = if mobile { 44.0 } else { 40.0 };
         #[cfg(not(target_os = "android"))]
         let gauche = ui.cursor().left();
-        if cfg!(not(target_os = "android")) {
+        if cfg!(not(target_os = "android")) && reseau.envoie_images() {
             ui.add_space(cote + 4.0);
         }
         let l = (ui.available_width() - 104.0).max(80.0);
@@ -160,7 +160,7 @@ pub fn saisie(
             .max_height(120.0)
             .show(ui, |ui| {
                 let mut e = egui::TextEdit::multiline(brouillon)
-                    .hint_text(if piece.is_some() { "Ajouter une légende".to_string() } else { format!("Message via {reseau}") })
+                    .hint_text(if piece.is_some() { "Ajouter une légende".to_string() } else { format!("Message via {}", reseau.nom()) })
                     .desired_rows(1)
                     .desired_width(l)
                     .margin(egui::vec2(10.0, 9.0));
@@ -171,7 +171,7 @@ pub fn saisie(
             })
             .inner;
         #[cfg(not(target_os = "android"))]
-        {
+        if reseau.envoie_images() {
             let place = egui::Rect::from_center_size(egui::pos2(gauche + cote / 2.0, rep.rect.center().y), egui::Vec2::splat(cote));
             if joindre(ui, place) {
                 g.choisir(ui.ctx(), But::Message);

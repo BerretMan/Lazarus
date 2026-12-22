@@ -113,6 +113,10 @@ impl App {
         for (but, p) in self.galerie.pieces() {
             let reseau = match (but, &self.active) {
                 (But::Profil, _) => Reseau::Lazarus,
+                (But::Message, Some(c)) if !c.reseau.envoie_images() => {
+                    self.avis = Some((format!("Lazarus ne sait pas encore envoyer d'images sur {}.", c.reseau.nom()), 0.0));
+                    continue;
+                }
                 (But::Message, Some(c)) => c.reseau,
                 (But::Message, None) => continue,
             };
@@ -353,8 +357,7 @@ impl App {
                     if demande {
                         return fil::demande(ui, &c.titre, &mut a);
                     }
-                    let r =
-                        fil::saisie(ui, &mut self.brouillon, self.piece.as_ref(), c.cle.reseau.nom(), mobile, &mut a, &mut self.galerie);
+                    let r = fil::saisie(ui, &mut self.brouillon, self.piece.as_ref(), c.cle.reseau, mobile, &mut a, &mut self.galerie);
                     if std::mem::take(&mut self.focus_saisie) && !mobile {
                         r.request_focus();
                     }
