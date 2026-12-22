@@ -13,4 +13,14 @@ eframe.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 log.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+# Les « GIF » de WhatsApp et de Telegram sont des MP4 H.264 muets.
+openh264 = "0.9"
+re_mp4 = "0.6"
 qrcode = { version = "0.15", default-features = false }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Sélecteur de fichiers du bureau (portail XDG).
+rfd = "0.18"
+# Coller une image, y compris sous Wayland.
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }

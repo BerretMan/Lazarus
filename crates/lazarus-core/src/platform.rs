@@ -41,6 +41,14 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
+/// Dossier Téléchargements de l'utilisateur ; aucun sur Android.
+pub fn telechargements() -> Option<PathBuf> {
+    #[cfg(not(target_os = "android"))]
+    return dirs::download_dir().or_else(dirs::home_dir);
+    #[cfg(target_os = "android")]
+    None
+}
+
 #[cfg(not(target_os = "android"))]
 fn sys_config() -> Option<PathBuf> {
     dirs::config_dir()

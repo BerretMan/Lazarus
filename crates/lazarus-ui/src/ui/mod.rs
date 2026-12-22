@@ -1,5 +1,6 @@
 pub mod comptes;
 pub mod fil;
+pub mod galerie;
 pub mod icone;
 pub mod liste;
 pub mod motion;

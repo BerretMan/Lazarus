@@ -1,5 +1,6 @@
 //! Liste unique des conversations, tous réseaux confondus.
-use super::{icone, theme, tronque};
+use super::galerie::Galerie;
+use super::{theme, tronque};
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Align2, Sense, Stroke, pos2, vec2};
 use lazarus_core::modele::{Conversation, IdConv, Reseau};
@@ -40,7 +41,14 @@ pub fn quand(ms: i64) -> String {
 }
 
 /// Renvoie la conversation touchée.
-pub fn afficher(ui: &mut egui::Ui, f: &mut Filtre, reseaux: &[Reseau], l: &[Conversation], active: Option<&IdConv>) -> Option<IdConv> {
+pub fn afficher(
+    ui: &mut egui::Ui,
+    f: &mut Filtre,
+    reseaux: &[Reseau],
+    l: &[Conversation],
+    active: Option<&IdConv>,
+    g: &mut Galerie,
+) -> Option<IdConv> {
     ui.add(
         egui::TextEdit::singleline(&mut f.texte)
             .id(egui::Id::new("recherche"))
@@ -80,7 +88,7 @@ pub fn afficher(ui: &mut egui::Ui, f: &mut Filtre, reseaux: &[Reseau], l: &[Conv
     ui.spacing_mut().item_spacing.y = 2.0;
     egui::ScrollArea::vertical().id_salt("conversations").auto_shrink([false, false]).show_rows(ui, h, vus.len(), |ui, plage| {
         for c in &vus[plage] {
-            if ligne(ui, c, h, active == Some(&c.cle)) {
+            if ligne(ui, c, h, active == Some(&c.cle), g) {
                 choix = Some(c.cle.clone());
             }
         }
@@ -88,7 +96,7 @@ pub fn afficher(ui: &mut egui::Ui, f: &mut Filtre, reseaux: &[Reseau], l: &[Conv
     choix
 }
 
-fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool) -> bool {
+fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool, g: &mut Galerie) -> bool {
     let (r, rep) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     rep.widget_info(|| {
         let nl = if c.non_lus > 0 { format!(", {} non lus", c.non_lus) } else { String::new() };
@@ -107,7 +115,8 @@ fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool) -> bool {
         p.rect_stroke(r, theme::RADIUS, Stroke::new(2.0, theme::ACCENT()), egui::StrokeKind::Inside);
     }
     let v = egui::Rect::from_min_size(r.min + vec2(10.0, 14.0), vec2(40.0, 40.0));
-    icone::dessiner(&p, v.center(), v.width(), c.cle.reseau);
+    let fond = if active { theme::accent_wash() } else { theme::PANEL() };
+    g.avatar(ui, v.center(), v.width(), c, fond);
     let (x, droite) = (v.right() + 12.0, r.right() - 10.0);
     let nouveau = c.non_lus > 0;
     let teinte = if nouveau { theme::ACCENT() } else { theme::MUTED() };

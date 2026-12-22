@@ -1,4 +1,5 @@
 //! Comptes reliés : connexion, QR, codes, déconnexion.
+use super::galerie::{But, Galerie};
 use super::theme::{self, Role};
 use super::{icone, qr};
 use eframe::egui::{self, Margin, RichText};
@@ -7,12 +8,16 @@ use lazarus_core::hub::Hub;
 use lazarus_core::modele::Reseau;
 use std::collections::HashMap;
 
+/// Réglage : nom du fichier de ma photo de profil Lazarus.
+pub const MA_PHOTO: &str = "ma_photo";
+
 #[derive(Default)]
 pub struct Comptes {
     saisies: HashMap<Reseau, String>,
     /// Dernière question affichée.
     question: Option<(Reseau, String)>,
     ticket_recu: String,
+    photo: Option<String>,
     /// Moment de la dernière copie, pour le confirmer sur le bouton.
     copie: Option<f64>,
     /// Réseau dont on attend la confirmation : (réseau, déconnexion ?).
@@ -22,6 +27,7 @@ pub struct Comptes {
 pub enum Action {
     Commander(Reseau, Commande),
     Deconnecter(Reseau),
+    RetirerPhoto,
 }
 
 fn risque(r: Reseau) -> Option<&'static str> {
@@ -35,12 +41,13 @@ fn risque(r: Reseau) -> Option<&'static str> {
 }
 
 impl Comptes {
-    pub fn afficher(&mut self, ui: &mut egui::Ui, hub: &Hub) -> Option<Action> {
+    pub fn afficher(&mut self, ui: &mut egui::Ui, hub: &Hub, g: &mut Galerie) -> Option<Action> {
         let mut action = None;
+        self.photo = hub.base().reglage(MA_PHOTO).ok().flatten().filter(|f| !f.is_empty());
         for r in hub.reseaux() {
             theme::card(ui, Margin::same(16), |ui| {
                 ui.set_width(ui.available_width());
-                if let Some(a) = self.carte(ui, r, hub.etat(r), hub.ticket()) {
+                if let Some(a) = self.carte(ui, r, hub.etat(r), hub.ticket(), g) {
                     action = Some(a);
                 }
             });
@@ -49,7 +56,7 @@ impl Comptes {
         action
     }
 
-    fn carte(&mut self, ui: &mut egui::Ui, r: Reseau, etat: EtatConnexion, ticket: Option<&str>) -> Option<Action> {
+    fn carte(&mut self, ui: &mut egui::Ui, r: Reseau, etat: EtatConnexion, ticket: Option<&str>, g: &mut Galerie) -> Option<Action> {
         let k = theme::ACCENT();
         let relie = !matches!(etat, EtatConnexion::Absent);
         ui.horizontal(|ui| {
@@ -93,7 +100,7 @@ impl Comptes {
             EtatConnexion::Connecte { compte } => {
                 ui.label(RichText::new(format!("Relié : {compte}")).color(theme::OK()));
                 if let Some(t) = ticket.filter(|_| r.chiffre())
-                    && let Some(a) = self.contacts(ui, t)
+                    && let Some(a) = self.contacts(ui, t, g)
                 {
                     return Some(a);
                 }
@@ -149,9 +156,35 @@ impl Comptes {
     }
 }
 
+/// Ma photo Lazarus. Renvoie `true` pour la retirer.
+fn ma_photo(ui: &mut egui::Ui, photo: Option<&str>, g: &mut Galerie) -> bool {
+    let mut retirer = false;
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.horizontal(|ui| {
+            if let Some(f) = photo {
+                g.rond(ui, f, 56.0);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let t = if photo.is_some() { "Changer ma photo" } else { "Ajouter ma photo" };
+                if theme::bouton(ui, t, Role::Normal, theme::ACCENT(), false) {
+                    g.choisir(ui.ctx(), But::Profil);
+                }
+            }
+            retirer = photo.is_some() && theme::bouton(ui, "Retirer", Role::Normal, theme::ACCENT(), false);
+        });
+        note(ui, "Seuls vos contacts acceptés verront votre photo. Le relais ne peut pas la lire.");
+        ui.add_space(8.0);
+    });
+    retirer
+}
+
 impl Comptes {
     /// Échange de tickets : le mien à montrer, celui de l'autre à coller.
-    fn contacts(&mut self, ui: &mut egui::Ui, ticket: &str) -> Option<Action> {
+    fn contacts(&mut self, ui: &mut egui::Ui, ticket: &str, g: &mut Galerie) -> Option<Action> {
+        if ma_photo(ui, self.photo.as_deref(), g) {
+            return Some(Action::RetirerPhoto);
+        }
         let k = theme::ACCENT();
         ui.add_space(8.0);
         ui.label(RichText::new("Mon ticket").font(theme::bold(15.0)));

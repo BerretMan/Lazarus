@@ -1,11 +1,13 @@
 //! État de l'application et boucle d'affichage.
+use crate::ui::galerie::{But, Galerie};
 use crate::ui::{comptes, fil, liste, theme};
 use crate::{clipboard, insets, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
 use lazarus_core::base::{Contact, EtatContact};
 use lazarus_core::connecteur::Commande;
+use lazarus_core::connecteur::EtatConnexion;
 use lazarus_core::hub::Hub;
-use lazarus_core::modele::{Conversation, IdConv, Message};
+use lazarus_core::modele::{Conversation, IdConv, Media, Message, Reseau};
 use std::time::Duration;
 
 const MOBILE: f32 = 768.0;
@@ -21,6 +23,9 @@ pub struct App {
     fiche: bool,
     bloquer: bool,
     brouillon: String,
+    /// Image prête à partir avec le prochain message.
+    piece: Option<Media>,
+    galerie: Galerie,
     filtre: liste::Filtre,
     comptes: comptes::Comptes,
     voir_comptes: bool,
@@ -32,11 +37,15 @@ pub struct App {
     style_mobile: Option<bool>,
     champ: Option<(egui::Id, f64)>,
     a_coller: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    v_connu: bool,
 }
 
 impl App {
     pub fn new(hub: Hub) -> Self {
         let mut a = Self {
+            galerie: Galerie::new(hub.medias().clone()),
+            piece: None,
             hub,
             conversations: vec![],
             active: None,
@@ -55,8 +64,11 @@ impl App {
             style_mobile: None,
             champ: None,
             a_coller: None,
+            #[cfg(not(target_os = "android"))]
+            v_connu: false,
         };
-        a.hub.relever();
+        let r = a.hub.relever();
+        a.suivre_liaisons(&r.etats);
         a.recharger();
         a.voir_comptes = a.conversations.is_empty();
         a
@@ -83,6 +95,82 @@ impl App {
         }
     }
 
+    fn suivre_liaisons(&mut self, l: &[Reseau]) {
+        for r in l {
+            self.galerie.liaison(*r, matches!(self.hub.etat(*r), EtatConnexion::Connecte { .. }));
+        }
+    }
+
+    fn retirer_piece(&mut self) {
+        if let Some(f) = self.piece.take().and_then(|p| p.fichier) {
+            self.hub.medias().supprimer(&f);
+        }
+    }
+
+    /// Images choisies, déposées ou collées ; demandes de téléchargement vers les réseaux.
+    fn suivre_images(&mut self, ctx: &egui::Context) {
+        self.galerie.relever(ctx);
+        for (but, p) in self.galerie.pieces() {
+            let reseau = match (but, &self.active) {
+                (But::Profil, _) => Reseau::Lazarus,
+                (But::Message, Some(c)) => c.reseau,
+                (But::Message, None) => continue,
+            };
+            let (p, nom) = match p.and_then(|p| self.hub.medias().ranger(reseau, &p.octets).map(|n| (p, n)).map_err(|e| e.to_string())) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.avis = Some((e, 0.0));
+                    continue;
+                }
+            };
+            match but {
+                But::Message => {
+                    self.retirer_piece();
+                    let (genre, largeur, hauteur) = (p.genre, p.largeur, p.hauteur);
+                    self.piece = Some(Media { genre, largeur, hauteur, reference: String::new(), fichier: Some(nom) });
+                    self.focus_saisie = true;
+                }
+                But::Profil => self.changer_photo(Some(nom)),
+            }
+        }
+        for f in ctx.input(|i| i.raw.dropped_files.clone()).into_iter().filter_map(|f| f.path) {
+            if self.active.is_some() && !self.voir_comptes {
+                self.galerie.deposer(ctx, But::Message, f);
+            }
+        }
+        // egui ne transmet que le texte collé, et avale l'appui sur V de Ctrl+V. Un V relâché sans appui connu
+        // ni texte collé est donc un collage d'image, même si Ctrl a été relâché en premier.
+        #[cfg(not(target_os = "android"))]
+        for e in ctx.input(|i| i.raw.events.clone()) {
+            match e {
+                egui::Event::Paste(_) | egui::Event::Key { key: egui::Key::V, pressed: true, .. } => self.v_connu = true,
+                egui::Event::Key { key: egui::Key::V, pressed: false, .. } => {
+                    let connu = std::mem::take(&mut self.v_connu);
+                    if !connu && self.active.is_some() && !self.voir_comptes {
+                        self.galerie.coller(ctx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (r, c) in std::mem::take(&mut self.galerie.ordres) {
+            self.hub.commander(r, c);
+        }
+        if let Some(t) = self.galerie.avis.take() {
+            self.avis = Some((t, 0.0));
+        }
+    }
+
+    fn changer_photo(&mut self, nom: Option<String>) {
+        let avant = self.hub.base().reglage(comptes::MA_PHOTO);
+        if let Some(f) = self.signaler(avant).filter(|f| !f.is_empty()) {
+            self.hub.medias().supprimer(&f);
+        }
+        let r = self.hub.base().regler(comptes::MA_PHOTO, nom.as_deref().unwrap_or_default());
+        self.signaler(r);
+        self.hub.commander(Reseau::Lazarus, Commande::MaPhoto(nom));
+    }
+
     fn garder_brouillon(&mut self) {
         if let Some(c) = &self.active {
             let r = self.hub.base().garder_brouillon(c, &self.brouillon);
@@ -92,6 +180,7 @@ impl App {
 
     fn choisir(&mut self, c: Option<IdConv>) {
         self.garder_brouillon();
+        self.retirer_piece();
         self.avis = None;
         self.voir_comptes = false;
         self.messages.clear();
@@ -109,13 +198,18 @@ impl App {
 
     fn relever(&mut self, ctx: &egui::Context) {
         let r = self.hub.relever();
+        self.suivre_liaisons(&r.etats);
+        for (c, id) in r.medias_echec {
+            self.galerie.echec(c, id);
+        }
         let devant = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         for m in &r.nouveaux {
             if devant && self.active.as_ref() == Some(&m.conv) && !self.voir_comptes {
                 let l = self.hub.lire(&m.conv);
                 self.signaler(l);
             } else {
-                notify::notifier(if m.auteur.is_empty() { m.conv.reseau.nom() } else { &m.auteur }, &m.texte);
+                let texte = m.media.as_ref().filter(|_| m.texte.is_empty()).map_or(m.texte.as_str(), |k| k.genre.nom());
+                notify::notifier(if m.auteur.is_empty() { m.conv.reseau.nom() } else { &m.auteur }, texte);
             }
         }
         if let Some((res, t)) = r.avis.last() {
@@ -197,7 +291,7 @@ impl App {
         // Un filtre sans conversation ne mènerait à rien.
         let mut reseaux = self.hub.reseaux();
         reseaux.retain(|r| self.conversations.iter().any(|c| c.cle.reseau == *r));
-        let choix = liste::afficher(ui, &mut self.filtre, &reseaux, &self.conversations, self.active.as_ref());
+        let choix = liste::afficher(ui, &mut self.filtre, &reseaux, &self.conversations, self.active.as_ref(), &mut self.galerie);
         if choix.is_some() {
             self.choisir(choix);
         }
@@ -216,7 +310,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(640.0));
-                self.comptes.afficher(ui, &self.hub)
+                self.comptes.afficher(ui, &self.hub, &mut self.galerie)
             })
             .inner;
         match action {
@@ -224,6 +318,11 @@ impl App {
             Some(comptes::Action::Deconnecter(r)) => {
                 let x = self.hub.deconnecter(r);
                 self.signaler(x);
+                if r == Reseau::Lazarus {
+                    // Ses fichiers viennent d'être effacés.
+                    let x = self.hub.base().regler(comptes::MA_PHOTO, "");
+                    self.signaler(x);
+                }
                 if self.active.as_ref().is_some_and(|c| c.reseau == r) {
                     self.active = None;
                     self.brouillon.clear();
@@ -231,6 +330,7 @@ impl App {
                 }
                 self.recharger();
             }
+            Some(comptes::Action::RetirerPhoto) => self.changer_photo(None),
             None => {}
         }
     }
@@ -241,7 +341,7 @@ impl App {
             return;
         };
         let mut a = fil::Actions::default();
-        fil::entete(ui, &c, self.contact.as_ref(), self.fiche, mobile, &mut a);
+        fil::entete(ui, &c, self.contact.as_ref(), self.fiche, mobile, &mut a, &mut self.galerie);
         ui.separator();
         if self.fiche {
             fil::fiche(ui, &c.titre, self.contact.as_ref(), &mut self.bloquer, &mut a);
@@ -253,7 +353,8 @@ impl App {
                     if demande {
                         return fil::demande(ui, &c.titre, &mut a);
                     }
-                    let r = fil::saisie(ui, &mut self.brouillon, c.cle.reseau.nom(), mobile, &mut a);
+                    let r =
+                        fil::saisie(ui, &mut self.brouillon, self.piece.as_ref(), c.cle.reseau.nom(), mobile, &mut a, &mut self.galerie);
                     if std::mem::take(&mut self.focus_saisie) && !mobile {
                         r.request_focus();
                     }
@@ -262,7 +363,7 @@ impl App {
                     }
                 },
             );
-            fil::messages(ui, &c, &self.messages, &mut a);
+            fil::messages(ui, &c, &self.messages, &mut a, &mut self.galerie);
         }
 
         if a.details {
@@ -281,11 +382,15 @@ impl App {
             self.choisir(None);
             return;
         }
-        if a.envoyer && !self.brouillon.trim().is_empty() {
-            let r = self.hub.envoyer(&c.cle, &self.brouillon);
+        if a.retirer {
+            self.retirer_piece();
+        }
+        if a.envoyer && (self.piece.is_some() || !self.brouillon.trim().is_empty()) {
+            let r = self.hub.envoyer_media(&c.cle, &self.brouillon, self.piece.clone());
             let ok = r.is_ok();
             self.signaler(r);
             if ok {
+                self.piece = None;
                 self.brouillon.clear();
                 self.garder_brouillon();
             }
@@ -350,6 +455,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.relever(&ctx);
+        self.suivre_images(&ctx);
         let t = ctx.input(|i| i.time);
         if t - self.marges.1 < 0.6 {
             ctx.request_repaint(); // clavier en mouvement
@@ -359,7 +465,9 @@ impl eframe::App for App {
         let mobile = ecran.width() < MOBILE;
         self.suivre_systeme(&ctx, mobile);
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape)) {
-            if self.voir_comptes {
+            if self.galerie.agrandie() {
+                self.galerie.fermer();
+            } else if self.voir_comptes {
                 self.voir_comptes = false;
             } else if self.fiche {
                 self.fiche = false;
@@ -408,6 +516,7 @@ impl eframe::App for App {
                 .frame(cadre)
                 .show(ui, |ui| if self.voir_comptes { self.panneau_comptes(ui, false) } else { self.panneau_fil(ui, false) });
         }
+        self.galerie.agrandissement(&ctx, mobile);
         self.bandeau(&ctx);
         self.presse_papiers(&ctx);
     }
