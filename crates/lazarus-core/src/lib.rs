@@ -6,5 +6,6 @@ pub mod dossiers;
 pub mod hub;
 pub mod modele;
 pub mod net;
+pub mod pilote;
 pub mod platform;
 pub mod supervision;

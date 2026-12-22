@@ -59,7 +59,7 @@ fn lancer(app: AndroidApp, demo: bool) -> Result<(), Box<dyn std::error::Error>>
             if demo {
                 lazarus_reseaux::demonstration(&mut hub, &handle);
             } else {
-                lazarus_reseaux::brancher(&mut hub, &lazarus_core::dossiers::donnees()?, &handle);
+                lazarus_reseaux::brancher(&mut hub, &lazarus_core::dossiers::donnees()?, &handle)?;
             }
             Ok(Box::new(App::new(hub)))
         }),

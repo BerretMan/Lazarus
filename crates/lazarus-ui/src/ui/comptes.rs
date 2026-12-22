@@ -10,6 +10,9 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct Comptes {
     saisies: HashMap<Reseau, String>,
+    ticket_recu: String,
+    /// Moment de la dernière copie, pour le confirmer sur le bouton.
+    copie: Option<f64>,
     /// Réseau dont on attend la confirmation : (réseau, déconnexion ?).
     confirmer: Option<(Reseau, bool)>,
 }
@@ -35,7 +38,7 @@ impl Comptes {
         for r in hub.reseaux() {
             theme::card(ui, Margin::same(16), |ui| {
                 ui.set_width(ui.available_width());
-                if let Some(a) = self.carte(ui, r, hub.etat(r)) {
+                if let Some(a) = self.carte(ui, r, hub.etat(r), hub.ticket()) {
                     action = Some(a);
                 }
             });
@@ -44,7 +47,7 @@ impl Comptes {
         action
     }
 
-    fn carte(&mut self, ui: &mut egui::Ui, r: Reseau, etat: EtatConnexion) -> Option<Action> {
+    fn carte(&mut self, ui: &mut egui::Ui, r: Reseau, etat: EtatConnexion, ticket: Option<&str>) -> Option<Action> {
         let k = theme::ACCENT();
         let relie = !matches!(etat, EtatConnexion::Absent);
         ui.horizontal(|ui| {
@@ -63,6 +66,12 @@ impl Comptes {
                 ui.label(aide);
                 qr::dessiner(ui, contenu, ui.available_width().min(260.0));
             }
+            EtatConnexion::Code { code, aide } => {
+                ui.label(aide);
+                // Groupé par quatre et en grand : il se recopie d'un écran à l'autre.
+                let lisible = code.as_bytes().chunks(4).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" ");
+                ui.add(egui::Label::new(RichText::new(lisible).font(theme::bold(28.0)).color(theme::TEXT())).selectable(true));
+            }
             EtatConnexion::Attend(d) => {
                 ui.label(RichText::new(&d.titre).font(theme::bold(14.0)));
                 note(ui, &d.aide);
@@ -75,6 +84,11 @@ impl Comptes {
             }
             EtatConnexion::Connecte { compte } => {
                 ui.label(RichText::new(format!("Relié : {compte}")).color(theme::OK()));
+                if let Some(t) = ticket.filter(|_| r.chiffre())
+                    && let Some(a) = self.contacts(ui, t)
+                {
+                    return Some(a);
+                }
             }
             EtatConnexion::HorsLigne(t) => {
                 ui.label(RichText::new(format!("Hors ligne, nouvel essai automatique. {t}")).color(theme::WARN()));
@@ -117,6 +131,38 @@ impl Comptes {
             None
         })
         .inner
+    }
+}
+
+impl Comptes {
+    /// Échange de tickets : le mien à montrer, celui de l'autre à coller.
+    fn contacts(&mut self, ui: &mut egui::Ui, ticket: &str) -> Option<Action> {
+        let k = theme::ACCENT();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Mon ticket").font(theme::bold(15.0)));
+        note(ui, "Qui le possède peut vous écrire. Montrez-le, ou envoyez-le à la personne par un moyen sûr.");
+        qr::dessiner(ui, ticket, ui.available_width().min(240.0));
+        let t = ui.input(|i| i.time);
+        let copie = self.copie.is_some_and(|c| t - c < 2.0);
+        if theme::bouton(ui, if copie { "Ticket copié" } else { "Copier mon ticket" }, Role::Normal, k, false) {
+            ui.ctx().copy_text(ticket.to_owned());
+            self.copie = Some(t);
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Ajouter un contact").font(theme::bold(15.0)));
+        note(ui, "Collez ici le ticket que la personne vous a donné.");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.ticket_recu).hint_text("lazarus1:…").desired_width(320.0).margin(egui::vec2(10.0, 8.0)),
+        );
+        // Vérifié pendant la saisie : le bouton ne s'active que sur un ticket plausible.
+        let ok = self.ticket_recu.trim().starts_with("lazarus1:");
+        if !ok && !self.ticket_recu.trim().is_empty() {
+            ui.label(RichText::new("Un ticket commence par « lazarus1: ».").color(theme::WARN()));
+        }
+        let ajoute = theme::bouton_ex(ui, "Ajouter le contact", Role::Primary, k, false, ok) && ok;
+        ui.add_space(8.0);
+        ajoute.then(|| Action::Commander(Reseau::Lazarus, Commande::AjouterContact(std::mem::take(&mut self.ticket_recu))))
     }
 }
 

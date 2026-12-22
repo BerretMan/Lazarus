@@ -54,6 +54,9 @@ impl Connecteur for Demo {
                 let t = t - 3_600_000 * age;
                 self.recu(id, "Camille", "Salut ! Tu as avancé sur le rapport ?", t, false);
                 self.recu(id, "Sacha", "Je relis la partie 2 ce soir, avec les schémas et la bibliographie au complet.", t + 60_000, true);
+                if self.e.reseau == Reseau::Lazarus {
+                    self.e.emettre(Evenement::Ticket(format!("lazarus1:{}", "demonstration".repeat(12))));
+                }
                 self.e.etat(EtatConnexion::Connecte { compte: "démonstration".into() });
             }
             Commande::Envoyer { conv, texte, local } => {
@@ -70,7 +73,7 @@ impl Connecteur for Demo {
                 });
             }
             Commande::Deconnecter => self.e.etat(EtatConnexion::Absent),
-            Commande::Repondre(_) | Commande::MarquerLu { .. } | Commande::ChargerHistorique { .. } => {}
+            _ => {}
         }
     }
 }

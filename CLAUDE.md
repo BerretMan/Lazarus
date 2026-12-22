@@ -1,0 +1,28 @@
+# Lazarus
+
+Centraliseur de messageries (WhatsApp, Telegram, Instagram prévu) et messagerie chiffrée maison basée sur libsignal.
+Rust 2024, egui/eframe, tokio ; PC (Linux) et Android (`NativeActivity`). Code, commentaires et interface en français. Licence AGPL-3.0-only.
+
+## Carte
+- `crates/lazarus-core` : modèle, base SQLite, `Hub`, contrat `Commande` / `Evenement`, `pilote` (reprise, saisie, déconnexion).
+- `crates/lazarus-reseaux` : `telegram.rs` (grammers), `whatsapp.rs` (whatsapp-rust) ; `brancher()` les ajoute au hub.
+- `crates/lazarus-chiffre` : `coffre.rs` (libsignal, une transaction par opération), `magasin.rs` (stockage des clés), `relais.rs` (HTTP), `service.rs` (connecteur), `ticket.rs`.
+- `crates/lazarus-ui` : interface partagée. `apps/desktop`, `apps/android` : points d'entrée.
+- `server/` : relais Cloudflare Worker + D1.
+
+## Commandes
+- `protoc` est requis (libsignal) : `sudo apt install protobuf-compiler`, ou `PROTOC=/chemin/protoc`.
+- `cargo test --workspace --exclude lazarus-android` ; `cargo clippy --workspace --exclude lazarus-android --all-targets -- -D warnings` ; `cargo fmt --all`.
+- `cd server && npm test` ; `npm run dev -- 8788` lance un relais local.
+- `cargo run -- --demo` : interface avec conversations factices. `--dump` : liste sans interface.
+- Deux instances : `LAZARUS_DOSSIER=/tmp/a LAZARUS_RELAIS=http://127.0.0.1:8788 cargo run`.
+- `apps/android/build-apk.sh debug` (`LAZARUS_ABIS=x86_64` pour l'émulateur).
+
+## Règles
+- Aucune cryptographie écrite à la main : tout passe par libsignal, à l'étiquette git figée.
+- L'état d'une session et son message s'écrivent dans la même transaction, avant l'envoi et avant l'accusé au relais.
+- L'adresse d'un contact est l'empreinte de sa clé d'identité. Ne jamais accepter une clé qui ne correspond pas.
+- La couleur `SCEAU` et le cadenas sont réservés aux conversations chiffrées par Lazarus.
+- Ne jamais journaliser texte, numéro, jeton ou ticket. `Commande` n'affiche pas son contenu en `Debug`.
+- `rusqlite` reste en 0.43 : whatsapp-rust impose `libsqlite3-sys` 0.40, et il ne peut y en avoir qu'un.
+- Clés Telegram, `.env` et clés de signature Android ne sont jamais commités.

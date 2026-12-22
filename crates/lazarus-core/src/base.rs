@@ -15,8 +15,39 @@ CREATE TABLE IF NOT EXISTS messages(
   reseau TEXT NOT NULL, conv TEXT NOT NULL, id TEXT NOT NULL, auteur TEXT NOT NULL, moi INTEGER NOT NULL,
   texte TEXT NOT NULL, date INTEGER NOT NULL, etat INTEGER NOT NULL, PRIMARY KEY(reseau, conv, id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS messages_date ON messages(reseau, conv, date);
+CREATE TABLE IF NOT EXISTS contacts(
+  id TEXT PRIMARY KEY, nom TEXT NOT NULL, etat INTEGER NOT NULL, verifie INTEGER NOT NULL DEFAULT 0, securite TEXT NOT NULL DEFAULT '',
+  relais TEXT NOT NULL DEFAULT '', boite TEXT NOT NULL DEFAULT '', depot TEXT NOT NULL DEFAULT '', vu INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS reglages(cle TEXT PRIMARY KEY, valeur TEXT NOT NULL) WITHOUT ROWID;
 ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EtatContact {
+    /// Inconnu qui a écrit : en attente de ma décision.
+    Demande = 0,
+    Accepte = 1,
+    Bloque = 2,
+}
+
+impl EtatContact {
+    pub fn depuis(n: i64) -> Self {
+        match n {
+            1 => Self::Accepte,
+            2 => Self::Bloque,
+            _ => Self::Demande,
+        }
+    }
+}
+
+/// Contact Lazarus, tel que l'interface le voit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contact {
+    pub nom: String,
+    pub etat: EtatContact,
+    pub verifie: bool,
+    /// Numéro de sécurité (60 chiffres) ; vide tant que la clé du contact n'est pas connue.
+    pub securite: String,
+}
 
 pub struct Base {
     pub cx: Connection,
@@ -132,6 +163,10 @@ impl Base {
         .map(drop)
     }
 
+    pub fn nommer(&self, c: &IdConv, nom: &str) -> Res<()> {
+        self.cx.execute("UPDATE conversations SET titre=?3 WHERE reseau=?1 AND id=?2", params![c.reseau.cle(), c.id, nom]).map(drop)
+    }
+
     pub fn lus_jusqua(&self, c: &IdConv, id: i64) -> Res<()> {
         self.cx
             .execute(
@@ -141,11 +176,28 @@ impl Base {
             .map(drop)
     }
 
+    pub fn contact(&self, id: &str) -> Res<Option<Contact>> {
+        self.cx
+            .query_row("SELECT nom,etat,verifie,securite FROM contacts WHERE id=?1", [id], |r| {
+                Ok(Contact { nom: r.get(0)?, etat: EtatContact::depuis(r.get(1)?), verifie: r.get(2)?, securite: r.get(3)? })
+            })
+            .optional()
+    }
+
+    pub fn verifier_contact(&self, id: &str, oui: bool) -> Res<()> {
+        self.cx.execute("UPDATE contacts SET verifie=?2 WHERE id=?1 AND securite<>''", params![id, oui]).map(drop)
+    }
+
     pub fn oublier_reseau(&self, r: Reseau) -> Res<()> {
-        let tx = self.cx.unchecked_transaction()?;
-        tx.execute("DELETE FROM messages WHERE reseau=?1", [r.cle()])?;
-        tx.execute("DELETE FROM conversations WHERE reseau=?1", [r.cle()])?;
-        tx.commit()
+        // SAVEPOINT et non BEGIN : appelée aussi au milieu du lot d'événements.
+        self.cx.execute_batch("SAVEPOINT oubli")?;
+        for sql in ["DELETE FROM messages WHERE reseau=?1", "DELETE FROM conversations WHERE reseau=?1"] {
+            self.cx.execute(sql, [r.cle()])?;
+        }
+        if r == Reseau::Lazarus {
+            self.cx.execute("DELETE FROM contacts", [])?;
+        }
+        self.cx.execute_batch("RELEASE oubli")
     }
 
     pub fn reglage(&self, cle: &str) -> Res<Option<String>> {
@@ -172,7 +224,7 @@ fn lire_message(c: &IdConv, r: &Row<'_>) -> Res<Message> {
 /// Crée ou met à jour une conversation. Titre vide = on garde l'ancien. L'aperçu fourni ne sert que
 /// s'il est plus récent que les messages déjà connus.
 pub fn enregistrer_conversation(cx: &Connection, c: &Conversation, non_lus: Option<u32>) -> Res<()> {
-    let titre = if c.titre.is_empty() { &c.cle.id } else { &c.titre };
+    let titre = if c.titre.is_empty() { &titre_provisoire(&c.cle) } else { &c.titre };
     cx.execute(
         "INSERT INTO conversations(reseau,id,titre,groupe,non_lus,dernier,apercu) VALUES(?1,?2,?3,?4,ifnull(?5,0),?6,?7)
          ON CONFLICT(reseau,id) DO UPDATE SET
@@ -194,8 +246,15 @@ pub fn enregistrer_message(cx: &Connection, m: &Message, compter: bool) -> Res<b
     if nouveau {
         cx.execute(
             "INSERT OR IGNORE INTO conversations(reseau,id,titre) VALUES(?1,?2,?3)",
-            params![r, m.conv.id, if m.moi || m.auteur.is_empty() { &m.conv.id } else { &m.auteur }],
+            params![r, m.conv.id, titre_provisoire(&m.conv)],
         )?;
+        // Faute de mieux, une conversation à deux prend le nom que l'autre se donne.
+        if !m.moi && !m.auteur.is_empty() {
+            cx.execute(
+                "UPDATE conversations SET titre=?3 WHERE reseau=?1 AND id=?2 AND groupe=0 AND titre=?4",
+                params![r, m.conv.id, m.auteur, titre_provisoire(&m.conv)],
+            )?;
+        }
         cx.execute(
             "UPDATE conversations SET apercu=CASE WHEN ?3>=dernier THEN ?4 ELSE apercu END, dernier=max(dernier,?3), non_lus=non_lus+?5
              WHERE reseau=?1 AND id=?2",
@@ -203,6 +262,14 @@ pub fn enregistrer_message(cx: &Connection, m: &Message, compter: bool) -> Res<b
         )?;
     }
     Ok(nouveau)
+}
+
+/// Titre d'une conversation dont on ignore le nom : le numéro pour WhatsApp, sinon l'identifiant.
+fn titre_provisoire(c: &IdConv) -> String {
+    match c.id.strip_suffix("@s.whatsapp.net") {
+        Some(n) if c.reseau == Reseau::WhatsApp => format!("+{n}"),
+        _ => c.id.clone(),
+    }
 }
 
 fn rafraichir(cx: &Connection, c: &IdConv) -> Res<()> {

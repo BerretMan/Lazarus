@@ -2,6 +2,8 @@
 use crate::ui::{comptes, fil, liste, theme};
 use crate::{clipboard, insets, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
+use lazarus_core::base::{Contact, EtatContact};
+use lazarus_core::connecteur::Commande;
 use lazarus_core::hub::Hub;
 use lazarus_core::modele::{Conversation, IdConv, Message};
 use std::time::Duration;
@@ -14,6 +16,10 @@ pub struct App {
     conversations: Vec<Conversation>,
     active: Option<IdConv>,
     messages: Vec<Message>,
+    /// Contact Lazarus de la conversation ouverte.
+    contact: Option<Contact>,
+    fiche: bool,
+    bloquer: bool,
     brouillon: String,
     filtre: liste::Filtre,
     comptes: comptes::Comptes,
@@ -35,6 +41,9 @@ impl App {
             conversations: vec![],
             active: None,
             messages: vec![],
+            contact: None,
+            fiche: false,
+            bloquer: false,
             brouillon: String::new(),
             filtre: Default::default(),
             comptes: Default::default(),
@@ -67,6 +76,10 @@ impl App {
         if let Some(c) = &self.active {
             let m = self.hub.base().messages(c, MAX_MESSAGES);
             self.messages = self.signaler(m);
+            if let Some(c) = self.active.clone().filter(|c| c.reseau.chiffre()) {
+                let k = self.hub.base().contact(&c.id);
+                self.contact = self.signaler(k);
+            }
         }
     }
 
@@ -82,6 +95,7 @@ impl App {
         self.voir_comptes = false;
         self.messages.clear();
         self.brouillon.clear();
+        (self.contact, self.fiche, self.bloquer) = (None, false, false);
         self.active = c;
         if let Some(c) = self.active.clone() {
             let (o, b) = (self.hub.ouvrir(&c), self.hub.base().brouillon(&c));
@@ -108,6 +122,9 @@ impl App {
         }
         if r.change {
             self.recharger();
+        }
+        if r.ouvrir.is_some() {
+            self.choisir(r.ouvrir);
         }
     }
 
@@ -176,7 +193,9 @@ impl App {
                 }
             });
         });
-        let reseaux = self.hub.reseaux();
+        // Un filtre sans conversation ne mènerait à rien.
+        let mut reseaux = self.hub.reseaux();
+        reseaux.retain(|r| self.conversations.iter().any(|c| c.cle.reseau == *r));
         let choix = liste::afficher(ui, &mut self.filtre, &reseaux, &self.conversations, self.active.as_ref());
         if choix.is_some() {
             self.choisir(choix);
@@ -221,22 +240,46 @@ impl App {
             return;
         };
         let mut a = fil::Actions::default();
-        fil::entete(ui, &c, mobile, &mut a);
+        fil::entete(ui, &c, self.contact.as_ref(), mobile, &mut a);
         ui.separator();
-        egui::Panel::bottom("saisie").frame(egui::Frame::new().inner_margin(Margin::symmetric(0, 8))).show_separator_line(false).show(
-            ui,
-            |ui| {
-                let r = fil::saisie(ui, &mut self.brouillon, c.cle.reseau.nom(), mobile, &mut a);
-                if std::mem::take(&mut self.focus_saisie) && !mobile {
-                    r.request_focus();
-                }
-                if r.lost_focus() {
-                    self.garder_brouillon();
-                }
-            },
-        );
-        fil::messages(ui, &c, &self.messages, &mut a);
+        if self.fiche {
+            fil::fiche(ui, &c.titre, self.contact.as_ref(), &mut self.bloquer, &mut a);
+        } else {
+            let demande = self.contact.as_ref().is_some_and(|k| k.etat == EtatContact::Demande);
+            egui::Panel::bottom("saisie").frame(egui::Frame::new().inner_margin(Margin::symmetric(0, 8))).show_separator_line(false).show(
+                ui,
+                |ui| {
+                    if demande {
+                        return fil::demande(ui, &c.titre, &mut a);
+                    }
+                    let r = fil::saisie(ui, &mut self.brouillon, c.cle.reseau.nom(), mobile, &mut a);
+                    if std::mem::take(&mut self.focus_saisie) && !mobile {
+                        r.request_focus();
+                    }
+                    if r.lost_focus() {
+                        self.garder_brouillon();
+                    }
+                },
+            );
+            fil::messages(ui, &c, &self.messages, &mut a);
+        }
 
+        if a.details {
+            (self.fiche, self.bloquer) = (!self.fiche, false);
+        }
+        if let Some(v) = a.verifie {
+            let r = self.hub.base().verifier_contact(&c.cle.id, v);
+            self.signaler(r);
+            self.recharger();
+        }
+        if a.accepter {
+            self.hub.commander(c.cle.reseau, Commande::AccepterContact { conv: c.cle.id.clone() });
+        }
+        if a.bloquer {
+            self.hub.commander(c.cle.reseau, Commande::BloquerContact { conv: c.cle.id.clone() });
+            self.choisir(None);
+            return;
+        }
         if a.envoyer && !self.brouillon.trim().is_empty() {
             let r = self.hub.envoyer(&c.cle, &self.brouillon);
             let ok = r.is_ok();
@@ -254,6 +297,9 @@ impl App {
             self.recharger();
         }
         if a.retour {
+            if std::mem::take(&mut self.fiche) {
+                return;
+            }
             self.choisir(None);
         }
     }
@@ -314,6 +360,8 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape)) {
             if self.voir_comptes {
                 self.voir_comptes = false;
+            } else if self.fiche {
+                self.fiche = false;
             } else if mobile && self.active.is_some() {
                 self.choisir(None);
             }

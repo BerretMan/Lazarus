@@ -1,0 +1,14 @@
+{
+  "name": "lazarus-relais",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "test": "node --test --experimental-strip-types test/*.test.ts",
+    "dev": "node --experimental-strip-types test/dev-server.ts",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

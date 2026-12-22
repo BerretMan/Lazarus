@@ -139,3 +139,25 @@ fn lus_jusqua_ne_touche_que_mes_messages_envoyes() {
     let lus: Vec<_> = h.base().messages(&c, 9).unwrap().into_iter().filter(|m| m.etat == Etat::Lu).map(|m| m.id).collect();
     assert_eq!(lus, ["1"]);
 }
+
+#[test]
+fn un_nom_connu_n_est_pas_remplace_par_celui_du_message() {
+    let (mut h, _) = hub();
+    let e = h.emetteur(Reseau::WhatsApp);
+    let id = "33600000000@s.whatsapp.net";
+    let m = |i: &str, moi, auteur: &str| Message { conv: IdConv::new(Reseau::WhatsApp, id), auteur: auteur.into(), ..msg(i, moi, 1) };
+    let titre = |h: &mut Hub| {
+        h.relever();
+        h.conversations().unwrap()[0].titre.clone()
+    };
+    e.emettre(Evenement::Nom { conv: id.into(), nom: "Fantôme".into() });
+    h.relever();
+    assert!(h.conversations().unwrap().is_empty());
+    e.emettre(Evenement::Message { msg: m("1", true, ""), nouveau: false });
+    assert_eq!(titre(&mut h), "+33600000000");
+    e.emettre(Evenement::Message { msg: m("2", false, "pseudo"), nouveau: false });
+    assert_eq!(titre(&mut h), "pseudo");
+    e.emettre(Evenement::Nom { conv: id.into(), nom: "Camille".into() });
+    e.emettre(Evenement::Message { msg: m("3", false, "autre pseudo"), nouveau: false });
+    assert_eq!(titre(&mut h), "Camille");
+}

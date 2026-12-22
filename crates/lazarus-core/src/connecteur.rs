@@ -20,6 +20,14 @@ pub enum Commande {
     ChargerHistorique {
         conv: String,
     },
+    /// Lazarus : ajoute un contact à partir de son ticket.
+    AjouterContact(String),
+    AccepterContact {
+        conv: String,
+    },
+    BloquerContact {
+        conv: String,
+    },
     /// Ferme la session et efface les identifiants enregistrés.
     Deconnecter,
 }
@@ -33,6 +41,9 @@ impl std::fmt::Debug for Commande {
             Commande::Envoyer { .. } => "Envoyer(…)",
             Commande::MarquerLu { .. } => "MarquerLu",
             Commande::ChargerHistorique { .. } => "ChargerHistorique",
+            Commande::AjouterContact(_) => "AjouterContact(…)",
+            Commande::AccepterContact { .. } => "AccepterContact",
+            Commande::BloquerContact { .. } => "BloquerContact",
             Commande::Deconnecter => "Deconnecter",
         })
     }
@@ -57,6 +68,11 @@ pub enum EtatConnexion {
         contenu: String,
         aide: String,
     },
+    /// Code à recopier dans l'appli officielle.
+    Code {
+        code: String,
+        aide: String,
+    },
     Attend(Demande),
     Connecte {
         compte: String,
@@ -75,10 +91,25 @@ pub enum Evenement {
         conv: Conversation,
         non_lus: Option<u32>,
     },
+    /// Nom appris après coup ; sans effet si la conversation n'existe pas encore.
+    Nom {
+        conv: String,
+        nom: String,
+    },
     /// `nouveau` = arrivé en direct (compteur de non-lus, notification) ; faux pour l'historique.
     Message {
         msg: Message,
         nouveau: bool,
+    },
+    /// Message reçu que le connecteur a déjà écrit dans la base (même transaction que l'état de chiffrement).
+    DejaEnregistre(Message),
+    /// Mon ticket de contact Lazarus, à montrer ou à copier.
+    Ticket(String),
+    /// La base a changé sans autre détail.
+    Rafraichir,
+    /// Montrer cette conversation (contact ajouté).
+    Ouvrir {
+        conv: String,
     },
     /// Suite d'un envoi : `distant` remplace l'identifiant local.
     Accuse {

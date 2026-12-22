@@ -1,6 +1,7 @@
 //! Fil d'une conversation et saisie.
 use super::{couleur, liste, theme};
 use eframe::egui::{self, Key, Modifiers, RichText};
+use lazarus_core::base::Contact;
 use lazarus_core::modele::{Conversation, Etat, Message};
 
 #[derive(Default)]
@@ -9,6 +10,9 @@ pub struct Actions {
     pub renvoyer: Option<String>,
     pub retour: bool,
     pub details: bool,
+    pub accepter: bool,
+    pub bloquer: bool,
+    pub verifie: Option<bool>,
 }
 
 /// Bouton retour 44 x 44, chevron dessiné.
@@ -24,7 +28,7 @@ pub fn retour(ui: &mut egui::Ui) -> bool {
     rep.clicked()
 }
 
-pub fn entete(ui: &mut egui::Ui, c: &Conversation, mobile: bool, a: &mut Actions) {
+pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, mobile: bool, a: &mut Actions) {
     ui.horizontal(|ui| {
         if mobile && retour(ui) {
             a.retour = true;
@@ -37,15 +41,80 @@ pub fn entete(ui: &mut egui::Ui, c: &Conversation, mobile: bool, a: &mut Actions
                     let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
                     liste::cadenas(ui.painter(), r.center(), couleur(c.cle.reseau));
                 }
-                let t = if c.cle.reseau.chiffre() { "Chiffré de bout en bout" } else { c.cle.reseau.nom() };
+                let t = match (c.cle.reseau.chiffre(), contact.is_some_and(|k| k.verifie)) {
+                    (true, true) => "Chiffré, contact vérifié",
+                    (true, false) => "Chiffré de bout en bout",
+                    _ => c.cle.reseau.nom(),
+                };
                 ui.label(RichText::new(t).font(theme::regular(13.0)).color(couleur(c.cle.reseau)));
             });
         });
         if c.cle.reseau.chiffre() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                a.details |= ui.button("Vérifier").on_hover_text("Numéro de sécurité").clicked();
+                a.details |= ui.button("Contact").on_hover_text("Numéro de sécurité et blocage").clicked();
             });
         }
+    });
+}
+
+/// Remplace la saisie tant que l'inconnu n'est pas accepté.
+pub fn demande(ui: &mut egui::Ui, nom: &str, a: &mut Actions) {
+    theme::card(ui, egui::Margin::same(14), |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(format!("{nom} veut vous écrire")).font(theme::bold(16.0)));
+        ui.label(RichText::new("Ce nom est choisi par la personne. Acceptez seulement si vous la connaissez.").color(theme::MUTED()));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            a.accepter |= theme::bouton(ui, "Accepter", theme::Role::Primary, theme::ACCENT(), false);
+            a.bloquer |= theme::bouton(ui, "Bloquer", theme::Role::Destructive, theme::ACCENT(), false);
+        });
+    });
+}
+
+/// Page du contact : numéro de sécurité à comparer, et blocage.
+pub fn fiche(ui: &mut egui::Ui, nom: &str, k: Option<&Contact>, bloquer: &mut bool, a: &mut Actions) {
+    egui::ScrollArea::vertical().id_salt("fiche").auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_max_width(560.0);
+        ui.add_space(8.0);
+        ui.label(RichText::new("Numéro de sécurité").font(theme::bold(17.0)));
+        match k.filter(|k| !k.securite.is_empty()) {
+            None => {
+                ui.label(RichText::new("Il apparaîtra après le premier message échangé.").color(theme::MUTED()));
+            }
+            Some(k) => {
+                ui.label(RichText::new(format!("Comparez ces chiffres avec ceux de {nom}, de vive voix ou côte à côte. S'ils sont identiques, personne ne s'est glissé entre vous.")).color(theme::MUTED()));
+                ui.add_space(8.0);
+                // Le sceau de la conversation : douze groupes de cinq chiffres, lisibles à voix haute.
+                theme::card_ex(ui, theme::sceau_fond(), egui::Stroke::new(1.0, theme::SCEAU()), 14, egui::Margin::same(16), |ui| {
+                    let groupes: Vec<&str> = (0..12).filter_map(|i| k.securite.get(i * 5..i * 5 + 5)).collect();
+                    egui::Grid::new("securite").num_columns(4).spacing([18.0, 10.0]).show(ui, |ui| {
+                        for ligne in groupes.chunks(4) {
+                            ligne.iter().for_each(|g| {
+                                ui.label(RichText::new(*g).font(theme::mono_bold(18.0)).color(theme::TEXT()));
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                let mut v = k.verifie;
+                if theme::reglage(ui, &mut v, "Contact vérifié", Some("À activer après avoir comparé les chiffres."), theme::ACCENT()) {
+                    a.verifie = Some(v);
+                }
+            }
+        }
+        ui.add_space(20.0);
+        if !*bloquer {
+            *bloquer = theme::bouton(ui, "Bloquer ce contact…", theme::Role::Normal, theme::ACCENT(), false);
+            return;
+        }
+        ui.label(format!("Bloquer {nom} et effacer cette conversation de cet appareil ? Ses messages ne vous parviendront plus."));
+        ui.horizontal(|ui| {
+            if theme::bouton(ui, "Annuler", theme::Role::Normal, theme::ACCENT(), false) {
+                *bloquer = false;
+            }
+            a.bloquer |= theme::bouton(ui, "Bloquer", theme::Role::Destructive, theme::ACCENT(), false);
+        });
     });
 }
 

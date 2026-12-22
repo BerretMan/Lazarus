@@ -1,7 +1,7 @@
 //! Cycle de vie commun : attente, connexion, reprise après coupure, déconnexion.
-use lazarus_core::connecteur::{Commande, Connecteur, Demande, Emetteur, EtatConnexion, Evenement};
-use lazarus_core::modele::{Etat, Reseau};
-use lazarus_core::supervision::{contenir, delai};
+use crate::connecteur::{Commande, Connecteur, Demande, Emetteur, EtatConnexion, Evenement};
+use crate::modele::{Etat, Reseau};
+use crate::supervision::{contenir, delai};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,6 +90,10 @@ async fn piloter<S: Session>(s: Arc<S>, rx: Arc<Mutex<mpsc::UnboundedReceiver<Co
                     s.effacer();
                     e.etat(EtatConnexion::Absent);
                     (actif, attente) = (false, None);
+                }
+                // Un clic sans effet et sans explication serait pire qu'un refus.
+                Commande::AjouterContact(_) | Commande::AccepterContact { .. } | Commande::BloquerContact { .. } => {
+                    e.emettre(Evenement::Avis("Hors ligne. Réessayez une fois la connexion revenue.".into()));
                 }
                 _ => {}
             }

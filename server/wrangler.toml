@@ -1,0 +1,27 @@
+name = "lazarus-relais"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# 1. `npx wrangler d1 create lazarus-relais`, puis coller l'identifiant obtenu ci-dessous ;
+# 2. `npx wrangler d1 execute lazarus-relais --remote --file=schema.sql` ;
+# 3. `npx wrangler deploy`.
+[[d1_databases]]
+binding = "DB"
+database_name = "lazarus-relais"
+database_id = "A_REMPLACER"
+
+[[durable_objects.bindings]]
+name = "REVEIL"
+class_name = "Reveil"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Reveil"]
+
+# Purge des messages et compteurs périmés.
+[triggers]
+crons = ["17 3 * * *"]
+
+# Pas de journal des requêtes : il contiendrait les adresses IP et les destinataires.
+[observability]
+enabled = false

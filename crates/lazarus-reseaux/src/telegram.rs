@@ -1,5 +1,4 @@
 //! Telegram par MTProto (`grammers`), API ouverte aux clients tiers.
-use crate::pilote::{Fin, Ordres, Session, demander, echec};
 use grammers_client::client::UpdateStream;
 use grammers_client::media::Media;
 use grammers_client::message::Message as MsgTg;
@@ -11,6 +10,7 @@ use grammers_session::types::{ChannelState, DcOption, PeerId, PeerInfo, PeerRef,
 use grammers_session::{BoxFuture, Session as SessionTg, SessionData};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::modele::{Conversation, Etat, IdConv, Message, Reseau};
+use lazarus_core::pilote::{Fin, Ordres, Session, demander, echec};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
@@ -301,7 +301,7 @@ impl Vie {
                             }
                         });
                     },
-                    Some(Commande::Connecter | Commande::Repondre(_)) => {}
+                    Some(_) => {}
                 }
             }
         }

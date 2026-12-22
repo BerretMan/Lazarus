@@ -8,6 +8,8 @@ use std::sync::{Arc, mpsc};
 /// Ce que l'interface doit savoir après `Hub::relever`.
 #[derive(Default)]
 pub struct Releve {
+    /// Conversation à montrer.
+    pub ouvrir: Option<IdConv>,
     /// La base a changé : relire les listes.
     pub change: bool,
     /// Messages arrivés en direct, à notifier.
@@ -19,6 +21,7 @@ pub struct Hub {
     base: Base,
     connecteurs: BTreeMap<Reseau, Box<dyn Connecteur>>,
     etats: BTreeMap<Reseau, EtatConnexion>,
+    ticket: Option<String>,
     tx: mpsc::Sender<(Reseau, Evenement)>,
     rx: mpsc::Receiver<(Reseau, Evenement)>,
     reveil: Arc<dyn Fn() + Send + Sync>,
@@ -28,7 +31,7 @@ impl Hub {
     pub fn new(base: Base, reveil: Arc<dyn Fn() + Send + Sync>) -> Res<Self> {
         base.envois_interrompus()?;
         let (tx, rx) = mpsc::channel();
-        Ok(Self { base, connecteurs: BTreeMap::new(), etats: BTreeMap::new(), tx, rx, reveil })
+        Ok(Self { base, connecteurs: BTreeMap::new(), etats: BTreeMap::new(), ticket: None, tx, rx, reveil })
     }
 
     pub fn emetteur(&self, r: Reseau) -> Emetteur {
@@ -45,6 +48,10 @@ impl Hub {
 
     pub fn etat(&self, r: Reseau) -> EtatConnexion {
         self.etats.get(&r).cloned().unwrap_or_default()
+    }
+
+    pub fn ticket(&self) -> Option<&str> {
+        self.ticket.as_deref()
     }
 
     pub fn base(&self) -> &Base {
@@ -111,14 +118,14 @@ impl Hub {
         }
         rel.change = true;
         // Une seule transaction par lot : un gros historique ne gèle pas l'interface.
-        let groupe = self.base.cx.execute_batch("SAVEPOINT lot").is_ok();
+        let groupe = self.base.cx.execute_batch("BEGIN IMMEDIATE").is_ok();
         for (r, e) in lot {
             if let Err(err) = self.appliquer(r, e, &mut rel) {
                 log::error!("base locale ({}) : {err}", r.cle());
                 rel.avis.push((r, "Écriture impossible dans la base locale".into()));
             }
         }
-        if groupe && let Err(err) = self.base.cx.execute_batch("RELEASE lot") {
+        if groupe && let Err(err) = self.base.cx.execute_batch("COMMIT") {
             log::error!("base locale : {err}");
         }
         rel
@@ -130,6 +137,13 @@ impl Hub {
         let cle = |id: String| IdConv::new(r, id);
         match e {
             Evenement::Etat(s) => {
+                if s == EtatConnexion::Absent {
+                    if r == Reseau::Lazarus {
+                        self.ticket = None;
+                    }
+                    // Un message a pu arriver entre la demande de déconnexion et son exécution.
+                    b.oublier_reseau(r)?;
+                }
                 self.etats.insert(r, s);
             }
             Evenement::Conversation { mut conv, non_lus } => {
@@ -143,9 +157,14 @@ impl Hub {
                     rel.nouveaux.push(msg);
                 }
             }
+            Evenement::DejaEnregistre(msg) => rel.nouveaux.push(msg),
+            Evenement::Ticket(t) => self.ticket = Some(t),
+            Evenement::Rafraichir => {}
+            Evenement::Ouvrir { conv } => rel.ouvrir = Some(cle(conv)),
             Evenement::Accuse { conv, local, distant, etat } => {
                 b.accuser(&cle(conv), &local, distant.as_deref(), etat)?;
             }
+            Evenement::Nom { conv, nom } => b.nommer(&cle(conv), &nom)?,
             Evenement::LuAilleurs { conv } => b.marquer_lu(&cle(conv))?,
             Evenement::LusJusqua { conv, id } => b.lus_jusqua(&cle(conv), id)?,
             Evenement::Avis(t) => rel.avis.push((r, t)),

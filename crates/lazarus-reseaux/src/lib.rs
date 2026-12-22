@@ -1,17 +1,24 @@
-//! Connecteurs des messageries externes. Chacun implémente `pilote::Session` ; le pilote gère le reste.
-pub mod pilote;
+//! Connecteurs des messageries externes. Chacun implémente `lazarus_core::pilote::Session` ; le pilote gère le reste.
 #[cfg(feature = "telegram")]
 pub mod telegram;
+#[cfg(feature = "whatsapp")]
+pub mod whatsapp;
 
 use lazarus_core::connecteur::{Commande, Connecteur};
 use lazarus_core::hub::Hub;
 use lazarus_core::modele::Reseau;
+use lazarus_core::pilote::Pilote;
 use std::path::Path;
 
 /// Ajoute au hub tous les connecteurs compilés. Ceux qui ont une session enregistrée se reconnectent seuls.
-pub fn brancher(hub: &mut Hub, dossier: &Path, rt: &tokio::runtime::Handle) {
+pub fn brancher(hub: &mut Hub, dossier: &Path, rt: &tokio::runtime::Handle) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let lazarus = lazarus_chiffre::service::Lazarus::new(&dossier.join("lazarus.db"))?;
+    hub.ajouter(Box::new(Pilote::new(lazarus, hub.emetteur(Reseau::Lazarus), rt)));
+    #[cfg(feature = "whatsapp")]
+    hub.ajouter(Box::new(Pilote::new(whatsapp::WhatsApp::new(dossier), hub.emetteur(Reseau::WhatsApp), rt)));
     #[cfg(feature = "telegram")]
-    hub.ajouter(Box::new(pilote::Pilote::new(telegram::Telegram::new(dossier), hub.emetteur(Reseau::Telegram), rt)));
+    hub.ajouter(Box::new(Pilote::new(telegram::Telegram::new(dossier), hub.emetteur(Reseau::Telegram), rt)));
+    Ok(())
 }
 
 /// Conversations factices sur les quatre réseaux, pour essayer l'interface sans compte.

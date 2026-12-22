@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lazarus-core", "crates/lazarus-reseaux", "crates/lazarus-ui", "apps/desktop", "apps/android"]
+members = ["crates/lazarus-chiffre", "crates/lazarus-core", "crates/lazarus-reseaux", "crates/lazarus-ui", "apps/desktop", "apps/android"]
 default-members = ["apps/desktop"]
 
 [workspace.package]
@@ -11,6 +11,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
+lazarus-chiffre = { path = "crates/lazarus-chiffre" }
 lazarus-core = { path = "crates/lazarus-core" }
 lazarus-reseaux = { path = "crates/lazarus-reseaux" }
 lazarus-ui = { path = "crates/lazarus-ui" }
@@ -23,7 +24,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "6"
-thiserror = "2"
 getrandom = "0.3"
 log = "0.4"
 tokio-rustls = "0.26.6"
