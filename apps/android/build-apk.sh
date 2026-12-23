@@ -32,6 +32,18 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target/android}
 # 26 comme minSdkVersion : libaaudio, le son des vidéos, n'existe pas avant.
 (cd "$ROOT" && cargo ndk --platform 26 "${NDK_T[@]}" -o "$OUT/lib" build -p lazarus-android "${FLAGS[@]}")
 
+# Le décodeur vidéo est en C++ : sans cette bibliothèque à côté de la nôtre, l'appli se ferme dès l'ouverture.
+SYSROOT=$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/sysroot/usr/lib | head -1)
+for d in "$OUT"/lib/*/; do
+  case $(basename "$d") in
+    arm64-v8a) T=aarch64-linux-android ;;
+    armeabi-v7a) T=arm-linux-androideabi ;;
+    x86_64) T=x86_64-linux-android ;;
+    *) echo "Architecture inconnue : $d"; exit 1 ;;
+  esac
+  cp "$SYSROOT/$T/libc++_shared.so" "$d"
+done
+
 # Ressources + manifeste ; `--java` génère R.java (identifiants des ressources) pour le code Java.
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 "$BT/aapt2" compile --dir "$HERE/res" -o "$OUT/res.zip"
