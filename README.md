@@ -29,7 +29,8 @@ Qui exploite le relais peut toutefois rapprocher les adresses IP et les horaires
 - WhatsApp et Instagram n'autorisent pas les clients non officiels et peuvent suspendre un compte. Commencez avec un compte secondaire.
 - Lazarus n'ajoute aucun chiffrement à WhatsApp, Telegram ou Instagram.
 - Un compte Lazarus vit sur un seul appareil. Le perdre, c'est perdre le compte. PC et téléphone sont deux contacts distincts.
-- Instagram passe par l'interface non documentée de son site : relève toutes les 45 s environ, et elle peut cesser de marcher sans prévenir. La connexion se fait avec le cookie `sessionid` du navigateur.
+- Instagram passe par l'interface non documentée de son site : relève toutes les 45 s environ, et elle peut cesser de marcher sans prévenir. La connexion se fait dans une fenêtre Chrome ou Chromium séparée, sur le site d'Instagram, ou en collant le cookie `sessionid`.
+- Images, GIF et photos de profil sont reçus partout ; l'envoi d'images marche partout sauf sur Instagram. Réactions et modifications : WhatsApp et Telegram pour l'instant.
 - Pas encore de groupes chiffrés, d'envoi de médias, d'appels, ni de réception Android quand l'appli est fermée.
 
 ## Compiler
