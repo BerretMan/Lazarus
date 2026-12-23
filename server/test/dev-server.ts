@@ -11,11 +11,13 @@ export function fauxD1(fichier = ":memory:") {
   // Les tests ouvrent le même fichier : attendre son tour plutôt que répondre 500.
   db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000");
   db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  /** Taille de base annoncée, comme le fait D1. */
+  const taille = { octets: 0 };
   const prepare = (sql: string) => ({
     bind: (...v: any[]) => ({
       first: async () => (db.prepare(sql).get(...v) as any) ?? null,
       all: async () => ({ results: db.prepare(sql).all(...v) as any[] }),
-      run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...v).changes) } }),
+      run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...v).changes), size_after: taille.octets } }),
       _run: () => db.prepare(sql).run(...v),
     }),
   });
@@ -29,7 +31,7 @@ export function fauxD1(fichier = ":memory:") {
       throw e;
     }
   };
-  return { db, d1: { prepare, batch } as any };
+  return { db, taille, d1: { prepare, batch } as any };
 }
 
 export function demarrer(port: number, fichier?: string) {

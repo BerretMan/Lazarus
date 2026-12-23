@@ -6,6 +6,11 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// Relais proposé d'office : c'est ici, et seulement ici, qu'on écrit l'adresse une fois `server/` déployé, par exemple
+/// `https://lazarus-relais.<sous-domaine>.workers.dev`. Vide : l'appli demande l'adresse à l'inscription.
+/// `LAZARUS_RELAIS`, au lancement puis à la compilation, passe avant.
+pub const RELAIS_PUBLIC: &str = "";
+
 const MAX_REPONSE: usize = 8 * 1024 * 1024;
 /// Près d'un Mio sur un réseau mobile faible.
 const DELAI_MORCEAU: Duration = Duration::from_secs(180);

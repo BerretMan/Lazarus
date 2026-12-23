@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let f = std::path::Path::new(dossier).join("lazarus.db");
     let rt = tokio::runtime::Runtime::new()?;
     let mut hub = Hub::new(Base::ouvrir(&f)?, Arc::new(|| {}))?;
-    hub.ajouter(Box::new(Pilote::new(Lazarus::new(&f)?, hub.emetteur(L), rt.handle())));
+    hub.ajouter(Box::new(Pilote::new(Lazarus::avec_relais(&f, None)?, hub.emetteur(L), rt.handle())));
     hub.commander(L, Commande::Connecter);
     let (mut avant, mut pret) = (EtatConnexion::Absent, false);
     // Images demandées, à renvoyer une fois téléchargées.

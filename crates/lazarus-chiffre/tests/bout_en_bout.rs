@@ -53,11 +53,15 @@ struct Appli {
 
 impl Appli {
     fn lancer(dossier: &Path) -> Self {
+        Self::avec_relais(dossier, None)
+    }
+
+    fn avec_relais(dossier: &Path, relais: Option<String>) -> Self {
         std::fs::create_dir_all(dossier).unwrap();
         let f = dossier.join("lazarus.db");
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let mut hub = Hub::new(Base::ouvrir(&f).unwrap(), Arc::new(|| {})).unwrap();
-        hub.ajouter(Box::new(Pilote::new(Lazarus::new(&f).unwrap(), hub.emetteur(Reseau::Lazarus), rt.handle())));
+        hub.ajouter(Box::new(Pilote::new(Lazarus::avec_relais(&f, relais).unwrap(), hub.emetteur(Reseau::Lazarus), rt.handle())));
         Self { rt: Some(rt), hub, recus: vec![] }
     }
 
@@ -458,4 +462,17 @@ fn deux_applis_un_relais() {
     assert!(a.conv().is_none() && a.hub.ticket().is_none());
     a.arreter();
     b.arreter();
+}
+
+#[test]
+fn relais_connu_seul_le_nom_est_demande() {
+    let d = dossier();
+    let r = Relais::lancer(0, &d.0.join("relais.db"));
+    let mut a = Appli::avec_relais(&d.0.join("a"), Some(r.1.clone()));
+    a.hub.commander(Reseau::Lazarus, Commande::Connecter);
+    a.attendre("question", |a| matches!(a.hub.etat(Reseau::Lazarus), EtatConnexion::Attend(_)));
+    assert!(matches!(a.hub.etat(Reseau::Lazarus), EtatConnexion::Attend(d) if d.titre == "Votre nom"));
+    a.hub.commander(Reseau::Lazarus, Commande::Repondre("Alice".into()));
+    a.connecte();
+    a.arreter();
 }

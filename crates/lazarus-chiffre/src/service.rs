@@ -1,7 +1,7 @@
 //! Connecteur « Lazarus » : relie le coffre, le relais et l'appli.
 use crate::coffre::{Action, Coffre, Compte, Depot, Erreur, MAX_PHOTO, Quoi, Recu};
 use crate::piece::{MORCEAU, Piece};
-use crate::relais::{Panne, Relais};
+use crate::relais::{Panne, RELAIS_PUBLIC, Relais};
 use crate::ticket::relais_valide;
 use futures_util::{SinkExt, StreamExt};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
@@ -27,12 +27,19 @@ const EN_MEME_TEMPS: usize = 3;
 
 pub struct Lazarus {
     coffre: Mutex<Coffre>,
+    /// Relais proposé à l'inscription ; `None` : le demander.
+    relais: Option<String>,
 }
 
 impl Lazarus {
     /// `fichier` : la base de l'appli elle-même.
     pub fn new(fichier: &Path) -> rusqlite::Result<Self> {
-        Ok(Self { coffre: Mutex::new(Coffre::ouvrir(fichier)?) })
+        Self::avec_relais(fichier, relais_par_defaut())
+    }
+
+    /// Relais imposé, ou demandé si `None` : les essais ne touchent ainsi jamais le relais public.
+    pub fn avec_relais(fichier: &Path, relais: Option<String>) -> rusqlite::Result<Self> {
+        Ok(Self { coffre: Mutex::new(Coffre::ouvrir(fichier)?), relais })
     }
 
     /// Verrou toujours bref : jamais gardé pendant un appel réseau.
@@ -61,8 +68,12 @@ fn refuser_reaction(e: &Emetteur, conv: String, id: String, x: Erreur) {
 }
 
 fn relais_par_defaut() -> Option<String> {
-    let v = std::env::var("LAZARUS_RELAIS").ok().or(option_env!("LAZARUS_RELAIS").map(str::to_string))?;
-    relais_valide(&v)
+    choisir_relais([&std::env::var("LAZARUS_RELAIS").unwrap_or_default(), option_env!("LAZARUS_RELAIS").unwrap_or_default(), RELAIS_PUBLIC])
+}
+
+/// Le premier renseigné décide. S'il est invalide on demandera l'adresse, plutôt que d'en prendre une autre en silence.
+fn choisir_relais(l: [&str; 3]) -> Option<String> {
+    relais_valide(l.into_iter().find(|v| !v.trim().is_empty())?)
 }
 
 enum Stop {
@@ -190,7 +201,7 @@ impl Vie {
     }
 
     async fn inscrire(&self, o: &mut Ordres) -> Result<Option<Compte>, Stop> {
-        let relais = match relais_par_defaut() {
+        let relais = match self.l.relais.clone() {
             Some(r) => r,
             None => {
                 let mut aide = "Celle du serveur qui transporte les messages, par exemple https://relais.example.";
@@ -699,5 +710,21 @@ impl Vie {
             self.l.c().renouvele()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordre_des_relais() {
+        let (a, b, c) = ("https://a.example", "https://b.example", "https://c.example");
+        assert_eq!(choisir_relais([a, b, c]).as_deref(), Some(a));
+        assert_eq!(choisir_relais(["", b, c]).as_deref(), Some(b));
+        assert_eq!(choisir_relais(["", " ", c]).as_deref(), Some(c));
+        assert_eq!(choisir_relais(["", "", ""]), None);
+        assert_eq!(choisir_relais(["http://a.example", b, c]), None, "jamais un autre relais en silence");
+        assert!(RELAIS_PUBLIC.is_empty() || relais_valide(RELAIS_PUBLIC).is_some());
     }
 }

@@ -53,7 +53,7 @@ npm test
 npm run dev -- 8788        # relais local
 ```
 
-Le déploiement sur Cloudflare est décrit dans `server/wrangler.toml`. L'adresse obtenue se donne à l'appli par `LAZARUS_RELAIS`, ou à la première connexion.
+Le déploiement sur Cloudflare est décrit dans `server/wrangler.toml`. L'adresse obtenue s'écrit dans `RELAIS_PUBLIC` (`crates/lazarus-chiffre/src/relais.rs`) : l'inscription ne demande alors plus que le nom. `LAZARUS_RELAIS` passe avant ; sans l'un ni l'autre, l'appli demande l'adresse.
 
 ## Licence
 
