@@ -3319,6 +3319,8 @@ dependencies = [
 name = "lazarus-reseaux"
 version = "0.1.0"
 dependencies = [
+ "aes 0.9.4",
+ "cbc",
  "getrandom 0.3.4",
  "grammers-client",
  "grammers-mtsender",
@@ -3328,6 +3330,7 @@ dependencies = [
  "lazarus-core",
  "log",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

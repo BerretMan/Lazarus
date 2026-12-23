@@ -54,19 +54,37 @@ pub fn echec(e: &Emetteur, conv: String, local: String) {
     e.emettre(Evenement::Accuse { conv, local, distant: None, etat: Etat::Echec });
 }
 
+pub enum Reponse {
+    Texte(String),
+    Navigateur,
+}
+
 /// Pose une question et attend la réponse. `None` : l'utilisateur renonce (ou l'appli se ferme).
 pub async fn demander(ordres: &mut Ordres, e: &Emetteur, titre: &str, aide: &str, secret: bool) -> Option<String> {
-    e.etat(EtatConnexion::Attend(Demande { titre: titre.into(), aide: aide.into(), secret }));
+    let d = Demande { titre: titre.into(), aide: aide.into(), secret, navigateur: false, souci: String::new() };
     loop {
-        match ordres.recv().await? {
-            Commande::Repondre(r) => {
-                e.etat(EtatConnexion::EnCours);
-                return Some(r);
-            }
-            Commande::Deconnecter => return None,
-            Commande::Envoyer { conv, local, .. } => echec(e, conv, local),
-            _ => {}
+        if let Reponse::Texte(t) = questionner(ordres, e, d.clone()).await? {
+            return Some(t);
         }
+    }
+}
+
+/// Comme `demander`, avec en plus le choix du navigateur si la question le propose.
+pub async fn questionner(ordres: &mut Ordres, e: &Emetteur, d: Demande) -> Option<Reponse> {
+    e.etat(EtatConnexion::Attend(d));
+    loop {
+        let r = match ordres.recv().await? {
+            Commande::Repondre(r) => Reponse::Texte(r),
+            Commande::ParNavigateur => Reponse::Navigateur,
+            Commande::Deconnecter => return None,
+            Commande::Envoyer { conv, local, .. } => {
+                echec(e, conv, local);
+                continue;
+            }
+            _ => continue,
+        };
+        e.etat(EtatConnexion::EnCours);
+        return Some(r);
     }
 }
 

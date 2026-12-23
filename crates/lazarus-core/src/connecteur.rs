@@ -8,6 +8,8 @@ use std::sync::{Arc, mpsc};
 pub enum Commande {
     /// Démarre la connexion, ou la reprend avec la session enregistrée.
     Connecter,
+    /// Réponse à une `Demande` : se connecter dans une fenêtre de navigateur plutôt que de saisir.
+    ParNavigateur,
     /// Réponse à une `Demande` (numéro, code, mot de passe, cookies…).
     Repondre(String),
     Envoyer {
@@ -83,6 +85,7 @@ impl std::fmt::Debug for Commande {
             Commande::AjouterContact(_) => "AjouterContact(…)",
             Commande::AccepterContact { .. } => "AccepterContact",
             Commande::BloquerContact { .. } => "BloquerContact",
+            Commande::ParNavigateur => "ParNavigateur",
             Commande::Deconnecter => "Deconnecter",
         })
     }
@@ -94,6 +97,10 @@ pub struct Demande {
     pub aide: String,
     /// Masquer la saisie.
     pub secret: bool,
+    /// Proposer aussi `Commande::ParNavigateur`.
+    pub navigateur: bool,
+    /// Pourquoi l'essai précédent a échoué ; vide au premier.
+    pub souci: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -113,6 +120,10 @@ pub enum EtatConnexion {
         aide: String,
     },
     Attend(Demande),
+    /// La suite se passe dans une autre fenêtre.
+    Ailleurs {
+        aide: String,
+    },
     Connecte {
         compte: String,
     },

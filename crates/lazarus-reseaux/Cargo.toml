@@ -10,7 +10,7 @@ description = "Lazarus : connecteurs des messageries externes"
 [features]
 default = ["telegram", "whatsapp", "instagram"]
 telegram = ["dep:grammers-client", "dep:grammers-session", "dep:grammers-mtsender"]
-instagram = ["dep:reqwest"]
+instagram = ["dep:reqwest", "dep:aes", "dep:cbc", "dep:rusqlite"]
 whatsapp = ["dep:whatsapp-rust", "dep:image"]
 
 [dependencies]
@@ -26,6 +26,10 @@ grammers-mtsender = { version = "0.12", optional = true }
 # Sans « sqlite-storage » : libsql apporterait un second SQLite.
 grammers-session = { version = "0.12", default-features = false, features = ["serde"], optional = true }
 reqwest = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+# Relire les cookies de la fenêtre de connexion Instagram (bureau seulement).
+aes = { version = "0.9", optional = true }
+cbc = { version = "0.2", optional = true }
 # WhatsApp attend du JPEG et une vignette. Seulement les formats qu'on sait convertir.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"], optional = true }
 whatsapp-rust = { version = "0.9", optional = true }

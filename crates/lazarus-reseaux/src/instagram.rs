@@ -1,14 +1,18 @@
 //! Messages privés Instagram par l'interface du site web, avec le cookie de session du navigateur.
 //! Interface non documentée : elle peut changer sans prévenir, et le compte peut être suspendu.
 //! D'où un rythme lent, aucune relance insistante, et l'arrêt complet à la moindre demande de vérification.
+mod acces;
 mod contenu;
 mod medias;
+#[cfg(not(target_os = "android"))]
+mod navigateur;
 
+use acces::Acces;
 use contenu::{contenu, reactions};
-use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
+use lazarus_core::connecteur::{Commande, Demande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::ecrire_prive;
 use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Message, Reseau};
-use lazarus_core::pilote::{Fin, Ordres, Session, demander, echec};
+use lazarus_core::pilote::{Fin, Ordres, Reponse, Session, echec, questionner};
 use medias::{Rate, Telechargeur, identifiant};
 use reqwest::{Method, Url, header, redirect};
 use serde_json::Value;
@@ -22,8 +26,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 const SITE: &str = "https://www.instagram.com";
-/// Les routes des messages répondent ici ; sur `www`, elles donnent 404 (constaté sans compte, décembre 2026).
-const API: &str = "https://i.instagram.com";
+/// Le site d'abord : une session de navigateur y est chez elle. Sans compte, impossible de savoir laquelle des deux
+/// adresses sert les messages (404 sur l'une, refus sur l'autre), donc on essaie l'une puis l'autre.
+const APIS: [&str; 2] = [SITE, "https://i.instagram.com"];
 /// Identifiant public de l'application web, le même pour tous.
 const APP: &str = "936619743392459";
 const NAVIGATEUR: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
@@ -35,7 +40,7 @@ const MAX_PAGES: u8 = 3;
 
 pub struct Instagram {
     fichier: PathBuf,
-    site: String,
+    sites: Vec<String>,
     /// Intervalle moyen entre deux relèves.
     rythme: Duration,
     /// Adresses de médias acceptées.
@@ -44,7 +49,12 @@ pub struct Instagram {
 
 impl Instagram {
     pub fn new(dossier: &Path) -> Self {
-        Self { fichier: dossier.join("instagram.json"), site: API.into(), rythme: Duration::from_secs(45), permis: medias::permis }
+        Self {
+            fichier: dossier.join("instagram.json"),
+            sites: APIS.map(String::from).into(),
+            rythme: Duration::from_secs(45),
+            permis: medias::permis,
+        }
     }
 
     /// Quelle photo de profil est rangée pour chaque conversation : de quoi remarquer qu'elle a changé.
@@ -57,14 +67,6 @@ fn hasard<const N: usize>() -> [u8; N] {
     let mut b = [0; N];
     let _ = getrandom::fill(&mut b);
     b
-}
-
-/// Accepte la valeur seule de `sessionid`, ou toute une ligne de cookies.
-fn lire_cookie(s: &str) -> Option<String> {
-    let v = s.split(';').map(str::trim).find_map(|p| p.strip_prefix("sessionid=")).unwrap_or(s.trim()).trim_matches('"');
-    let sur = |c: char| c.is_ascii_alphanumeric() || "%:-_.".contains(c);
-    // La valeur commence par l'identifiant du compte : « 123456%3A… ».
-    (v.len() >= 20 && v.len() < 500 && v.chars().all(sur) && !compte(v).is_empty()).then(|| v.to_string())
 }
 
 fn compte(cookie: &str) -> String {
@@ -143,27 +145,45 @@ fn date(v: &Value) -> i64 {
 struct Api {
     http: reqwest::Client,
     site: String,
-    cookie: String,
-    jeton: String,
+    acces: Acces,
 }
 
 impl Api {
-    fn new(site: &str, cookie: String) -> Result<Self, String> {
+    fn new(site: &str, acces: Acces) -> Result<Self, String> {
         let http = lazarus_core::net::client_builder()
-            .user_agent(NAVIGATEUR)
+            .user_agent(&acces.agent)
             .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
-        let jeton = hasard::<16>().iter().map(|b| format!("{b:02x}")).collect();
-        Ok(Self { http, site: site.into(), cookie, jeton })
+        Ok(Self { http, site: site.into(), acces })
+    }
+
+    /// Ouvre la session à la première adresse qui l'accepte, et rend la boîte de réception.
+    async fn ouvrir(sites: &[String], acces: &Acces) -> Result<(Self, Value), Panne> {
+        let mut pire = Panne::Passagere("Instagram injoignable.".into());
+        for (n, site) in sites.iter().enumerate() {
+            let api = Self::new(site, acces.clone()).map_err(Panne::Passagere)?;
+            match api.boite().await {
+                Ok(b) => return Ok((api, b)),
+                // Vérification ou limite : insister ailleurs aggraverait les choses.
+                Err(p @ Panne::Arret { efface: false, .. }) => return Err(p),
+                Err(p) => {
+                    log::warn!("instagram : adresse {} : {p:?}", n + 1);
+                    // Une session fermée l'est vraiment si aucune adresse ne dit autre chose que « refusé ».
+                    if n == 0 || matches!(p, Panne::Arret { .. }) {
+                        pire = p;
+                    }
+                }
+            }
+        }
+        Err(pire)
     }
 
     async fn appel(&self, m: Method, chemin: &str, forme: Option<&[(&str, &str)]>) -> Result<Value, Panne> {
         // Sans l'erreur d'origine : elle contient l'adresse, donc l'identifiant de la conversation.
         let coupe = |_: reqwest::Error| Panne::Passagere("Instagram injoignable.".into());
-        let cookies = format!("sessionid={}; ds_user_id={}; csrftoken={}", self.cookie, compte(&self.cookie), self.jeton);
-        let mut cookies = header::HeaderValue::from_str(&cookies).map_err(|_| Panne::Passagere("Cookie invalide.".into()))?;
+        let mut cookies = header::HeaderValue::from_str(&self.acces.entete()).map_err(|_| Panne::Passagere("Cookie invalide.".into()))?;
         cookies.set_sensitive(true);
         let mut r = self
             .http
@@ -171,7 +191,10 @@ impl Api {
             .header(header::COOKIE, cookies)
             .header(header::REFERER, format!("{SITE}/direct/inbox/"))
             .header("x-ig-app-id", APP)
-            .header("x-csrftoken", &self.jeton)
+            .header("x-csrftoken", self.acces.jeton())
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", if self.site == SITE { "same-origin" } else { "same-site" })
             .header("x-requested-with", "XMLHttpRequest");
         if let Some(f) = forme {
             r = r.header(header::ORIGIN, SITE).form(f);
@@ -192,6 +215,77 @@ impl Api {
     }
 }
 
+const COLLER: &str = "Autre moyen, dans un navigateur connecté à instagram.com : touche F12, onglet Application ou Stockage, \
+                      Cookies, puis copiez la valeur de « sessionid ». Elle donne accès au compte : ne la donnez à personne.";
+
+impl Instagram {
+    /// Première connexion : recommence tant qu'Instagram refuse, en disant pourquoi.
+    async fn entrer(&self, ordres: &mut Ordres, e: &Emetteur) -> Result<Result<(Api, Value), Fin>, String> {
+        let mut souci = String::new();
+        loop {
+            #[cfg(not(target_os = "android"))]
+            let programme = navigateur::trouver();
+            #[cfg(target_os = "android")]
+            let programme: Option<PathBuf> = None;
+            let d =
+                Demande { titre: "Cookie de session".into(), aide: COLLER.into(), secret: true, navigateur: programme.is_some(), souci };
+            let acces = match (questionner(ordres, e, d).await, programme) {
+                (None, _) => return Ok(Err(Fin::Deconnecte)),
+                (Some(Reponse::Texte(t)), _) => {
+                    Acces::lire(&t).ok_or("Ce n'est pas un cookie « sessionid ». Il commence par des chiffres, suivis de %3A.".to_string())
+                }
+                #[cfg(not(target_os = "android"))]
+                (Some(Reponse::Navigateur), Some(p)) => match self.par_navigateur(&p, ordres, e).await {
+                    Ok(None) => return Ok(Err(Fin::Deconnecte)),
+                    Ok(Some(a)) => Ok(a),
+                    Err(t) => Err(t),
+                },
+                (Some(Reponse::Navigateur), _) => Err("Aucun navigateur compatible n'est installé.".into()),
+            };
+            souci = match acces {
+                Err(t) => t,
+                Ok(a) => match Api::ouvrir(&self.sites, &a).await {
+                    Ok(x) => return Ok(Ok(x)),
+                    Err(Panne::Arret { raison, efface: false }) => return Ok(Err(Fin::Arret { raison, efface: false })),
+                    Err(Panne::Arret { .. }) => "Instagram ne reconnaît pas cette session : cookie incomplet, expiré ou déjà fermé.".into(),
+                    Err(Panne::Passagere(t)) => format!("La connexion a échoué. {t}"),
+                },
+            };
+        }
+    }
+
+    /// `None` : l'utilisateur renonce.
+    #[cfg(not(target_os = "android"))]
+    async fn par_navigateur(&self, programme: &Path, ordres: &mut Ordres, e: &Emetteur) -> Result<Option<Acces>, String> {
+        let mut f = navigateur::Fenetre::ouvrir(programme, self.fichier.with_file_name("instagram-navigateur"))?;
+        let aide = "Connectez-vous dans la fenêtre qui vient de s'ouvrir, sur le site d'Instagram. Lazarus prendra la suite \
+                    en une minute au plus. Pour aller plus vite, fermez cette fenêtre une fois connecté.";
+        e.etat(EtatConnexion::Ailleurs { aide: aide.into() });
+        let r = loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    // L'ordre compte : à la fermeture, le navigateur écrit ses derniers cookies puis s'arrête.
+                    let fermee = f.fermee();
+                    if let Some(a) = f.acces() {
+                        break Ok(Some(a));
+                    }
+                    if fermee {
+                        break Err("La fenêtre s'est fermée avant la connexion.".to_string());
+                    }
+                }
+                c = ordres.recv() => match c {
+                    None | Some(Commande::Deconnecter) => break Ok(None),
+                    Some(Commande::Envoyer { conv, local, .. }) => echec(e, conv, local),
+                    Some(_) => {}
+                }
+            }
+        };
+        f.finir().await;
+        e.etat(EtatConnexion::EnCours);
+        r
+    }
+}
+
 impl Session for Instagram {
     fn enregistree(&self) -> bool {
         self.fichier.exists()
@@ -204,29 +298,20 @@ impl Session for Instagram {
     }
 
     async fn vivre(self: Arc<Self>, mut ordres: Ordres, e: Emetteur) -> Result<Fin, String> {
-        let connu = std::fs::read(&self.fichier).ok().and_then(|b| serde_json::from_slice::<String>(&b).ok());
-        let cookie = match connu.as_deref().and_then(lire_cookie) {
-            Some(c) => c,
-            None => {
-                let mut aide = "Dans votre navigateur, connecté à instagram.com : touche F12, onglet Stockage ou Application, \
-                                Cookies, puis copiez la valeur de « sessionid ». Elle donne accès au compte : ne la donnez à personne.";
-                loop {
-                    let Some(c) = demander(&mut ordres, &e, "Cookie de session", aide, true).await else { return Ok(Fin::Deconnecte) };
-                    match lire_cookie(&c) {
-                        Some(c) => break c,
-                        None => aide = "Ce n'est pas un cookie « sessionid ». Il commence par des chiffres, suivis de %3A.",
-                    }
-                }
-            }
+        let connu = std::fs::read(&self.fichier).ok().and_then(|b| Acces::relire(&b));
+        let (api, boite) = match connu {
+            Some(a) => match Api::ouvrir(&self.sites, &a).await {
+                Ok(x) => x,
+                Err(p) => return p.into(),
+            },
+            None => match self.entrer(&mut ordres, &e).await? {
+                Ok(x) => x,
+                Err(fin) => return Ok(fin),
+            },
         };
-        let api = Api::new(&self.site, cookie.clone())?;
-        let mut v = Vie::new(api, e, self.rythme, Telechargeur::new(self.permis)?, self.photos());
-        let boite = match v.api.boite().await {
-            Ok(b) => b,
-            Err(p) => return p.into(),
-        };
-        let b = serde_json::to_vec(&cookie).map_err(|x| x.to_string())?;
+        let b = serde_json::to_vec(&api.acces).map_err(|x| x.to_string())?;
         ecrire_prive(&self.fichier, &b).map_err(|x| x.to_string())?;
+        let mut v = Vie::new(api, e, self.rythme, Telechargeur::new(self.permis)?, self.photos());
         v.appliquer(&boite, true);
         let nom = texte(&boite["viewer"]["username"]);
         v.e.etat(EtatConnexion::Connecte { compte: if nom.is_empty() { "Instagram".into() } else { nom } });
@@ -658,7 +743,7 @@ impl Vie {
         if !chiffres(&conv) {
             return;
         }
-        let moi = if moi.is_empty() { compte(&self.api.cookie) } else { moi.to_string() };
+        let moi = if moi.is_empty() { self.api.acces.compte().to_string() } else { moi.to_string() };
         let gens: HashMap<String, String> = f["users"]
             .as_array()
             .into_iter()
@@ -757,15 +842,6 @@ mod tests {
     const COOKIE: &str = "1000%3AAbCdEfGhIjKlMn%3A12%3AAYxyz";
 
     #[test]
-    fn cookie() {
-        assert_eq!(lire_cookie(COOKIE).as_deref(), Some(COOKIE));
-        assert_eq!(lire_cookie(&format!("mid=abc; sessionid={COOKIE}; rur=x")).as_deref(), Some(COOKIE));
-        for x in ["", "bonjour", "motdepasse-assez-long-ici", "1000%3Aabc\r\nX: injecté-dans-l-en-tête", "12345678901234567890123"] {
-            assert_eq!(lire_cookie(x), None, "{x}");
-        }
-    }
-
-    #[test]
     fn reponses_jugees() {
         let arret = |s, v: Value| match juger(s, v.to_string().as_bytes()) {
             Err(Panne::Arret { efface, .. }) => Some(efface),
@@ -827,7 +903,10 @@ mod tests {
                         let nom = chemin.split(' ').next().unwrap();
                         if e.images.iter().any(|i| i == nom) { (200, format!("GIF89a {nom}")) } else { (403, String::new()) }
                     } else {
-                        assert!(req.contains(&format!("sessionid={COOKIE}; ds_user_id=1000; csrftoken=")));
+                        assert!(
+                            req.contains(&format!("ds_user_id=1000; sessionid={COOKIE}\r\n")) && req.contains("cookie: csrftoken="),
+                            "{req}"
+                        );
                         if e.bloque {
                             (400, json!({"message": "challenge_required", "status": "fail"}).to_string())
                         } else if req.starts_with("POST /api/v1/direct_v2/threads/broadcast/text/ ") {
@@ -876,12 +955,63 @@ mod tests {
             "image_versions2": {"candidates": [{"url": adresse, "width": 640, "height": 480}]}}})
     }
 
+    /// Faux site qui répond toujours la même chose, et compte ses visites.
+    async fn mur(code: u16, corps: &'static str) -> (String, Arc<Mutex<u32>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, n) = (format!("http://{}", l.local_addr().unwrap()), Arc::new(Mutex::new(0)));
+        let vus = n.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                *vus.lock().unwrap() += 1;
+                let _ = s.read(&mut [0; 4096]).await;
+                let r = format!("HTTP/1.1 {code} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{corps}", corps.len());
+                let _ = s.write_all(r.as_bytes()).await;
+            }
+        });
+        (url, n)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adresses_et_refus_expliques() {
+        let a = Acces::lire(COOKIE).unwrap();
+        let bon = site(Arc::new(Mutex::new(Site { items: vec![recu("1", 1_000_000, "a")], ..Default::default() }))).await;
+        let (absent, _) = mur(404, "<html>").await;
+        let (ferme, _) = mur(403, r#"{"message":"login_required"}"#).await;
+        // La première adresse ne sert pas les messages : la seconde prend le relais, pour toute la session.
+        for mauvais in [&absent, &ferme] {
+            let (api, _) = Api::ouvrir(&[mauvais.clone(), bon.clone()], &a).await.ok().unwrap();
+            assert_eq!(api.site, bon);
+        }
+        let echec = async |l: &[String]| Api::ouvrir(l, &a).await.err().unwrap();
+        assert!(matches!(echec(&[absent.clone(), ferme.clone()]).await, Panne::Arret { efface: true, .. }));
+        assert!(matches!(echec(&[absent.clone(), absent.clone()]).await, Panne::Passagere(_)));
+        // Vérification demandée : la seconde adresse n'est même pas essayée.
+        let (garde, _) = mur(400, r#"{"message":"challenge_required"}"#).await;
+        let (jamais, visites) = mur(200, r#"{"status":"ok"}"#).await;
+        assert!(matches!(echec(&[garde, jamais]).await, Panne::Arret { efface: false, .. }));
+        assert_eq!(*visites.lock().unwrap(), 0);
+
+        // Un cookie refusé ramène à la question, avec la raison.
+        let d = std::env::temp_dir().join(format!("lazarus-ig-{:x}", u64::from_ne_bytes(hasard())));
+        let ig = Instagram { fichier: d.join("instagram.json"), sites: vec![absent], rythme: Duration::from_secs(9), permis: |_| false };
+        let mut hub = Hub::new(Base::memoire().unwrap(), Arc::new(|| {})).unwrap();
+        hub.ajouter(Box::new(Pilote::new(ig, hub.emetteur(Reseau::Instagram), &tokio::runtime::Handle::current())));
+        hub.commander(Reseau::Instagram, Commande::Connecter);
+        let demande = |h: &Hub, t: &str| matches!(h.etat(Reseau::Instagram), EtatConnexion::Attend(d) if d.souci.contains(t));
+        attendre(&mut hub, "question", |h, _| demande(h, "")).await;
+        hub.commander(Reseau::Instagram, Commande::Repondre("bonjour".into()));
+        attendre(&mut hub, "pas un cookie", |h, _| demande(h, "%3A")).await;
+        hub.commander(Reseau::Instagram, Commande::Repondre(COOKIE.into()));
+        attendre(&mut hub, "refus", |h, _| demande(h, "La connexion a échoué. Instagram a refusé la demande (404)")).await;
+        assert!(!d.exists());
+    }
+
     /// Relie un compte au faux site et attend la connexion.
     async fn relier(url: &str) -> (Hub, PathBuf) {
         let d = std::env::temp_dir().join(format!("lazarus-ig-{:x}", u64::from_ne_bytes(hasard())));
         std::fs::create_dir_all(&d).unwrap();
         let permis = |u: &Url| u.host_str() == Some("127.0.0.1");
-        let ig = Instagram { fichier: d.join("instagram.json"), site: url.into(), rythme: Duration::from_millis(150), permis };
+        let ig = Instagram { fichier: d.join("instagram.json"), sites: vec![url.into()], rythme: Duration::from_millis(150), permis };
         let mut hub = Hub::new(Base::memoire().unwrap(), Arc::new(|| {})).unwrap();
         hub.ajouter(Box::new(Pilote::new(ig, hub.emetteur(Reseau::Instagram), &tokio::runtime::Handle::current())));
         hub.commander(Reseau::Instagram, Commande::Connecter);
