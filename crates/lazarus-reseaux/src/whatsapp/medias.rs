@@ -44,7 +44,7 @@ pub struct Medias {
 }
 
 /// Un verrou empoisonné par une panique garde des données valables.
-fn verrou<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn verrou<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 

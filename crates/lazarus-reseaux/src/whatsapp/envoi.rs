@@ -1,76 +1,158 @@
 //! Envois, un par un et dans l'ordre, sans bloquer la réception pendant qu'une image monte.
 use super::medias::Medias;
+use super::registre::{Acteur, Fiche, Geste, Partage};
 use super::{DELAI, distant};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbImage};
 use lazarus_core::connecteur::{Emetteur, Evenement};
-use lazarus_core::modele::{Etat, Genre, Media};
+use lazarus_core::modele::{Etat, Genre, Media, maintenant};
 use lazarus_core::pilote::echec;
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use whatsapp_rust::Jid;
 use whatsapp_rust::download::MediaType;
 use whatsapp_rust::media::{self, DocumentOptions, ImageOptions, VideoOptions};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::types::message_ref::{MessageId, MessageRef};
 use whatsapp_rust::wacore::webp;
 use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::{EditRequest, Jid, SendError, SendResult};
 
 const DELAI_MONTEE: Duration = Duration::from_secs(180);
 /// Plus grand côté d'une photo envoyée.
 const COTE: u32 = 2560;
 const COTE_VIGNETTE: u32 = 100;
 
-/// Message à envoyer. Abandonné (déconnexion, arrêt), il est marqué en échec au lieu de rester « en cours ».
+/// Envoyé plus tard, WhatsApp refuse la modification, ou les autres l'ignorent sans le dire.
+const DELAI_MODIFIER: i64 = 15 * 60;
+const DELAI_SUPPRIMER: i64 = 60 * 3600;
+
+pub enum Quoi {
+    Message { texte: String, local: String, media: Option<Media> },
+    Reagir { id: String, emoji: String },
+    Supprimer { id: String },
+    Modifier { id: String, texte: String },
+}
+
+/// Ordre à exécuter. Abandonné (déconnexion, arrêt), il est signalé en échec au lieu de rester sans réponse.
 pub struct Envoi {
     e: Emetteur,
     conv: String,
-    texte: String,
-    local: String,
-    media: Option<Media>,
+    quoi: Quoi,
     fini: bool,
 }
 
 impl Drop for Envoi {
     fn drop(&mut self) {
         if !self.fini {
-            echec(&self.e, std::mem::take(&mut self.conv), std::mem::take(&mut self.local));
+            self.echouer(None);
         }
     }
 }
 
+fn secondes() -> i64 {
+    maintenant() / 1000
+}
+
+/// Un message envoyé depuis cette session garde un moment son identifiant local dans l'interface.
+type Locaux = HashMap<String, String>;
+
 impl Envoi {
-    pub fn new(e: Emetteur, conv: String, texte: String, local: String, media: Option<Media>) -> Self {
-        Self { e, conv, texte, local, media, fini: false }
+    pub fn new(e: Emetteur, conv: String, quoi: Quoi) -> Self {
+        Self { e, conv, quoi, fini: false }
     }
 
-    async fn partir(mut self, m: &Medias) {
-        match self.essayer(m).await {
-            Ok(id) => {
-                self.fini = true;
-                let (conv, local) = (self.conv.clone(), self.local.clone());
-                self.e.emettre(Evenement::Accuse { conv, local, distant: Some(id), etat: Etat::Envoye });
+    /// `avis` : ce qu'il faut dire en plus de l'échec affiché sur le message.
+    fn echouer(&mut self, avis: Option<String>) {
+        self.fini = true;
+        let dire = |t: String| self.e.emettre(Evenement::Avis(t));
+        let conv = self.conv.clone();
+        match &self.quoi {
+            Quoi::Message { local, .. } => {
+                avis.map(dire);
+                echec(&self.e, conv, local.clone());
             }
-            Err(Some(avis)) => self.e.emettre(Evenement::Avis(avis)),
-            Err(None) => {}
+            Quoi::Reagir { id, .. } => {
+                dire(avis.unwrap_or("Réaction non envoyée.".into()));
+                self.e.emettre(Evenement::Reaction { conv, id: id.clone(), auteur: String::new(), emoji: String::new() });
+            }
+            Quoi::Supprimer { .. } => dire(avis.unwrap_or("Message non supprimé.".into())),
+            Quoi::Modifier { .. } => dire(avis.unwrap_or("Message non modifié.".into())),
         }
     }
 
-    /// Erreur : ce qu'il faut dire en plus de l'échec affiché sur le message.
-    async fn essayer(&self, m: &Medias) -> Result<String, Option<String>> {
-        let j: Jid = self.conv.parse().map_err(|_| None)?;
-        let msg = match &self.media {
-            None => wa::Message::text(self.texte.clone()),
-            Some(k) => self.joindre(m, k).await?,
-        };
-        match tokio::time::timeout(DELAI, m.client.send_message(j, msg)).await {
-            Ok(Ok(r)) => Ok(distant(&r)),
-            Ok(Err(x)) => Err(Some(format!("Message non envoyé : {x}"))),
-            Err(_) => Err(None),
+    async fn partir(mut self, m: &Medias, r: &Partage, locaux: &mut Locaux) {
+        match self.essayer(m, r, locaux).await {
+            Ok(suite) => {
+                self.fini = true;
+                if let Some(x) = suite {
+                    self.e.emettre(x);
+                }
+            }
+            Err(avis) => self.echouer(avis),
         }
     }
 
-    async fn joindre(&self, m: &Medias, k: &Media) -> Result<wa::Message, Option<String>> {
+    async fn essayer(&self, m: &Medias, r: &Partage, locaux: &mut Locaux) -> Result<Option<Evenement>, Option<String>> {
+        let chat: Jid = self.conv.parse().map_err(|_| None)?;
+        let conv = self.conv.clone();
+        let refus = |t: &str| Err(Some(t.to_string()));
+        let vise = |id: &String| locaux.get(id).unwrap_or(id).clone();
+        match &self.quoi {
+            Quoi::Message { texte, local, media } => {
+                let msg = match media {
+                    None => wa::Message::text(texte.clone()),
+                    Some(k) => self.joindre(m, k, texte).await?,
+                };
+                let s = attendre(m.client.send_message(chat, msg), "Message non envoyé").await?;
+                let id = distant(&s);
+                let mut r = r.prendre();
+                r.noter(&conv, &id, Fiche { joint: media.is_some(), date: secondes(), ..Default::default() });
+                if media.is_some() {
+                    r.garder_media(&id, (*s.message).clone());
+                }
+                locaux.insert(local.clone(), id.clone());
+                Ok(Some(Evenement::Accuse { conv, local: local.clone(), distant: Some(id), etat: Etat::Envoye }))
+            }
+            Quoi::Reagir { id, emoji } => {
+                let id = vise(id);
+                let Some(f) = r.prendre().fiche(&conv, &id).cloned() else {
+                    return refus("Réaction non envoyée : ce message est trop ancien, passez par le téléphone.");
+                };
+                let auteur: Option<Jid> = f.auteur.parse().ok();
+                let cible = reference(&chat, &id, auteur.as_ref(), f.auteur.is_empty())?;
+                attendre(m.client.send_reaction(&cible, emoji), "Réaction non envoyée").await?;
+                Ok(None)
+            }
+            Quoi::Supprimer { id } => {
+                let id = vise(id);
+                le_mien(r.prendre().fiche(&conv, &id), secondes(), DELAI_SUPPRIMER)
+                    .map_err(|x| Some(format!("Message non supprimé : {x}")))?;
+                attendre(m.client.revoke_message(&reference(&chat, &id, None, true)?), "Message non supprimé").await?;
+                Ok(r.prendre().agir(&conv, &id, Acteur::Sur, Geste::Retrait))
+            }
+            Quoi::Modifier { id, texte } => {
+                let id = vise(id);
+                let msg = {
+                    let r = r.prendre();
+                    let f = le_mien(r.fiche(&conv, &id), secondes(), DELAI_MODIFIER);
+                    let f = f.map_err(|x| Some(format!("Message non modifié : {x}")))?;
+                    match (f.joint, texte.trim().is_empty()) {
+                        (true, _) => r.media(&id).and_then(|m| m.media_with_caption(texte)),
+                        (false, true) => return refus("Message non modifié : il serait vide."),
+                        (false, false) => Some(wa::Message::text(texte.clone())),
+                    }
+                };
+                let Some(msg) = msg else { return refus("Légende non modifiée : passez par le téléphone.") };
+                let demande = EditRequest::new(reference(&chat, &id, None, true)?, msg);
+                attendre(m.client.edit_message(demande), "Message non modifié").await?;
+                Ok(r.prendre().agir(&conv, &id, Acteur::Sur, Geste::Texte(texte.clone())))
+            }
+        }
+    }
+
+    async fn joindre(&self, m: &Medias, k: &Media, texte: &str) -> Result<wa::Message, Option<String>> {
         let dit = |t: &str| Some(t.to_string());
         let illisible = || dit("Fichier non envoyé : WhatsApp n'accepte ici que JPEG, PNG, WebP, GIF et MP4.");
         if m.freine() {
@@ -89,13 +171,34 @@ impl Envoi {
             }
             Err(_) => return Err(dit("Fichier non envoyé : la connexion est trop lente.")),
         };
-        Ok(message(r, pret.forme, pret.vignette, &self.texte, (k.largeur, k.hauteur)))
+        Ok(message(r, pret.forme, pret.vignette, texte, (k.largeur, k.hauteur)))
     }
 }
 
-pub async fn expedier(m: Arc<Medias>, mut file: mpsc::UnboundedReceiver<Envoi>) {
+async fn attendre(f: impl Future<Output = Result<SendResult, SendError>>, quoi: &str) -> Result<SendResult, Option<String>> {
+    match tokio::time::timeout(DELAI, f).await {
+        Ok(r) => r.map_err(|x| Some(format!("{quoi} : {x}"))),
+        Err(_) => Err(Some(format!("{quoi} : WhatsApp ne répond pas."))),
+    }
+}
+
+fn reference<'a>(chat: &'a Jid, id: &str, auteur: Option<&'a Jid>, moi: bool) -> Result<MessageRef<'a>, Option<String>> {
+    MessageId::new(id).and_then(|id| MessageRef::new(chat, id, auteur, moi)).map_err(|_| None)
+}
+
+/// Refuse ici ce que WhatsApp laisserait partir sans effet chez les autres.
+fn le_mien(f: Option<&Fiche>, t: i64, delai: i64) -> Result<&Fiche, &'static str> {
+    match f {
+        Some(f) if !f.auteur.is_empty() => Err("il n'est pas de vous."),
+        Some(f) if t - f.date <= delai => Ok(f),
+        _ => Err("il est trop ancien pour WhatsApp."),
+    }
+}
+
+pub async fn expedier(m: Arc<Medias>, r: Partage, mut file: mpsc::UnboundedReceiver<Envoi>) {
+    let mut locaux = Locaux::new();
     while let Some(x) = file.recv().await {
-        x.partir(&m).await;
+        x.partir(&m, &r, &mut locaux).await;
     }
 }
 
@@ -304,11 +407,30 @@ mod tests {
     }
 
     #[test]
-    fn envoi_abandonne_signale() {
+    fn abandon_signale() {
         let (tx, rx) = std::sync::mpsc::channel();
         let e = Emetteur::new(Reseau::WhatsApp, tx, Arc::new(|| {}));
-        drop(Envoi::new(e, "c".into(), "t".into(), "l".into(), None));
-        let attendu = Evenement::Accuse { conv: "c".into(), local: "l".into(), distant: None, etat: Etat::Echec };
-        assert_eq!(rx.try_iter().map(|(_, e)| e).collect::<Vec<_>>(), [attendu]);
+        let id = || "A".to_string();
+        let abandonner = |q| {
+            drop(Envoi::new(e.clone(), "c".into(), q));
+            rx.try_iter().map(|(_, e)| e).collect::<Vec<_>>()
+        };
+        let l = abandonner(Quoi::Message { texte: "t".into(), local: "l".into(), media: None });
+        assert_eq!(l, [Evenement::Accuse { conv: "c".into(), local: "l".into(), distant: None, etat: Etat::Echec }]);
+        // L'avis, puis la réaction retirée de l'écran.
+        let l = abandonner(Quoi::Reagir { id: id(), emoji: "👍".into() });
+        let retiree = Evenement::Reaction { conv: "c".into(), id: id(), auteur: String::new(), emoji: String::new() };
+        assert!(matches!(&l[..], [Evenement::Avis(_), r] if *r == retiree));
+        assert!(matches!(&abandonner(Quoi::Supprimer { id: id() })[..], [Evenement::Avis(_)]));
+        assert!(matches!(&abandonner(Quoi::Modifier { id: id(), texte: "t".into() })[..], [Evenement::Avis(_)]));
+    }
+
+    #[test]
+    fn seulement_les_miens_et_a_temps() {
+        let f = |a: &str| Fiche { auteur: a.into(), date: 1000, ..Default::default() };
+        assert!(le_mien(Some(&f("")), 1000 + DELAI_MODIFIER, DELAI_MODIFIER).is_ok());
+        assert!(le_mien(Some(&f("")), 1001 + DELAI_MODIFIER, DELAI_MODIFIER).is_err());
+        assert!(le_mien(Some(&f("7@lid")), 1000, DELAI_MODIFIER).is_err());
+        assert!(le_mien(None, 1000, DELAI_MODIFIER).is_err());
     }
 }

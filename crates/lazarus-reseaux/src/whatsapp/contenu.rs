@@ -1,9 +1,11 @@
 //! Ce qu'un message WhatsApp donne à voir : texte ou légende, et média à télécharger.
+use super::registre::Geste;
 use lazarus_core::medias::MAX;
 use lazarus_core::modele::{Genre, Media};
 use serde::{Deserialize, Serialize};
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::waproto::whatsapp::message::protocol_message::Type;
 use whatsapp_rust::waproto::whatsapp::message_association::AssociationType;
 
 /// Au-delà, les dimensions annoncées sont fausses ou hostiles.
@@ -143,6 +145,56 @@ pub fn contenu(m: &wa::Message, moi: bool, auteur: &str) -> Option<Contenu> {
     Some(Contenu { texte, media })
 }
 
+/// Autre chose que du texte seul.
+pub fn joint(m: &wa::Message) -> bool {
+    m.text_content().is_none_or(str::is_empty)
+}
+
+/// Ce qu'un message fait à un autre, désigné par son identifiant.
+#[derive(Debug, PartialEq)]
+pub enum Effet {
+    /// Emoji vide : réaction retirée.
+    Reaction(String),
+    Geste(Geste),
+}
+
+pub fn effet(m: &wa::Message) -> Option<(String, Effet)> {
+    let b = m.get_base_message();
+    let (cle, effet) = if let Some(r) = b.reaction_message.as_option() {
+        (&r.key, Effet::Reaction(emoji(r.text.as_deref())?))
+    } else {
+        let p = b.protocol_message.as_option()?;
+        let geste = match p.r#type {
+            Some(Type::REVOKE) => Geste::Retrait,
+            Some(Type::MESSAGE_EDIT) => Geste::Texte(nouveau_texte(p.edited_message.as_option()?)?),
+            _ => return None,
+        };
+        (&p.key, Effet::Geste(geste))
+    };
+    Some((cle.as_option()?.id.clone().filter(|i| !i.is_empty())?, effet))
+}
+
+/// Contenu d'un message que l'historique donne déjà modifié.
+pub fn modifie(m: &wa::Message) -> Option<&wa::Message> {
+    m.get_base_message().protocol_message.as_option()?.edited_message.as_option()
+}
+
+/// Un emoji, même composé, tient largement là-dedans : le reste n'est pas une réaction.
+pub fn emoji(t: Option<&str>) -> Option<String> {
+    Some(t.unwrap_or_default().to_string()).filter(|t| t.len() <= 64)
+}
+
+/// La légende seule arrive parfois sans de quoi télécharger le média : ne pas la prendre pour un média perdu.
+fn nouveau_texte(m: &wa::Message) -> Option<String> {
+    let b = m.get_base_message();
+    let legende = match (b.image_message.as_option(), b.video_message.as_option()) {
+        (Some(i), _) => &i.caption,
+        (_, Some(v)) => &v.caption,
+        _ => return contenu(m, false, "").map(|c| c.texte),
+    };
+    Some(legende.clone().unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{fait, photo};
@@ -175,6 +227,36 @@ mod tests {
 
     fn media(m: &wa::Message) -> Option<Media> {
         contenu(m, false, "").and_then(|c| c.media)
+    }
+
+    #[test]
+    fn effets_lus() {
+        let cle = || fait(|k: &mut wa::MessageKey| k.id = Some("A".into()));
+        let reaction = |t: &str| {
+            let r = fait(|r: &mut wa::message::ReactionMessage| (r.key, r.text) = (cle().into(), Some(t.into())));
+            fait(|m: &mut wa::Message| m.reaction_message = r.into())
+        };
+        assert_eq!(effet(&reaction("👍")), Some(("A".into(), Effet::Reaction("👍".into()))));
+        assert_eq!(effet(&reaction("")), Some(("A".into(), Effet::Reaction(String::new()))));
+        assert_eq!(effet(&reaction(&"x".repeat(65))), None);
+        let protocole = |t, nouveau: Option<wa::Message>| {
+            let p = fait(|p: &mut wa::message::ProtocolMessage| {
+                (p.key, p.r#type) = (cle().into(), Some(t));
+                if let Some(n) = nouveau {
+                    p.edited_message = n.into();
+                }
+            });
+            fait(|m: &mut wa::Message| m.protocol_message = p.into())
+        };
+        assert_eq!(effet(&protocole(Type::REVOKE, None)), Some(("A".into(), Effet::Geste(Geste::Retrait))));
+        let texte = |t: &str| Some(("A".to_string(), Effet::Geste(Geste::Texte(t.into()))));
+        let mot = fait(|m: &mut wa::Message| m.conversation = Some("corrigé".into()));
+        assert_eq!(effet(&protocole(Type::MESSAGE_EDIT, Some(mot))), texte("corrigé"));
+        // Légende sans clé ni adresse : pas d'étiquette « [photo] ».
+        assert_eq!(effet(&protocole(Type::MESSAGE_EDIT, Some(image(|i| i.media_key = None)))), texte("la mer"));
+        assert_eq!(effet(&protocole(Type::MESSAGE_EDIT, None)), None);
+        assert_eq!(effet(&protocole(Type::EPHEMERAL_SETTING, None)), None);
+        assert_eq!(effet(&image(|_| {})), None);
     }
 
     #[test]
