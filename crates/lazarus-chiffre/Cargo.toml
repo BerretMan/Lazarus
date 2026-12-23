@@ -11,6 +11,8 @@ description = "Lazarus : messagerie chiffrée de bout en bout (libsignal)"
 lazarus-core.workspace = true
 # Étiquette figée : toute mise à jour doit être relue, puis repasser les tests.
 libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.99.4" }
+# Version déjà tirée par libsignal : chiffrement des fichiers joints.
+aes-gcm = "0.11"
 async-trait = "0.1"
 base64 = "0.22"
 futures-util = { version = "0.3", features = ["sink"] }

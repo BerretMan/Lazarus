@@ -4,7 +4,7 @@ use lazarus_chiffre::service::Lazarus;
 use lazarus_core::base::{Base, EtatContact};
 use lazarus_core::connecteur::{Commande, EtatConnexion};
 use lazarus_core::hub::Hub;
-use lazarus_core::modele::{Etat, IdConv, Message, Reseau};
+use lazarus_core::modele::{Etat, Genre, IdConv, Media, Message, Reseau};
 use lazarus_core::pilote::Pilote;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,10 +16,16 @@ struct Relais(Child, String);
 
 impl Relais {
     fn lancer(port: u16, base: &Path) -> Self {
+        Self::fragile(port, base, None)
+    }
+
+    /// `panne` : le relais s'arrête net après ce nombre de morceaux de fichier reçus ou rendus.
+    fn fragile(port: u16, base: &Path, panne: Option<u32>) -> Self {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../server/test/dev-server.ts");
         let mut p = Command::new("node")
             .args(["--experimental-strip-types", script, &port.to_string()])
             .arg(base)
+            .envs(panne.map(|n| ("LAZARUS_PANNE_APRES", n.to_string())))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -93,6 +99,53 @@ impl Appli {
         self.hub.envoyer(&self.conv().unwrap(), t).unwrap();
     }
 
+    fn joindre(&self, genre: Genre, octets: &[u8], legende: &str) {
+        let fichier = Some(self.hub.medias().ranger(Reseau::Lazarus, octets).unwrap());
+        let m = Media { genre, largeur: 640, hauteur: 480, reference: String::new(), fichier };
+        self.hub.envoyer_media(&self.conv().unwrap(), legende, Some(m)).unwrap();
+    }
+
+    fn messages(&self) -> Vec<Message> {
+        self.hub.base().messages(&self.conv().unwrap(), 99).unwrap()
+    }
+
+    fn message(&self, texte: &str) -> Message {
+        self.messages().into_iter().find(|m| m.texte == texte).unwrap()
+    }
+
+    fn charger(&self, m: &Message) {
+        self.hub.commander(
+            Reseau::Lazarus,
+            Commande::ChargerMedia { conv: m.conv.id.clone(), id: m.id.clone(), media: m.media.clone().unwrap() },
+        );
+    }
+
+    /// Attend le message, demande son fichier et rend ses octets.
+    fn recevoir_media(&mut self, legende: &str) -> Vec<u8> {
+        self.a_recu(legende);
+        let m = self.message(legende);
+        assert_eq!(m.media.as_ref().unwrap().fichier, None, "rien n'est téléchargé sans demande");
+        self.charger(&m);
+        self.attendre("média", |a| a.message(legende).media.unwrap().fichier.is_some());
+        self.hub.medias().lire(&self.message(legende).media.unwrap().fichier.unwrap()).unwrap()
+    }
+
+    /// Demande un fichier et attend l'échec.
+    fn refuse(&mut self, legende: &str) {
+        self.charger(&self.message(legende));
+        let fin = Instant::now() + Duration::from_secs(20);
+        while self.hub.relever().medias_echec.is_empty() {
+            assert!(Instant::now() < fin, "refus attendu ({:?})", self.hub.etat(Reseau::Lazarus));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(self.message(legende).media.unwrap().fichier, None);
+    }
+
+    fn avatar(&self) -> Option<Vec<u8>> {
+        let f = self.hub.conversations().unwrap().first()?.avatar.clone()?;
+        Some(self.hub.medias().lire(&f).unwrap())
+    }
+
     fn arreter(mut self) {
         self.rt.take().unwrap().shutdown_timeout(Duration::from_secs(2));
     }
@@ -106,12 +159,170 @@ impl Drop for Dossier {
     }
 }
 
-#[test]
-fn deux_applis_un_relais() {
+fn dossier() -> Dossier {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).unwrap();
     let d = Dossier(std::env::temp_dir().join(format!("lazarus-e2e-{:x}", u64::from_ne_bytes(b))));
     std::fs::create_dir_all(&d.0).unwrap();
+    d
+}
+
+fn amis(d: &Path, relais: &str) -> (Appli, Appli) {
+    let (mut a, mut b) = (Appli::lancer(&d.join("a")), Appli::lancer(&d.join("b")));
+    a.inscrire("NOM-CLAIR-ALICE", relais);
+    b.inscrire("NOM-CLAIR-BOB", relais);
+    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(b.hub.ticket().unwrap().to_string()));
+    b.attendre("demande", |b| b.conv().is_some());
+    let c = b.conv().unwrap().id;
+    b.hub.commander(Reseau::Lazarus, Commande::AccepterContact { conv: c.clone() });
+    b.attendre("acceptation", |b| b.hub.base().contact(&c).unwrap().unwrap().etat == EtatContact::Accepte);
+    (a, b)
+}
+
+/// Octets sans régularité, sauf un motif lisible répété : il trahirait un fichier mal chiffré.
+fn fichier(n: usize) -> Vec<u8> {
+    let mut b = vec![0; n];
+    getrandom::fill(&mut b).unwrap();
+    b.chunks_mut(1000).for_each(|c| {
+        let m = &b"IMAGE-CLAIRE"[..c.len().min(12)];
+        c[..m.len()].copy_from_slice(m);
+    });
+    b
+}
+
+/// Tout ce que le relais possède, y compris une fois le base64 retiré.
+fn vu_par_le_relais(base: &Path) -> Vec<u8> {
+    let mut l = std::fs::read(base).unwrap();
+    let cx = rusqlite::Connection::open(base).unwrap();
+    for sql in ["SELECT corps FROM messages", "SELECT corps FROM fichiers"] {
+        let mut s = cx.prepare(sql).unwrap();
+        for c in s.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            l.extend(B64.decode(c.unwrap()).unwrap());
+        }
+    }
+    l
+}
+
+fn compter(base: &Path) -> i64 {
+    let cx = rusqlite::Connection::open(base).unwrap();
+    cx.busy_timeout(Duration::from_secs(5)).unwrap();
+    cx.query_row("SELECT count(*) FROM fichiers", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn images_photos_de_profil_et_lecture() {
+    let d = dossier();
+    let base = d.0.join("relais.db");
+    let relais = Relais::lancer(0, &base);
+    let (mut a, mut b) = amis(&d.0, &relais.1);
+
+    let (image, gif) = (fichier(2_000_000), fichier(900));
+    a.joindre(Genre::Image, &image, "LEGENDE-CLAIRE");
+    b.a_recu("LEGENDE-CLAIRE");
+    let vu = vu_par_le_relais(&base);
+    assert!(vu.len() > 2_000_000);
+    for motif in ["IMAGE-CLAIRE", "LEGENDE-CLAIRE", "\"legende\"", "\"piece\""] {
+        assert!(!vu.windows(motif.len()).any(|w| w == motif.as_bytes()), "« {motif} » visible sur le relais");
+    }
+    assert!(b.recevoir_media("LEGENDE-CLAIRE") == image);
+    let m = b.message("LEGENDE-CLAIRE").media.unwrap();
+    assert_eq!((m.genre, m.largeur, m.hauteur), (Genre::Image, 640, 480));
+    b.attendre("effacement du relais", |_| compter(&base) == 0);
+    b.joindre(Genre::Gif, &gif, "");
+    assert!(a.recevoir_media("") == gif);
+    a.attendre("envoyé", |a| a.message("LEGENDE-CLAIRE").etat == Etat::Envoye);
+
+    // Accusé de lecture.
+    b.hub.lire(&b.conv().unwrap()).unwrap();
+    a.attendre("lu", |a| a.message("LEGENDE-CLAIRE").etat == Etat::Lu);
+
+    // Fichier altéré, puis amputé, sur le relais.
+    a.joindre(Genre::Image, &image, "ALTEREE");
+    b.a_recu("ALTEREE");
+    let cx = rusqlite::Connection::open(&base).unwrap();
+    let echanger = "UPDATE fichiers SET corps=CASE substr(corps,1,1) WHEN 'A' THEN 'B' ELSE 'A' END||substr(corps,2) WHERE n=1";
+    cx.execute(echanger, []).unwrap();
+    b.refuse("ALTEREE");
+    cx.execute_batch("UPDATE fichiers SET n=9 WHERE n=0; UPDATE fichiers SET n=0 WHERE n=1; UPDATE fichiers SET n=1 WHERE n=9;").unwrap();
+    b.refuse("ALTEREE");
+    cx.execute("DELETE FROM fichiers WHERE n=1", []).unwrap();
+    b.refuse("ALTEREE");
+    drop(cx);
+
+    // Photos de profil : posée, changée, retirée.
+    let (p1, p2) = (fichier(40_000), fichier(50_000));
+    let changer = |x: &Appli, o: Option<&[u8]>| {
+        let nom = o.map(|o| x.hub.medias().ranger(Reseau::Lazarus, o).unwrap());
+        x.hub.commander(Reseau::Lazarus, Commande::MaPhoto(nom));
+    };
+    for p in [Some(&p1), Some(&p2), None] {
+        changer(&a, p.map(|p| &p[..]));
+        b.attendre("photo de profil", |b| b.avatar().as_ref() == p);
+    }
+    changer(&a, Some(&p1));
+    b.attendre("photo de profil", |b| b.avatar().as_ref() == Some(&p1));
+
+    // Un nouveau contact la reçoit en acceptant, pas avant.
+    b.attendre("effacement du relais", |_| compter(&base) == 2); // il reste l'image amputée
+    let mut c = Appli::lancer(&d.0.join("c"));
+    c.inscrire("NOM-CLAIR-CAROLE", &relais.1);
+    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(c.hub.ticket().unwrap().to_string()));
+    c.attendre("demande", |c| c.conv().is_some());
+    a.attendre("photo déposée", |_| compter(&base) == 3);
+    std::thread::sleep(Duration::from_millis(500));
+    c.hub.relever();
+    assert_eq!(c.avatar(), None);
+    c.hub.commander(Reseau::Lazarus, Commande::AccepterContact { conv: c.conv().unwrap().id });
+    c.attendre("photo de profil", |c| c.avatar().as_ref() == Some(&p1));
+
+    // Bloquer : plus un fichier d'Alice, ni ici ni sur le relais.
+    let id = b.conv().unwrap().id;
+    b.hub.commander(Reseau::Lazarus, Commande::BloquerContact { conv: id });
+    b.attendre("blocage", |b| b.conv().is_none() && compter(&base) == 0);
+    let reste = std::fs::read_dir(b.hub.medias().dossier().join("lazarus")).unwrap().count();
+    assert_eq!(reste, 0);
+}
+
+#[test]
+fn coupures_en_plein_envoi() {
+    let d = dossier();
+    let base = d.0.join("relais.db");
+    let relais = Relais::fragile(0, &base, Some(3));
+    let port: u16 = relais.1.rsplit(':').next().unwrap().parse().unwrap();
+    let (mut a, mut b) = amis(&d.0, &relais.1);
+
+    // Le relais tombe après trois morceaux et sans répondre au quatrième ; puis Alice s'arrête aussi.
+    let image = fichier(6_000_000);
+    a.joindre(Genre::Image, &image, "COUPEE");
+    a.attendre("hors ligne", |a| matches!(a.hub.etat(Reseau::Lazarus), EtatConnexion::HorsLigne(_)));
+    assert_eq!(a.message("COUPEE").etat, Etat::EnCours);
+    a.arreter();
+    assert_eq!(compter(&base), 4);
+    drop(relais);
+    // Celui-ci laisse passer les six morceaux qui manquent, puis tombe au troisième que Bob télécharge.
+    let relais = Relais::fragile(port, &base, Some(8));
+    let mut a = Appli::lancer(&d.0.join("a"));
+    a.connecte();
+    a.attendre("envoyé", |a| a.message("COUPEE").etat == Etat::Envoye);
+    assert_eq!(compter(&base), 9);
+    b.a_recu("COUPEE");
+    b.refuse("COUPEE");
+    b.attendre("hors ligne", |b| matches!(b.hub.etat(Reseau::Lazarus), EtatConnexion::HorsLigne(_)));
+    drop(relais);
+    let _relais = Relais::lancer(port, &base);
+    a.connecte();
+    b.connecte();
+    assert!(b.recevoir_media("COUPEE") == image);
+    // Un message suivant prouve que rien d'autre n'est en route.
+    a.ecrire("APRES");
+    b.a_recu("APRES");
+    assert_eq!(b.messages().iter().filter(|m| m.texte == "COUPEE").count(), 1);
+    b.attendre("effacement du relais", |_| compter(&base) == 0);
+}
+
+#[test]
+fn deux_applis_un_relais() {
+    let d = dossier();
     let base_relais = d.0.join("relais.db");
     let relais = Relais::lancer(0, &base_relais);
     let port: u16 = relais.1.rsplit(':').next().unwrap().parse().unwrap();

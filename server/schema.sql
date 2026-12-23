@@ -27,6 +27,20 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_recu ON messages (recu);
 
+-- Morceaux de fichiers chiffrés (images, GIF, photos de profil) : ni nom, ni genre, ni expéditeur.
+CREATE TABLE IF NOT EXISTS fichiers (
+  compte TEXT NOT NULL REFERENCES comptes(id) ON DELETE CASCADE,  -- destinataire
+  id     TEXT NOT NULL,                 -- choisi au hasard par l'expéditeur
+  n      INTEGER NOT NULL,              -- rang du morceau
+  corps  TEXT NOT NULL,                 -- base64
+  taille INTEGER NOT NULL,              -- décomptée du quota
+  recu   INTEGER NOT NULL,
+  UNIQUE (compte, id, n)
+);
+-- Le quota se calcule sur l'index seul, sans relire les morceaux.
+CREATE INDEX IF NOT EXISTS fichiers_quota ON fichiers (compte, taille);
+CREATE INDEX IF NOT EXISTS fichiers_recu ON fichiers (recu);
+
 CREATE TABLE IF NOT EXISTS debits (
   cle TEXT PRIMARY KEY,
   n   INTEGER NOT NULL,

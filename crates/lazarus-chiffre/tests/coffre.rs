@@ -1,9 +1,11 @@
 //! Échanges entre coffres, avec un faux relais en mémoire qui peut perdre, mélanger, répéter ou mentir.
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use lazarus_chiffre::coffre::{Coffre, Erreur, Paquet, Recu};
-use lazarus_core::base::{Base, EtatContact};
-use lazarus_core::modele::{IdConv, Reseau};
+use lazarus_chiffre::coffre::{Coffre, Erreur, Paquet, Quoi, Recu};
+use lazarus_chiffre::piece::Piece;
+use lazarus_core::base::{self, Base, EtatContact};
+use lazarus_core::modele::{Etat, Genre, IdConv, Media, Message, Reseau};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 struct Pers {
@@ -50,21 +52,50 @@ impl Pers {
     }
 
     fn ecrire(&mut self, a: &mut Pers, texte: &str) -> Vec<u8> {
-        let id = a.id();
-        match self.c.chiffrer(&id, Some(texte), None, None) {
+        self.envoyer(a, Quoi::Texte(texte), None);
+        self.sortir()
+    }
+
+    /// Met en file, avec les clés de `a` s'il le faut.
+    fn envoyer(&mut self, a: &mut Pers, quoi: Quoi<'_>, local: Option<&str>) -> bool {
+        match self.c.chiffrer(&a.id(), quoi, local, None) {
             Err(Erreur::SansSession) => {
                 let p: Paquet = serde_json::from_value(a.paquet()).unwrap();
-                self.c.chiffrer(&id, Some(texte), None, Some(&p)).unwrap();
+                self.c.chiffrer(&a.id(), quoi, local, Some(&p)).unwrap()
             }
             r => r.unwrap(),
         }
-        self.sortir()
+    }
+
+    /// Le fichier en attente est réputé déposé.
+    fn deposer(&mut self) {
+        let d = self.c.prochain_depot(&HashSet::new()).unwrap().expect("un fichier à déposer");
+        self.c.fichier_depose(d.n).unwrap();
+    }
+
+    fn messages(&self, de: &str) -> Vec<Message> {
+        self.base().messages(&IdConv::new(Reseau::Lazarus, de), 99).unwrap()
+    }
+
+    /// Comme l'appli : le message est en base avant d'être confié au connecteur.
+    fn noter(&self, a: &str, local: &str, texte: &str, media: Option<Media>) {
+        let m = Message {
+            conv: IdConv::new(Reseau::Lazarus, a),
+            id: local.into(),
+            auteur: String::new(),
+            moi: true,
+            texte: texte.into(),
+            date: 1,
+            etat: Etat::EnCours,
+            media,
+        };
+        base::enregistrer_message(&self.base().cx, &m, false).unwrap();
     }
 
     fn sortir(&mut self) -> Vec<u8> {
         let mut l = self.c.envois().unwrap();
         assert_eq!(l.len(), 1);
-        self.c.retirer(l[0].n).unwrap();
+        self.c.retirer(l[0].n, Etat::Envoye).unwrap();
         B64.decode(l.remove(0).corps).unwrap()
     }
 
@@ -112,7 +143,7 @@ fn demande_acceptation_echange_et_numero_de_securite() {
     assert_eq!(b.c.recevoir(&e).unwrap(), Recu::Demande("Alice".into()));
     assert_eq!(b.textes(&a.id()), ["secret-alice"]);
     // Pas de réponse possible avant d'avoir accepté.
-    assert!(matches!(b.c.chiffrer(&a.id(), Some("x"), None, None), Err(Erreur::Refus(_))));
+    assert!(matches!(b.c.chiffrer(&a.id(), Quoi::Texte("x"), None, None), Err(Erreur::Refus(_))));
     assert_eq!(b.base().contact(&a.id()).unwrap().unwrap().etat, EtatContact::Demande);
     b.c.accepter(&a.id()).unwrap();
     let r = b.ecrire(&mut a, "retour");
@@ -158,13 +189,13 @@ fn relais_menteur_refuse() {
     a.c.ajouter(&b.ticket()).unwrap();
     // Clés entières d'une autre personne.
     let p: Paquet = serde_json::from_value(m.paquet()).unwrap();
-    assert!(matches!(a.c.chiffrer(&b.id(), Some("x"), None, Some(&p)), Err(Erreur::Refus(_))));
+    assert!(matches!(a.c.chiffrer(&b.id(), Quoi::Texte("x"), None, Some(&p)), Err(Erreur::Refus(_))));
     // Bonne identité, mais clé signée ou clé Kyber remplacée.
     for k in ["signee", "kyber"] {
         let mut p = b.paquet();
         p[k] = m.paquet()[k].clone();
         let p: Paquet = serde_json::from_value(p).unwrap();
-        assert!(matches!(a.c.chiffrer(&b.id(), Some("x"), None, Some(&p)), Err(Erreur::Refus(_))), "{k}");
+        assert!(matches!(a.c.chiffrer(&b.id(), Quoi::Texte("x"), None, Some(&p)), Err(Erreur::Refus(_))), "{k}");
     }
     assert!(a.c.envois().unwrap().is_empty());
 }
@@ -202,14 +233,14 @@ fn blocage_et_file_sans_doublon() {
     let (mut a, mut b) = amis();
     // Renvoi du même message local : une seule enveloppe.
     for _ in 0..2 {
-        a.c.chiffrer(&b.id(), Some("une fois"), Some("local:abc"), None).unwrap();
+        a.c.chiffrer(&b.id(), Quoi::Texte("une fois"), Some("local:abc"), None).unwrap();
     }
     a.relancer();
     let e = a.sortir();
     b.c.bloquer(&a.id()).unwrap();
     assert_eq!(b.c.recevoir(&e).unwrap(), Recu::Rien);
     assert!(b.textes(&a.id()).is_empty() && b.base().conversations().unwrap().is_empty());
-    assert!(matches!(b.c.chiffrer(&a.id(), Some("x"), None, None), Err(Erreur::Refus(_))));
+    assert!(matches!(b.c.chiffrer(&a.id(), Quoi::Texte("x"), None, None), Err(Erreur::Refus(_))));
 }
 
 #[test]
@@ -234,5 +265,171 @@ fn renouvellement_des_cles() {
 #[test]
 fn message_trop_long_refuse() {
     let (mut a, b) = amis();
-    assert!(matches!(a.c.chiffrer(&b.id(), Some(&"x".repeat(70_000)), None, None), Err(Erreur::Refus(_))));
+    assert!(matches!(a.c.chiffrer(&b.id(), Quoi::Texte(&"x".repeat(70_000)), None, None), Err(Erreur::Refus(_))));
+}
+
+fn image(fichier: &str) -> Media {
+    Media { genre: Genre::Image, largeur: 4, hauteur: 3, reference: String::new(), fichier: Some(fichier.into()) }
+}
+
+#[test]
+fn image_jointe_attend_son_fichier_et_son_acceptation() {
+    let (mut a, mut b) = (pers("Alice", 1), pers("Bob", 2));
+    a.c.ajouter(&b.ticket()).unwrap();
+    let piece = Piece::preparer(b"octets de l'image").unwrap();
+    let media = image("lazarus/x");
+    a.noter(&b.id(), "local:abc", "ma photo", Some(media.clone()));
+    let quoi = Quoi::Fichier { legende: "ma photo", media: &media, piece: &piece };
+    assert!(a.envoyer(&mut b, quoi, Some("local:abc")));
+    assert!(!a.envoyer(&mut b, quoi, Some("local:abc")), "une seule fois");
+    // L'enveloppe ne part pas avant son fichier ; l'avancement survit à un arrêt.
+    assert!(a.c.envois().unwrap().is_empty());
+    let n = a.c.prochain_depot(&HashSet::new()).unwrap().unwrap().n;
+    assert!(a.c.morceau_depose(n, 7).unwrap());
+    a.relancer();
+    let d = a.c.prochain_depot(&HashSet::new()).unwrap().unwrap();
+    assert!((d.faits, d.fichier.as_str()) == (7, "lazarus/x") && d.piece == piece);
+    assert!(a.c.prochain_depot(&HashSet::from([d.adresse.relais])).unwrap().is_none());
+    a.c.fichier_depose(n).unwrap();
+    let e = a.sortir();
+    assert_eq!(a.messages(&b.id())[0].etat, Etat::Envoye);
+    assert!(!a.envoyer(&mut b, quoi, Some("local:abc")), "déjà envoyé");
+
+    assert_eq!(b.c.recevoir(&e).unwrap(), Recu::Demande("Alice".into()));
+    let m = b.messages(&a.id()).remove(0);
+    let k = m.media.unwrap();
+    assert_eq!((m.texte.as_str(), k.genre, k.largeur, k.hauteur, &k.fichier), ("ma photo", Genre::Image, 4, 3, &None));
+    // Rien à télécharger tant que l'inconnu n'est pas accepté.
+    assert!(b.c.media_a_charger(&a.id(), &m.id).unwrap().is_none());
+    b.c.accepter(&a.id()).unwrap();
+    assert!(b.c.media_a_charger(&a.id(), &m.id).unwrap() == Some(piece.clone()));
+    assert!(b.c.media_charge(&a.id(), &m.id, &piece, "lazarus/y").unwrap());
+    assert!(!b.c.media_charge(&a.id(), &m.id, &piece, "lazarus/z").unwrap());
+    let k = b.messages(&a.id()).remove(0).media.unwrap();
+    assert_eq!((k.fichier.as_deref(), k.reference.as_str()), (Some("lazarus/y"), ""), "clé oubliée une fois le fichier reçu");
+    assert_eq!(b.c.effacements().unwrap(), std::slice::from_ref(&piece.id));
+}
+
+#[test]
+fn bloquer_efface_les_fichiers() {
+    let (mut a, mut b) = amis();
+    let pieces: Vec<_> = (0..3).map(|i| Piece::preparer(&[i]).unwrap()).collect();
+    let media = image("lazarus/x");
+    for p in &pieces[..2] {
+        a.envoyer(&mut b, Quoi::Fichier { legende: "", media: &media, piece: p }, None);
+        a.deposer();
+        let e = a.sortir();
+        assert_eq!(b.lire(&e), "");
+    }
+    a.envoyer(&mut b, Quoi::Photo { version: "v", photo: Some(("lazarus/p", &pieces[2])) }, None);
+    a.deposer();
+    let e = a.sortir();
+    b.c.recevoir(&e).unwrap();
+    // Une image déjà téléchargée, une autre et la photo de profil encore sur le relais, un envoi en route vers le contact.
+    let id = b.messages(&a.id()).into_iter().find(|m| m.media.as_ref().is_some_and(|k| k.reference.contains(&pieces[0].id))).unwrap().id;
+    assert!(b.c.media_charge(&a.id(), &id, &pieces[0], "lazarus/recu").unwrap());
+    let neuve = Piece::preparer(b"z").unwrap();
+    b.envoyer(&mut a, Quoi::Fichier { legende: "", media: &media, piece: &neuve }, None);
+    assert_eq!(b.c.bloquer(&a.id()).unwrap(), ["lazarus/recu"]);
+    let mut voulu: Vec<_> = pieces.iter().map(|p| p.id.clone()).collect();
+    voulu.sort();
+    assert_eq!(b.c.effacements().unwrap(), voulu);
+    assert!(b.c.prochain_depot(&HashSet::new()).unwrap().is_none() && b.c.envois().unwrap().is_empty());
+    assert!(b.c.photos_a_charger().unwrap().is_empty());
+}
+
+#[test]
+fn photo_de_profil_aux_seuls_contacts_acceptes() {
+    let (mut a, mut b) = (pers("Alice", 1), pers("Bob", 2));
+    let (p1, p2) = (Piece::preparer(b"une").unwrap(), Piece::preparer(b"deux").unwrap());
+    a.c.ajouter(&b.ticket()).unwrap();
+    b.c.changer_photo(Some(("lazarus/b", "vb"))).unwrap();
+    a.c.changer_photo(Some(("lazarus/1", "v1"))).unwrap();
+    assert_eq!(a.c.contacts_sans_ma_photo().unwrap(), [b.id()]);
+    a.envoyer(&mut b, Quoi::Photo { version: "v1", photo: Some(("lazarus/1", &p1)) }, None);
+    assert!(a.c.contacts_sans_ma_photo().unwrap().is_empty(), "une fois suffit");
+    a.deposer();
+    let e = a.sortir();
+    assert_eq!(b.c.recevoir(&e).unwrap(), Recu::Demande("Alice".into()));
+    // Bob n'a rien accepté : il ne télécharge rien et n'envoie pas la sienne.
+    assert!(b.c.photos_a_charger().unwrap().is_empty() && b.c.contacts_sans_ma_photo().unwrap().is_empty());
+    assert!(matches!(b.c.chiffrer(&a.id(), Quoi::Photo { version: "vb", photo: None }, None, None), Err(Erreur::Refus(_))));
+    b.c.accepter(&a.id()).unwrap();
+    assert_eq!(b.c.contacts_sans_ma_photo().unwrap(), [a.id()]);
+    assert!(b.c.photos_a_charger().unwrap() == [(a.id(), p1.clone())]);
+    assert_eq!(b.c.photo_chargee(&a.id(), &p1, Some("lazarus/r1")).unwrap(), None);
+    assert_eq!(b.base().conversations().unwrap()[0].avatar.as_deref(), Some("lazarus/r1"));
+    // Téléchargement terminé trop tard : le fichier est rendu, la photo en place ne bouge pas.
+    assert_eq!(b.c.photo_chargee(&a.id(), &p2, Some("lazarus/r2")).unwrap().as_deref(), Some("lazarus/r2"));
+
+    // Une photo remplacée avant d'être partie ne part plus, puis le retrait arrive chez Bob.
+    a.c.changer_photo(Some(("lazarus/2", "v2"))).unwrap();
+    a.envoyer(&mut b, Quoi::Photo { version: "v2", photo: Some(("lazarus/2", &p2)) }, None);
+    a.c.changer_photo(None).unwrap();
+    assert!(a.c.prochain_depot(&HashSet::new()).unwrap().is_none() && a.c.envois().unwrap().is_empty());
+    assert_eq!(a.c.contacts_sans_ma_photo().unwrap(), [b.id()]);
+    a.envoyer(&mut b, Quoi::Photo { version: "", photo: None }, None);
+    let r = a.sortir();
+    assert_eq!(b.c.recevoir(&r).unwrap(), Recu::SansPhoto(Some("lazarus/r1".into())));
+    assert_eq!(b.base().conversations().unwrap()[0].avatar, None);
+}
+
+#[test]
+fn accuses_de_lecture() {
+    let (mut a, mut b) = (pers("Alice", 1), pers("Bob", 2));
+    a.c.ajouter(&b.ticket()).unwrap();
+    let mut l = vec![];
+    for i in 0..2 {
+        let (local, t) = (format!("local:{i}"), format!("m{i}"));
+        a.noter(&b.id(), &local, &t, None);
+        a.envoyer(&mut b, Quoi::Texte(&t), Some(&local));
+        l.push(a.sortir());
+    }
+    b.c.recevoir(&l[0]).unwrap();
+    let lire = |p: &Pers, c: &str| p.base().marquer_lu(&IdConv::new(Reseau::Lazarus, c)).unwrap();
+    // Lu, mais l'inconnu n'est pas accepté : aucun accusé possible.
+    lire(&b, &a.id());
+    assert!(b.c.lus_a_accuser().unwrap().is_empty());
+    assert!(matches!(b.c.chiffrer(&a.id(), Quoi::Lus, None, None), Err(Erreur::Refus(_))));
+    b.c.accepter(&a.id()).unwrap();
+    assert_eq!(b.c.lus_a_accuser().unwrap(), [a.id()]);
+    // Un message arrivé depuis, pas encore vu : on n'accuse rien trop tôt.
+    b.lire(&l[1]);
+    assert!(!b.envoyer(&mut a, Quoi::Lus, None));
+    lire(&b, &a.id());
+    assert!(b.envoyer(&mut a, Quoi::Lus, None));
+    assert!(!b.envoyer(&mut a, Quoi::Lus, None), "accusé une seule fois");
+    let e = b.sortir();
+    assert_eq!(a.c.recevoir(&e).unwrap(), Recu::Rien);
+    assert!(a.messages(&b.id()).iter().all(|m| m.etat == Etat::Lu));
+}
+
+#[test]
+fn message_jamais_mis_en_file_repris() {
+    let (mut a, mut b) = amis();
+    a.noter(&b.id(), "local:f00", "oublié", Some(image("lazarus/x")));
+    a.relancer();
+    let o = a.c.orphelins().unwrap().remove(0);
+    assert_eq!((o.contact, o.texte.as_str(), o.media), (b.id(), "oublié", Some(image("lazarus/x"))));
+    a.envoyer(&mut b, Quoi::Texte("oublié"), Some("local:f00"));
+    assert!(a.c.orphelins().unwrap().is_empty());
+}
+
+/// Base créée par la première version, avec un message texte encore en file.
+#[test]
+fn base_de_la_premiere_version() {
+    let (mut a, mut b) = amis();
+    a.envoyer(&mut b, Quoi::Texte("d'avant"), None);
+    a.base()
+        .cx
+        .execute_batch(
+            "ALTER TABLE lz_envois DROP COLUMN genre; DROP TABLE lz_pieces; DROP TABLE lz_photo;
+             DROP TABLE lz_photos_envoyees; DROP TABLE lz_photos_recues; DROP TABLE lz_effacements;",
+        )
+        .unwrap();
+    a.relancer();
+    let e = a.sortir();
+    assert_eq!(b.lire(&e), "d'avant");
+    a.c.changer_photo(Some(("lazarus/1", "v1"))).unwrap();
+    assert_eq!(a.c.contacts_sans_ma_photo().unwrap(), [b.id()]);
 }

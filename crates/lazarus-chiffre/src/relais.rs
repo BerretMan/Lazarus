@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const MAX_REPONSE: usize = 8 * 1024 * 1024;
+/// Près d'un Mio sur un réseau mobile faible.
+const DELAI_MORCEAU: Duration = Duration::from_secs(180);
 
 #[derive(Debug)]
 pub enum Panne {
@@ -128,6 +130,26 @@ impl Relais {
 
     pub async fn accuser(&self, c: &Compte, id: &str) -> Res<()> {
         self.envoyer::<Value>(self.mien(Method::DELETE, c, &format!("/boite/{id}"))).await.map(drop)
+    }
+
+    /// Dépose un morceau. Redéposer le même est sans effet.
+    pub async fn deposer_morceau(&self, a: &Adresse, id: &str, n: usize, morceau: &[u8]) -> Res<()> {
+        let r = self.http.post(format!("{}/fichiers/{}", a.relais, a.boite)).header("x-depot", &a.depot).timeout(DELAI_MORCEAU);
+        self.envoyer::<Value>(r.json(&json!({ "id": id, "n": n, "corps": B64.encode(morceau) }))).await.map(drop)
+    }
+
+    pub async fn morceau(&self, c: &Compte, id: &str, n: usize) -> Res<Vec<u8>> {
+        #[derive(Deserialize)]
+        struct R {
+            corps: String,
+        }
+        let r: R = self.envoyer(self.mien(Method::GET, c, &format!("/fichiers/{id}?n={n}")).timeout(DELAI_MORCEAU)).await?;
+        // Illisible : vide, donc de la mauvaise taille, donc refusé par l'appelant.
+        Ok(B64.decode(r.corps).unwrap_or_default())
+    }
+
+    pub async fn effacer_fichier(&self, c: &Compte, id: &str) -> Res<()> {
+        self.envoyer::<Value>(self.mien(Method::DELETE, c, &format!("/fichiers/{id}"))).await.map(drop)
     }
 
     /// WebSocket qui signale l'arrivée d'un message (sans le contenir).

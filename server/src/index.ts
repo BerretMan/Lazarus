@@ -28,6 +28,14 @@ const MAX_REQUETE = 1024 * 1024;
 const MAX_BOITE = 1000;
 const MAX_UNIQUES = 100;
 const LOT = 50;
+/** Morceau de fichier en base64 : 720 Kio une fois décodé. D1 refuse une valeur de plus de 2 Mo. */
+const MAX_MORCEAU = 983_040;
+/** Un fichier de 25 Mio complété, plus son sceau, tient en 36 morceaux. */
+const MAX_MORCEAUX = 36;
+/** Par destinataire, en base64. */
+const MAX_FICHIERS = 128 * 1024 * 1024;
+/** Un petit morceau compte au moins pour ceci : le quota borne ainsi aussi le nombre de lignes. */
+const MIN_COMPTE = 16 * 1024;
 
 const json = (corps: unknown, status = 200) =>
   new Response(JSON.stringify(corps), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -114,7 +122,8 @@ async function sonner(env: Env, compte: string) {
 
 async function route(req: Request, env: Env): Promise<Response> {
   const now = env.NOW?.() ?? Date.now();
-  const [, a = "", b = "", reste] = new URL(req.url).pathname.split("/");
+  const url = new URL(req.url);
+  const [, a = "", b = "", reste] = url.pathname.split("/");
   if (reste !== undefined) return err(404, "inconnu");
   const op = `${req.method} /${a}${b ? "/:x" : ""}`;
   switch (op) {
@@ -139,7 +148,7 @@ async function route(req: Request, env: Env): Promise<Response> {
 
     case "DELETE /comptes": {
       const id = await proprietaire(env, req);
-      await env.DB.batch(["messages", "cles_uniques"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE compte=?`).bind(id))
+      await env.DB.batch(["messages", "fichiers", "cles_uniques"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE compte=?`).bind(id))
         .concat(env.DB.prepare("DELETE FROM comptes WHERE id=?").bind(id)));
       return json({});
     }
@@ -205,6 +214,37 @@ async function route(req: Request, env: Env): Promise<Response> {
       return json({});
     }
 
+    case "POST /fichiers/:x": {
+      await limiter(env, req, "fichiers", 240, 60_000, now);
+      await depot(env, req, b);
+      const v = await corps(req);
+      if (!estId(v.id) || !estNum(v.n, MAX_MORCEAUX - 1)) return err(400, "morceau invalide");
+      if (!estB64(v.corps, MAX_MORCEAU)) return err(413, "morceau invalide ou trop gros");
+      const taille = Math.max(v.corps.length, MIN_COMPTE);
+      // Quota et dépôt en une seule requête : des envois simultanés ne peuvent pas le dépasser.
+      const r = await env.DB.prepare(
+        `INSERT OR IGNORE INTO fichiers(compte,id,n,corps,taille,recu) SELECT ?1,?2,?3,?4,?5,?6
+         WHERE (SELECT coalesce(sum(taille),0) FROM fichiers WHERE compte=?1)+?5<=?7`,
+      ).bind(b, v.id, v.n, v.corps, taille, now, MAX_FICHIERS).run();
+      if (r.meta?.changes) return json({}, 201);
+      // Rien d'écrit : morceau déjà là (reprise après coupure), ou plus de place.
+      const la = await env.DB.prepare("SELECT 1 AS la FROM fichiers WHERE compte=? AND id=? AND n=?").bind(b, v.id, v.n).first();
+      return la ? json({}, 201) : err(507, "plus de place pour les fichiers");
+    }
+
+    case "GET /fichiers/:x": {
+      const id = await proprietaire(env, req);
+      const n = /^\d{1,2}$/.exec(url.searchParams.get("n") ?? "")?.[0];
+      const r = n && (await env.DB.prepare("SELECT corps FROM fichiers WHERE compte=? AND id=? AND n=? AND recu>?").bind(id, b, Number(n), now - GARDE).first());
+      return r ? json(r) : err(404, "morceau absent");
+    }
+
+    case "DELETE /fichiers/:x": {
+      const id = await proprietaire(env, req);
+      await env.DB.prepare("DELETE FROM fichiers WHERE compte=? AND id=?").bind(id, b).run();
+      return json({});
+    }
+
     case "GET /reveil": {
       const id = await proprietaire(env, req);
       if (!env.REVEIL || req.headers.get("upgrade")?.toLowerCase() !== "websocket") return err(426, "WebSocket attendue");
@@ -227,6 +267,7 @@ export async function purger(env: Env) {
   const now = env.NOW?.() ?? Date.now();
   await env.DB.batch([
     env.DB.prepare("DELETE FROM messages WHERE recu<=?").bind(now - GARDE),
+    env.DB.prepare("DELETE FROM fichiers WHERE recu<=?").bind(now - GARDE),
     env.DB.prepare("DELETE FROM debits WHERE fin<=?").bind(now),
   ]);
 }

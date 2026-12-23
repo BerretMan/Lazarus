@@ -5,7 +5,7 @@ use libsignal_protocol::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-pub const SCHEMA: &str = "
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS lz_compte(
   un INTEGER PRIMARY KEY CHECK(un=1), nom TEXT NOT NULL, relais TEXT NOT NULL, boite TEXT NOT NULL,
   jeton TEXT NOT NULL, depot TEXT NOT NULL, identite BLOB NOT NULL, enregistrement INTEGER NOT NULL,
@@ -19,8 +19,37 @@ CREATE TABLE IF NOT EXISTS lz_identites(adresse TEXT PRIMARY KEY, cle BLOB NOT N
 CREATE TABLE IF NOT EXISTS lz_sessions(adresse TEXT PRIMARY KEY, donnees BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS lz_envois(
   n INTEGER PRIMARY KEY AUTOINCREMENT, contact TEXT NOT NULL, local TEXT, enveloppe TEXT NOT NULL, corps TEXT NOT NULL);
+-- Fichier à déposer avant l'enveloppe `envoi` ; `faits` : morceaux déjà déposés. La ligne disparaît avec la clé une fois fini.
+CREATE TABLE IF NOT EXISTS lz_pieces(
+  envoi INTEGER PRIMARY KEY, piece TEXT NOT NULL, fichier TEXT NOT NULL, faits INTEGER NOT NULL DEFAULT 0);
+-- Ma photo de profil ; `version` est l'empreinte du fichier.
+CREATE TABLE IF NOT EXISTS lz_photo(un INTEGER PRIMARY KEY CHECK(un=1), fichier TEXT NOT NULL, version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS lz_photos_envoyees(contact TEXT PRIMARY KEY, version TEXT NOT NULL) WITHOUT ROWID;
+-- Dernière photo annoncée par un contact ; `piece` est vide une fois téléchargée ou retirée.
+CREATE TABLE IF NOT EXISTS lz_photos_recues(contact TEXT PRIMARY KEY, date INTEGER NOT NULL, piece TEXT NOT NULL) WITHOUT ROWID;
+-- Fichiers devenus inutiles, à effacer du relais.
+CREATE TABLE IF NOT EXISTS lz_effacements(id TEXT PRIMARY KEY) WITHOUT ROWID;
 ";
-pub const TABLES: [&str; 6] = ["lz_compte", "lz_cles", "lz_kyber_vus", "lz_identites", "lz_sessions", "lz_envois"];
+pub const TABLES: [&str; 11] = [
+    "lz_compte",
+    "lz_cles",
+    "lz_kyber_vus",
+    "lz_identites",
+    "lz_sessions",
+    "lz_envois",
+    "lz_pieces",
+    "lz_photo",
+    "lz_photos_envoyees",
+    "lz_photos_recues",
+    "lz_effacements",
+];
+
+/// Une base de la première version n'a pas la colonne `genre`.
+pub fn preparer(cx: &Connection) -> rusqlite::Result<()> {
+    cx.execute_batch(SCHEMA)?;
+    let la: bool = cx.query_row("SELECT count(*) FROM pragma_table_info('lz_envois') WHERE name='genre'", [], |r| r.get(0))?;
+    if la { Ok(()) } else { cx.execute_batch("ALTER TABLE lz_envois ADD COLUMN genre INTEGER NOT NULL DEFAULT 0") }
+}
 
 /// Genres de clés : à usage unique (« ec », « kyber »), ou renouvelées (« signee », « dernier »).
 pub const EC: &str = "ec";

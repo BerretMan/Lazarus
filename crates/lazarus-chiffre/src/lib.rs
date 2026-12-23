@@ -2,6 +2,7 @@
 //! « sealed sender ») ; ce module ne fait que la ranger dans SQLite et la relier au relais.
 pub mod coffre;
 mod magasin;
+pub mod piece;
 mod relais;
 pub mod service;
 pub mod ticket;
