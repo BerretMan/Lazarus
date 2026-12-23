@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { handle, purger, type Env } from "../src/index.ts";
+import { handle, origine, purger, type Env } from "../src/index.ts";
 import { fauxD1 } from "./dev-server.ts";
 
 const s = (c: string) => c.repeat(64);
@@ -8,7 +8,7 @@ const id = (n: number) => n.toString(16).padStart(32, "0");
 const cle = (n: number, sig = false) => ({ id: n, cle: "QUJD", ...(sig ? { sig: "U0lH" } : {}) });
 
 function monde() {
-  const { db, d1 } = fauxD1();
+  const { db, d1, taille } = fauxD1();
   const sonnes: string[] = [];
   let now = 1_800_000_000_000;
   const env: Env = { DB: d1, NOW: () => now, SONNER: (c) => sonnes.push(c) };
@@ -24,7 +24,7 @@ function monde() {
     const corps = { jeton, depot, identite: "SUQ=", enregistrement: 7, signee: cle(1, true), kyber: cle(9, true), uniques: [cle(1), cle(2)], kyber_uniques: [cle(1, true)], ...plus };
     return appel("POST", "/comptes", { corps });
   };
-  return { db, env, sonnes, appel, compte, avancer: (ms: number) => (now += ms) };
+  return { db, taille, env, sonnes, appel, compte, avancer: (ms: number) => (now += ms) };
 }
 
 test("création : jetons hachés, entrées invalides refusées", async () => {
@@ -147,6 +147,25 @@ test("fichiers : taille, quota, débit, expiration", async () => {
   assert.equal((await m.appel("GET", `/fichiers/${id(3)}?n=0`, { jeton: s("a") })).status, 404);
   await purger(m.env);
   assert.equal((m.db.prepare("SELECT count(*) n FROM fichiers").get() as any).n, 0);
+});
+
+test("relais presque plein : fichiers refusés, messages acceptés", async () => {
+  const m = monde();
+  const { id: c } = (await m.compte()).v;
+  m.taille.octets = 450_000_000;
+  assert.equal((await m.appel("POST", `/fichiers/${c}`, { depot: s("b"), corps: { id: id(1), n: 0, corps: "QUJD" } })).status, 507);
+  assert.equal((m.db.prepare("SELECT count(*) n FROM fichiers").get() as any).n, 0);
+  assert.equal((await m.appel("POST", `/boite/${c}`, { depot: s("b"), corps: { id: id(1), corps: "QUJD" } })).status, 201);
+});
+
+test("débit : un /64 IPv6 compte pour une seule origine", async () => {
+  assert.equal(origine("2001:db8::1"), origine("2001:0DB8:0:0:ffff:1:2:3"));
+  assert.notEqual(origine("2001:db8:0:1::1"), origine("2001:db8::1"));
+  assert.equal(origine("192.0.2.1"), "192.0.2.1");
+  const m = monde();
+  for (let i = 0; i < 10; i++) await m.appel("POST", "/comptes", { corps: {}, ip: `2001:db8::${i}` });
+  assert.equal((await m.appel("POST", "/comptes", { corps: {}, ip: "2001:db8::abcd" })).status, 429);
+  assert.equal((await m.appel("POST", "/comptes", { corps: {}, ip: "2001:db8:0:1::1" })).status, 400);
 });
 
 test("suppression du compte : plus rien ne reste", async () => {

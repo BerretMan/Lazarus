@@ -4,6 +4,7 @@ pub mod coffre;
 mod magasin;
 pub mod piece;
 mod relais;
+pub use relais::RELAIS_PUBLIC;
 pub mod service;
 pub mod ticket;
 

@@ -14,7 +14,7 @@ export interface Env {
 interface Requete {
   first<T = Record<string, unknown>>(): Promise<T | null>;
   all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
-  run(): Promise<{ meta?: { changes?: number } }>;
+  run(): Promise<{ meta?: { changes?: number; size_after?: number } }>;
 }
 export interface D1Like {
   prepare(sql: string): { bind(...v: unknown[]): Requete };
@@ -34,6 +34,8 @@ const MAX_MORCEAU = 983_040;
 const MAX_MORCEAUX = 36;
 /** Par destinataire, en base64. */
 const MAX_FICHIERS = 128 * 1024 * 1024;
+/** Une base D1 gratuite s'arrête à 500 Mo : au-delà de ce seuil, plus de fichiers, pour que les messages passent encore. */
+const MAX_BASE = 400_000_000;
 /** Un petit morceau compte au moins pour ceci : le quota borne ainsi aussi le nombre de lignes. */
 const MIN_COMPTE = 16 * 1024;
 
@@ -78,9 +80,21 @@ async function corps(req: Request): Promise<any> {
   throw new Refus(400, "JSON attendu");
 }
 
+/** Un abonné IPv6 dispose d'un /64 entier : le compter adresse par adresse ne limiterait rien. */
+export function origine(ip: string): string {
+  if (!ip.includes(":") || ip.includes(".")) return ip;
+  const [debut, fin] = ip.toLowerCase().split("::");
+  const g = debut ? debut.split(":") : [];
+  if (fin !== undefined) {
+    const f = fin ? fin.split(":") : [];
+    g.push(...Array(Math.max(0, 8 - g.length - f.length)).fill("0"), ...f);
+  }
+  return g.slice(0, 4).map((x) => x.replace(/^0+(?=.)/, "")).join(":");
+}
+
 /** Compteur à fenêtre fixe. L'adresse IP n'est gardée que hachée, et le temps de la fenêtre. */
 async function limiter(env: Env, req: Request, quoi: string, max: number, duree: number, now: number) {
-  const ip = req.headers.get("cf-connecting-ip") ?? "local";
+  const ip = origine(req.headers.get("cf-connecting-ip") ?? "local");
   const fenetre = Math.floor(now / duree);
   const k = await sha256(`${quoi}|${fenetre}|${ip}`);
   const r = await env.DB.prepare("INSERT INTO debits(cle,n,fin) VALUES(?,1,?) ON CONFLICT(cle) DO UPDATE SET n=n+1 RETURNING n")
@@ -226,7 +240,11 @@ async function route(req: Request, env: Env): Promise<Response> {
         `INSERT OR IGNORE INTO fichiers(compte,id,n,corps,taille,recu) SELECT ?1,?2,?3,?4,?5,?6
          WHERE (SELECT coalesce(sum(taille),0) FROM fichiers WHERE compte=?1)+?5<=?7`,
       ).bind(b, v.id, v.n, v.corps, taille, now, MAX_FICHIERS).run();
-      if (r.meta?.changes) return json({}, 201);
+      if (r.meta?.changes) {
+        if ((r.meta.size_after ?? 0) <= MAX_BASE) return json({}, 201);
+        await env.DB.prepare("DELETE FROM fichiers WHERE compte=? AND id=? AND n=?").bind(b, v.id, v.n).run();
+        return err(507, "relais plein");
+      }
       // Rien d'écrit : morceau déjà là (reprise après coupure), ou plus de place.
       const la = await env.DB.prepare("SELECT 1 AS la FROM fichiers WHERE compte=? AND id=? AND n=?").bind(b, v.id, v.n).first();
       return la ? json({}, 201) : err(507, "plus de place pour les fichiers");
