@@ -1,6 +1,6 @@
 //! Contrat entre l'appli et un réseau. L'interface ne connaît que ces types.
 use crate::medias::Medias;
-use crate::modele::{Conversation, Etat, Media, Message, Reseau};
+use crate::modele::{Conversation, Etat, Media, Message, Repere, Reseau};
 use std::sync::{Arc, mpsc};
 
 /// Ordre donné à un connecteur. Jamais bloquant : la réponse arrive sous forme d'`Evenement`.
@@ -55,6 +55,12 @@ pub enum Commande {
     ChargerHistorique {
         conv: String,
     },
+    /// Des messages connus n'ont que l'étiquette de leur média (« [photo] ») : redemander ceux qui précèdent chaque
+    /// repère ; réponse : les mêmes `Message`, cette fois avec leur média.
+    RetrouverMedias {
+        conv: String,
+        avant: Vec<Repere>,
+    },
     /// Lazarus : ajoute un contact à partir de son ticket.
     AjouterContact(String),
     AccepterContact {
@@ -82,6 +88,7 @@ impl std::fmt::Debug for Commande {
             Commande::Modifier { .. } => "Modifier(…)",
             Commande::MarquerLu { .. } => "MarquerLu",
             Commande::ChargerHistorique { .. } => "ChargerHistorique",
+            Commande::RetrouverMedias { .. } => "RetrouverMedias",
             Commande::AjouterContact(_) => "AjouterContact(…)",
             Commande::AccepterContact { .. } => "AccepterContact",
             Commande::BloquerContact { .. } => "BloquerContact",

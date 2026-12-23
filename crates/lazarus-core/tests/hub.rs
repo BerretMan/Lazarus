@@ -253,3 +253,42 @@ fn suppression_modification_et_reactions() {
     let a = h.conversations().unwrap().into_iter().find(|x| x.cle == c).unwrap();
     assert_eq!((h.base().messages(&c, 9).unwrap().len(), a.apercu.as_str()), (1, "corrigé"));
 }
+
+/// Une version sans médias n'a gardé que « [photo] » : l'ouverture redemande ces messages, et la réponse les complète.
+#[test]
+fn photos_gardees_sans_media_redemandees() {
+    let (mut h, l) = hub();
+    h.ajouter(Box::new(Faux(Reseau::WhatsApp, l.clone())));
+    let e = h.emetteur(Reseau::WhatsApp);
+    let c = IdConv::new(Reseau::WhatsApp, "a");
+    let recu = |id: &str, date, texte: &str| {
+        let m = Message { conv: c.clone(), texte: texte.into(), ..msg(id, false, date) };
+        e.emettre(Evenement::Message { msg: m, nouveau: false });
+    };
+    recu("vieille", 1, "[photo]");
+    for i in 0..60 {
+        recu(&format!("t{i}"), 10 + i, "salut");
+    }
+    recu("photo", 100, "[photo] la mer");
+    recu("meme", 100, "même seconde");
+    recu("apres", 101, "belle");
+    recu("unique", 102, "[photo] à vue unique, à ouvrir sur le téléphone");
+    h.relever();
+    let demande = |h: &Hub| {
+        l.lock().unwrap().clear();
+        h.ouvrir(&c).unwrap();
+        l.lock().unwrap().iter().find_map(|x| match x {
+            Commande::RetrouverMedias { avant, .. } => Some(avant.iter().map(|r| r.id.clone()).collect::<Vec<_>>()),
+            _ => None,
+        })
+    };
+    assert_eq!(demande(&h).unwrap(), ["apres", "t0"]);
+    let k = Media { genre: Genre::Image, largeur: 4, hauteur: 3, reference: "r".into(), fichier: None };
+    for (id, date) in [("vieille", 1), ("photo", 100)] {
+        let m = Message { conv: c.clone(), texte: String::new(), media: Some(k.clone()), ..msg(id, false, date) };
+        e.emettre(Evenement::Message { msg: m, nouveau: false });
+    }
+    h.relever();
+    assert_eq!(h.base().message(&c, "photo").unwrap().unwrap().media, Some(k));
+    assert_eq!(demande(&h), None);
+}
