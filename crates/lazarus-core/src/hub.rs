@@ -6,6 +6,10 @@ use crate::modele::{Conversation, Etat, IdConv, Media, Message, Reseau, id_local
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 
+/// Messages redemandés d'un coup pour retrouver des médias, et nombre de demandes par ouverture.
+pub const PAGE: usize = 50;
+const PAGES: usize = 4;
+
 /// Ce que l'interface doit savoir après `Hub::relever`.
 #[derive(Default)]
 pub struct Releve {
@@ -127,6 +131,13 @@ impl Hub {
     pub fn ouvrir(&self, conv: &IdConv) -> Res<()> {
         self.lire(conv)?;
         self.commander(conv.reseau, Commande::ChargerHistorique { conv: conv.id.clone() });
+        // Les autres réseaux rendent les médias avec leur historique ; WhatsApp n'en a pas, il faut demander au téléphone.
+        if conv.reseau == Reseau::WhatsApp {
+            let avant = self.base.medias_perdus(conv, PAGE, PAGES)?;
+            if !avant.is_empty() {
+                self.commander(conv.reseau, Commande::RetrouverMedias { conv: conv.id.clone(), avant });
+            }
+        }
         Ok(())
     }
 

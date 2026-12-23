@@ -1,6 +1,6 @@
 //! Base locale SQLite. Toutes les écritures sont idempotentes : rejouer un événement ne change rien.
 use crate::medias::Medias;
-use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Notes, Reseau};
+use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Notes, Repere, Reseau};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashMap;
 use std::path::Path;
@@ -166,6 +166,36 @@ impl Base {
     pub fn message(&self, c: &IdConv, id: &str) -> Res<Option<Message>> {
         let sql = format!("SELECT {COLONNES} FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3");
         self.cx.query_row(&sql, params![c.reseau.cle(), c.id, id], |r| lire_message(c, r)).optional()
+    }
+
+    /// Messages gardés avec la seule étiquette de leur média, par une version qui ne le téléchargeait pas ou faute de clé.
+    /// Un repère couvre les `page` messages qui le précèdent ; du plus récent au plus ancien, `max` au plus.
+    pub fn medias_perdus(&self, c: &IdConv, page: usize, max: usize) -> Res<Vec<Repere>> {
+        let mut s = self.cx.prepare_cached(
+            "SELECT id,moi,date,m_genre=0 AND texte NOT LIKE '%à vue unique%'
+               AND (texte LIKE '[photo]%' OR texte LIKE '[vidéo]%' OR texte LIKE '[autocollant]%')
+             FROM messages WHERE reseau=?1 AND conv=?2 AND id NOT LIKE 'local:%' ORDER BY date DESC, id DESC",
+        )?;
+        let l: Vec<(Repere, bool)> = s
+            .query_map(params![c.reseau.cle(), c.id], |r| Ok((Repere { id: r.get(0)?, moi: r.get(1)?, date: r.get(2)? }, r.get(3)?)))?
+            .collect::<Res<_>>()?;
+        let (mut reperes, mut couvert) = (vec![], 0);
+        for (i, (m, _)) in l.iter().enumerate().filter(|(_, x)| x.1) {
+            if i < couvert {
+                continue;
+            }
+            if reperes.len() == max {
+                break;
+            }
+            // Strictement plus récent : dans la même seconde, le réseau pourrait ne pas rendre le message. À défaut, le
+            // message lui-même : il attendra le suivant, mais ceux d'avant reviennent.
+            let r = l[..i].iter().rposition(|x| x.0.date > m.date).unwrap_or(i);
+            couvert = r + 1 + page;
+            reperes.push(l[r].0.clone());
+            // Repère trop loin (beaucoup de messages dans la même seconde) : ne pas redemander la même page.
+            couvert = couvert.max(i + 1);
+        }
+        Ok(reperes)
     }
 
     pub fn supprimer_message(&self, c: &IdConv, id: &str) -> Res<()> {

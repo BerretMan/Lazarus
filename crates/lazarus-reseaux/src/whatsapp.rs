@@ -4,6 +4,7 @@ mod envoi;
 mod medias;
 mod photos;
 mod registre;
+mod retrouver;
 
 use contenu::{Contenu, Effet, contenu, effet};
 use envoi::{Envoi, Quoi};
@@ -107,6 +108,7 @@ impl Session for WhatsApp {
             a_lire: HashMap::new(),
             par_code: numero.is_some(),
             medias,
+            demandes: Arc::default(),
             envois,
             photos,
             registre,
@@ -134,6 +136,7 @@ struct Vie {
     a_lire: HashMap<String, Vec<(Jid, String)>>,
     par_code: bool,
     medias: Arc<medias::Medias>,
+    demandes: Arc<retrouver::Demandes>,
     envois: mpsc::UnboundedSender<Envoi>,
     photos: mpsc::UnboundedSender<photos::Ordre>,
     registre: Partage,
@@ -341,6 +344,9 @@ impl Vie {
                         let _ = self.photos.send(photos::Ordre::Voir(conv));
                     }
                     Some(Commande::MarquerLu { conv }) => self.marquer_lu(&conv),
+                    Some(Commande::RetrouverMedias { conv, avant }) => {
+                        self.taches.spawn(retrouver::demander(self.medias.clone(), self.demandes.clone(), conv, avant));
+                    }
                     // L'historique arrive de lui-même après l'appairage.
                     Some(_) => {}
                 }
@@ -444,6 +450,8 @@ impl Vie {
             }
             Event::HistorySync(_) => {
                 let y = x.clone();
+                // Quelques vieux messages redemandés : leur nombre de non-lus ne vaut rien.
+                let complement = matches!(&*x, Event::HistorySync(h) if h.sync_type() == retrouver::A_LA_DEMANDE);
                 // Décompression et lecture lourdes : hors du fil des tâches.
                 let lu = tokio::task::spawn_blocking(move || match &*y {
                     Event::HistorySync(h) => h.get().map(|h| {
@@ -454,7 +462,7 @@ impl Vie {
                 });
                 if let Ok(Some((l, pseudos))) = lu.await {
                     for a in l {
-                        self.archive(a, &pseudos).await;
+                        self.archive(a, &pseudos, complement).await;
                     }
                 }
             }
@@ -560,7 +568,7 @@ impl Vie {
         })
     }
 
-    async fn archive(&mut self, a: Archive, pseudos: &HashMap<String, String>) {
+    async fn archive(&mut self, a: Archive, pseudos: &HashMap<String, String>, complement: bool) {
         let Ok(j) = a.jid.parse::<Jid>() else { return };
         if !suivi(&j) {
             return;
@@ -578,7 +586,7 @@ impl Vie {
             self.apprendre(&conv, n);
         }
         if !a.messages.is_empty() {
-            self.conversation(&conv, j.is_group(), Some(a.non_lus));
+            self.conversation(&conv, j.is_group(), (!complement).then_some(a.non_lus));
         }
         for Ancien { id, auteur, moi, contenu: Contenu { texte, media }, joint, modifie, reactions, date, lu } in a.messages {
             let brut = if auteur.is_empty() { a.jid.clone() } else { auteur };

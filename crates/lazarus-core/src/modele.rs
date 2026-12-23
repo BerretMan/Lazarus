@@ -147,6 +147,14 @@ pub struct Media {
     pub fichier: Option<String>,
 }
 
+/// Message connu d'où remonter dans l'historique.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repere {
+    pub id: String,
+    pub moi: bool,
+    pub date: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     pub conv: IdConv,

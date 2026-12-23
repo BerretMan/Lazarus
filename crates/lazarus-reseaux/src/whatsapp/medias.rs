@@ -13,7 +13,7 @@ use whatsapp_rust::{Client, ErrorChainExt, Jid, MediaRetryResult, MediaReuploadR
 const SIMULTANES: usize = 3;
 const DELAI: Duration = Duration::from_secs(120);
 /// Attente de la connexion, au démarrage ou après une coupure.
-const DELAI_CONNEXION: Duration = Duration::from_secs(60);
+pub const DELAI_CONNEXION: Duration = Duration::from_secs(60);
 /// Silence après un « trop de demandes ».
 const PAUSE: Duration = Duration::from_secs(3600);
 /// Le chiffrement ajoute au plus un bloc et une signature tronquée.
