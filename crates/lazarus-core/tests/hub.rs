@@ -225,8 +225,10 @@ fn suppression_modification_et_reactions() {
     let (mut h, l) = hub();
     let e = h.emetteur(Reseau::Telegram);
     let c = IdConv::new(Reseau::Telegram, "a");
-    let canal = IdConv::new(Reseau::Telegram, "-1005");
-    for (conv, id, d) in [(&c, "1", 1), (&c, "2", 2), (&canal, "2", 3)] {
+    // Un petit groupe dont la clé commence comme celle d'un canal, et un canal dont la clé n'y ressemble pas.
+    let groupe = IdConv::new(Reseau::Telegram, "-1001234567");
+    let canal = IdConv::new(Reseau::Telegram, "-1010000000000");
+    for (conv, id, d) in [(&c, "1", 1), (&c, "2", 2), (&groupe, "2", 3), (&canal, "2", 4)] {
         e.emettre(Evenement::Message { msg: Message { conv: conv.clone(), ..msg(id, false, d) }, nouveau: false });
     }
     e.emettre(Evenement::Modifie { conv: "a".into(), id: "1".into(), texte: "corrigé".into() });
@@ -247,6 +249,7 @@ fn suppression_modification_et_reactions() {
     h.relever();
     assert_eq!(h.base().notes(&c).unwrap()["1"].reactions, liste);
     assert_eq!(h.base().messages(&canal, 9).unwrap().len(), 1);
+    assert!(h.base().messages(&groupe, 9).unwrap().is_empty());
     let a = h.conversations().unwrap().into_iter().find(|x| x.cle == c).unwrap();
     assert_eq!((h.base().messages(&c, 9).unwrap().len(), a.apercu.as_str()), (1, "corrigé"));
 }

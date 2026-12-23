@@ -40,6 +40,11 @@ impl Reseau {
         self != Reseau::Instagram
     }
 
+    /// Réactions et modifications : Instagram ne les ouvre qu'à ses propres applis.
+    pub fn reagit_et_modifie(self) -> bool {
+        self != Reseau::Instagram
+    }
+
     /// Seul Lazarus est présenté comme chiffré par l'appli : aucun cadenas ailleurs.
     pub fn chiffre(self) -> bool {
         self == Reseau::Lazarus

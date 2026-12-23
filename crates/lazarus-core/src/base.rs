@@ -209,9 +209,9 @@ impl Base {
     /// Message retiré par son auteur : la ligne, ses réactions et son fichier.
     pub fn retirer(&self, reseau: Reseau, conv: Option<&str>, id: &str) -> Res<()> {
         let r = reseau.cle();
-        // Sans conversation : Telegram numérote à part ses canaux et supergroupes (« -100… »), dont les suppressions, elles,
-        // disent toujours où.
-        let sql = "SELECT conv,m_fichier FROM messages WHERE reseau=?1 AND id=?2 AND (conv=?3 OR (?3 IS NULL AND conv NOT LIKE '-100%'))";
+        // Sans conversation : Telegram numérote à part ses canaux et supergroupes (clés sous -1000000000000), dont
+        // les suppressions, elles, disent toujours où.
+        let sql = "SELECT conv,m_fichier FROM messages WHERE reseau=?1 AND id=?2 AND (conv=?3 OR (?3 IS NULL AND CAST(conv AS INTEGER) > -1000000000000))";
         let l: Vec<(String, String)> =
             self.cx.prepare_cached(sql)?.query_map(params![r, id, conv], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Res<_>>()?;
         for (conv, fichier) in l {
