@@ -115,6 +115,14 @@ test("fichiers : reprise sans doublon, lecture et effacement réservés au desti
   assert.equal((await lire(0)).status, 200);
   await m.appel("DELETE", `/fichiers/${id(1)}`, { jeton: s("a") });
   assert.equal((await lire(0)).status, 404);
+  // L'expéditeur reprend un fichier en le nommant, jamais tous.
+  await poser(0);
+  assert.equal((await m.appel("DELETE", `/fichiers/${c}`, { depot: s("b") })).status, 400);
+  assert.equal((await m.appel("DELETE", `/fichiers/${c}?id=${id(1)}`, { depot: s("d") })).status, 403);
+  await m.appel("DELETE", `/fichiers/${c}?id=${id(2)}`, { depot: s("b") });
+  assert.equal((await lire(0)).status, 200);
+  assert.equal((await m.appel("DELETE", `/fichiers/${c}?id=${id(1)}`, { depot: s("b") })).status, 200);
+  assert.equal((await lire(0)).status, 404);
   assert.deepEqual(m.sonnes, [], "un morceau seul ne réveille personne");
 });
 

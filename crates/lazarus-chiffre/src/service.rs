@@ -1,5 +1,5 @@
 //! Connecteur « Lazarus » : relie le coffre, le relais et l'appli.
-use crate::coffre::{Coffre, Compte, Depot, Erreur, MAX_PHOTO, Quoi, Recu};
+use crate::coffre::{Action, Coffre, Compte, Depot, Erreur, MAX_PHOTO, Quoi, Recu};
 use crate::piece::{MORCEAU, Piece};
 use crate::relais::{Panne, Relais};
 use crate::ticket::relais_valide;
@@ -39,6 +39,25 @@ impl Lazarus {
     fn c(&self) -> MutexGuard<'_, Coffre> {
         self.coffre.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Retient ma photo ; elle part à la prochaine occasion. Rien ici ne demande le réseau.
+    fn ma_photo(&self, nom: Option<String>, e: &Emetteur) {
+        let photo = match &nom {
+            None => Ok(None),
+            Some(n) => match e.medias().lire(n) {
+                Ok(b) if (1..=MAX_PHOTO).contains(&b.len()) => Ok(Some((n.as_str(), crate::hex(&Sha256::digest(&b))))),
+                _ => Err(Erreur::Refus("Photo illisible ou trop grosse.".into())),
+            },
+        };
+        if let Err(x) = photo.and_then(|p| self.c().changer_photo(p.as_ref().map(|(n, v)| (*n, v.as_str())))) {
+            e.emettre(Evenement::Avis(x.to_string()));
+        }
+    }
+}
+
+fn refuser_reaction(e: &Emetteur, conv: String, id: String, x: Erreur) {
+    e.emettre(Evenement::Avis(x.to_string()));
+    e.emettre(Evenement::Reaction { conv, id, auteur: String::new(), emoji: String::new() });
 }
 
 fn relais_par_defaut() -> Option<String> {
@@ -85,6 +104,30 @@ impl Session for Lazarus {
         if let Err(e) = self.c().effacer() {
             log::error!("effacement du compte Lazarus : {e}");
         }
+    }
+
+    /// Chiffrer ne demande pas le réseau une fois la session établie : le geste attend dans la file.
+    fn hors_ligne(&self, c: Commande, e: &Emetteur) -> Option<Commande> {
+        let (conv, message, action) = match &c {
+            Commande::MaPhoto(nom) => {
+                self.ma_photo(nom.clone(), e);
+                return None;
+            }
+            Commande::Reagir { conv, id, emoji } => (conv, id, Action::Reagir(emoji)),
+            Commande::Supprimer { conv, id } => (conv, id, Action::Supprimer),
+            Commande::Modifier { conv, id, texte } => (conv, id, Action::Modifier(texte)),
+            _ => return Some(c),
+        };
+        let r = self.c().chiffrer(conv, Quoi::Geste { message, action }, None, None);
+        match r {
+            // Il faudrait demander des clés au relais : même réponse que pour les autres réseaux.
+            Err(Erreur::SansSession) => return Some(c),
+            Err(x) if matches!(action, Action::Reagir(_)) => refuser_reaction(e, conv.clone(), message.clone(), x),
+            Err(x) => e.emettre(Evenement::Avis(x.to_string())),
+            Ok(_) if matches!(action, Action::Reagir(_)) => {}
+            Ok(_) => e.emettre(Evenement::Avis("Hors ligne. Ce sera fait au retour de la connexion.".into())),
+        }
+        None
     }
 
     async fn vivre(self: Arc<Self>, mut ordres: Ordres, e: Emetteur) -> Result<Fin, String> {
@@ -291,12 +334,17 @@ impl Vie {
             // Une photo reçue est téléchargée d'office : il n'y a rien à demander à personne.
             Commande::ChargerAvatar { .. } => {}
             Commande::MaPhoto(nom) => {
-                match self.ma_photo(nom).await {
-                    Ok(()) => self.envoyer_photos(moi).await?,
-                    Err(Erreur::Refus(t)) => self.e.emettre(Evenement::Avis(t)),
-                    Err(x) => return Err(x.into()),
-                };
+                self.l.ma_photo(nom, &self.e);
+                self.envoyer_photos(moi).await?;
             }
+            Commande::Reagir { conv, id, emoji } => {
+                if let Err(x) = self.chiffrer(&conv, Quoi::Geste { message: &id, action: Action::Reagir(&emoji) }, None).await {
+                    refuser_reaction(&self.e, conv, id, x);
+                }
+                self.vider(moi).await?;
+            }
+            Commande::Supprimer { conv, id } => self.changer(moi, &conv, &id, Action::Supprimer).await?,
+            Commande::Modifier { conv, id, texte } => self.changer(moi, &conv, &id, Action::Modifier(&texte)).await?,
             Commande::MarquerLu { conv } => {
                 self.accuser(&conv).await?;
                 self.vider(moi).await?;
@@ -370,10 +418,12 @@ impl Vie {
         lu.await.ok().flatten().ok_or_else(|| Erreur::Refus("Fichier illisible ou trop gros.".into()))
     }
 
-    async fn ma_photo(&self, nom: Option<String>) -> Result<(), Erreur> {
-        let Some(nom) = nom else { return self.l.c().changer_photo(None) };
-        let (version, _) = self.preparer(nom.clone(), Some(MAX_PHOTO)).await?;
-        self.l.c().changer_photo(Some((&nom, &version)))
+    /// Le résultat n'est affiché qu'une fois le relais prévenu (`Coffre::retirer`).
+    async fn changer(&self, moi: &Compte, conv: &str, id: &str, action: Action<'_>) -> Result<(), Stop> {
+        if let Err(x) = self.chiffrer(conv, Quoi::Geste { message: id, action }, None).await {
+            self.e.emettre(Evenement::Avis(x.to_string()));
+        }
+        self.vider(moi).await
     }
 
     /// Envoie ma photo, ou son retrait, aux contacts acceptés qui ne l'ont pas. Une clé neuve pour chacun.
@@ -459,7 +509,9 @@ impl Vie {
                 let etat = match self.r.deposer(&x.adresse, &x.enveloppe, &x.corps).await {
                     Ok(()) => Etat::Envoye,
                     Err(Panne::Refus(s)) => {
-                        if !x.discret {
+                        if x.geste {
+                            self.e.emettre(Evenement::Avis("Le relais du contact a refusé ce changement.".into()));
+                        } else if !x.discret {
                             self.avis_refus(s);
                         }
                         Etat::Echec
@@ -470,6 +522,11 @@ impl Vie {
                     }
                 };
                 self.finir(x.n, x.contact, x.local, etat)?;
+                if x.geste {
+                    self.e.emettre(Evenement::Rafraichir);
+                    // Supprimer un message peut libérer son fichier.
+                    self.nettoyer(moi).await?;
+                }
             }
         }
     }
@@ -526,6 +583,8 @@ impl Vie {
                 }
             }
             if !self.l.c().morceau_depose(d.n, i + 1)? {
+                // Abandonné pendant le dépôt de ce morceau : l'effacement a pu passer avant lui.
+                self.l.c().prevoir_retrait(&d.contact, &d.piece.id)?;
                 return Ok(());
             }
         }
@@ -576,7 +635,7 @@ impl Vie {
         Ok(Some(Evenement::Rafraichir))
     }
 
-    /// Efface du relais les fichiers reçus ou refusés. Sans urgence : ils y expirent de toute façon.
+    /// Efface des relais les fichiers reçus, refusés ou supprimés. Sans urgence : ils y expirent de toute façon.
     async fn nettoyer(&self, moi: &Compte) -> Result<(), Stop> {
         let l = self.l.c().effacements()?;
         for id in l {
@@ -585,15 +644,26 @@ impl Vie {
                 _ => self.l.c().efface(&id)?,
             }
         }
+        let l = self.l.c().retraits()?;
+        for (contact, id, a) in l {
+            if self.morts().contains(&a.relais) {
+                continue;
+            }
+            match self.r.reprendre_fichier(&a, &id).await {
+                Err(Panne::Passagere(_)) => return Ok(()),
+                _ => self.l.c().retrait_fait(&contact, &id)?,
+            }
+        }
         Ok(())
     }
 
     async fn relever(&self, c: &Compte) -> Result<(), Stop> {
         // Borné : un relais défaillant qui resservirait toujours la même enveloppe ne nous fait pas tourner sans fin.
-        for _ in 0..100 {
+        for i in 0..100 {
             let l = self.r.relever(c).await?;
             if l.is_empty() {
-                return Ok(());
+                // Un message supprimé libère son fichier.
+                return if i > 0 { self.nettoyer(c).await } else { Ok(()) };
             }
             for x in l {
                 let r = self.l.c().recevoir(&x.corps);

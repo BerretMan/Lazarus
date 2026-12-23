@@ -23,6 +23,10 @@ pub trait Session: Send + Sync + 'static {
     /// Une session est enregistrée : se reconnecter au démarrage.
     fn enregistree(&self) -> bool;
     fn effacer(&self);
+    /// Ordre reçu sans connexion. `None` : la session l'a retenu ou y a répondu. Rendu, il est refusé comme d'habitude.
+    fn hors_ligne(&self, c: Commande, _: &Emetteur) -> Option<Commande> {
+        Some(c)
+    }
     fn vivre(self: Arc<Self>, ordres: Ordres, e: Emetteur) -> impl Future<Output = Result<Fin, String>> + Send;
 }
 
@@ -101,6 +105,7 @@ async fn piloter<S: Session>(s: Arc<S>, rx: Arc<Mutex<mpsc::UnboundedReceiver<Co
                 c = r.recv() => match c { Some(c) => c, None => return },
                 _ = tokio::time::sleep_until(fin.unwrap_or_else(Instant::now)), if fin.is_some() => { attente = None; continue }
             };
+            let Some(c) = s.hors_ligne(c, &e) else { continue };
             match c {
                 Commande::Connecter => (actif, attente) = (true, None),
                 Commande::Envoyer { conv, local, .. } => echec(&e, conv, local),
@@ -175,6 +180,11 @@ mod tests {
         fn effacer(&self) {
             self.effaces.fetch_add(1, Ordering::SeqCst);
         }
+        fn hors_ligne(&self, c: Commande, e: &Emetteur) -> Option<Commande> {
+            let Commande::MaPhoto(_) = c else { return Some(c) };
+            e.emettre(Evenement::Rafraichir);
+            None
+        }
         async fn vivre(self: Arc<Self>, mut ordres: Ordres, e: Emetteur) -> Result<Fin, String> {
             match self.essais.fetch_add(1, Ordering::SeqCst) {
                 0 => panic!("exprès"),
@@ -208,6 +218,11 @@ mod tests {
         // Hors connexion, un envoi échoue tout de suite au lieu de se perdre.
         p.commander(Commande::Envoyer { conv: "a".into(), texte: "t".into(), local: "l".into(), media: None });
         assert!(matches!(&etats(1).await[0], Evenement::Accuse { etat: Etat::Echec, .. }));
+        // La session peut retenir un ordre ; les autres sont refusés comme avant.
+        p.commander(Commande::MaPhoto(None));
+        assert_eq!(etats(1).await[0], Evenement::Rafraichir);
+        p.commander(Commande::Supprimer { conv: "a".into(), id: "1".into() });
+        assert!(matches!(&etats(1).await[0], Evenement::Avis(_)));
         p.commander(Commande::Connecter);
         let l = etats(6).await;
         assert_eq!(l.iter().filter(|e| matches!(e, Evenement::Etat(EtatConnexion::HorsLigne(_)))).count(), 2);

@@ -284,6 +284,71 @@ fn images_photos_de_profil_et_lecture() {
 }
 
 #[test]
+fn reactions_modifications_suppressions() {
+    let d = dossier();
+    let base = d.0.join("relais.db");
+    let relais = Relais::lancer(0, &base);
+    let port: u16 = relais.1.rsplit(':').next().unwrap().parse().unwrap();
+    let (mut a, mut b) = amis(&d.0, &relais.1);
+    let reactions =
+        |x: &Appli, t: &str| x.hub.base().notes(&x.conv().unwrap()).unwrap().remove(&x.message(t).id).unwrap_or_default().reactions;
+    let modifier = |x: &Appli, t: &str, neuf: &str| {
+        let m = x.message(t);
+        x.hub.commander(Reseau::Lazarus, Commande::Modifier { conv: m.conv.id, id: m.id, texte: neuf.into() });
+    };
+
+    a.ecrire("UN");
+    b.a_recu("UN");
+    b.hub.reagir(&b.conv().unwrap(), &b.message("UN").id, "👍").unwrap();
+    a.attendre("réaction", |a| reactions(a, "UN") == [("👍".to_string(), 1, false)]);
+    assert_eq!(reactions(&b, "UN"), [("👍".to_string(), 1, true)]);
+    modifier(&a, "UN", "UN-BIS");
+    b.attendre("modification", |b| b.messages().iter().any(|m| m.texte == "UN-BIS"));
+    assert_eq!(b.hub.conversations().unwrap()[0].apercu, "UN-BIS");
+
+    // Image jamais téléchargée : supprimée, elle disparaît aussi du relais.
+    a.joindre(Genre::Image, &fichier(1_000_000), "IMAGE");
+    b.a_recu("IMAGE");
+    assert_eq!(compter(&base), 2);
+    a.hub.supprimer(&a.message("IMAGE")).unwrap();
+    for x in [&mut a, &mut b] {
+        x.attendre("suppression", |x| !x.messages().iter().any(|m| m.texte == "IMAGE") && compter(&base) == 0);
+    }
+    assert_eq!(std::fs::read_dir(a.hub.medias().dossier().join("lazarus")).unwrap().count(), 0);
+
+    // Destinataire éteint : l'expéditeur reprend lui-même son fichier.
+    b.arreter();
+    a.joindre(Genre::Image, &fichier(1_000_000), "IMAGE-ABSENT");
+    a.attendre("dépôt", |a| a.message("IMAGE-ABSENT").etat == Etat::Envoye);
+    assert_eq!(compter(&base), 2);
+    a.hub.supprimer(&a.message("IMAGE-ABSENT")).unwrap();
+    a.attendre("fichier repris", |_| compter(&base) == 0);
+
+    // Tout hors ligne, puis arrêt : les gestes et la photo partent au retour, une seule fois.
+    a.ecrire("DEUX");
+    a.attendre("dépôt", |a| a.message("DEUX").etat == Etat::Envoye);
+    drop(relais);
+    a.attendre("hors ligne", |a| matches!(a.hub.etat(Reseau::Lazarus), EtatConnexion::HorsLigne(_)));
+    modifier(&a, "UN-BIS", "UN-TER");
+    a.hub.reagir(&a.conv().unwrap(), &a.message("UN-BIS").id, "🎉").unwrap();
+    a.hub.supprimer(&a.message("DEUX")).unwrap();
+    let photo = fichier(30_000);
+    a.hub.commander(Reseau::Lazarus, Commande::MaPhoto(Some(a.hub.medias().ranger(Reseau::Lazarus, &photo).unwrap())));
+    std::thread::sleep(Duration::from_millis(500));
+    a.hub.relever();
+    assert!(!a.message("DEUX").texte.is_empty() && !a.message("UN-BIS").texte.is_empty(), "rien ne change avant d'être parti");
+    assert_eq!(reactions(&a, "UN-BIS").len(), 2);
+    a.arreter();
+    let _relais = Relais::lancer(port, &base);
+    let mut a = Appli::lancer(&d.0.join("a"));
+    a.attendre("suite", |a| a.messages().iter().map(|m| m.texte.as_str()).collect::<Vec<_>>() == ["UN-TER"]);
+    let mut b = Appli::lancer(&d.0.join("b"));
+    b.attendre("suite", |b| b.messages().iter().map(|m| m.texte.as_str()).collect::<Vec<_>>() == ["UN-TER"]);
+    b.attendre("réaction", |b| reactions(b, "UN-TER").len() == 2);
+    b.attendre("photo de profil", |b| b.avatar().as_ref() == Some(&photo));
+}
+
+#[test]
 fn coupures_en_plein_envoi() {
     let d = dossier();
     let base = d.0.join("relais.db");

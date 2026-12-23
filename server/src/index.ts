@@ -240,6 +240,15 @@ async function route(req: Request, env: Env): Promise<Response> {
     }
 
     case "DELETE /fichiers/:x": {
+      // Avec un jeton de dépôt : l'expéditeur reprend un fichier dont il est seul, avec le destinataire, à savoir le nom.
+      if (req.headers.has("x-depot")) {
+        await limiter(env, req, "fichiers", 240, 60_000, now);
+        await depot(env, req, b);
+        const f = url.searchParams.get("id");
+        if (!estId(f)) return err(400, "identifiant invalide");
+        await env.DB.prepare("DELETE FROM fichiers WHERE compte=? AND id=?").bind(b, f).run();
+        return json({});
+      }
       const id = await proprietaire(env, req);
       await env.DB.prepare("DELETE FROM fichiers WHERE compte=? AND id=?").bind(id, b).run();
       return json({});
