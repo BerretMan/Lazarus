@@ -114,6 +114,16 @@ impl Hub {
         Ok(())
     }
 
+    /// Chez tout le monde ; un message jamais parti n'est effacé qu'ici.
+    pub fn supprimer(&self, m: &Message) -> Res<()> {
+        let (conv, id) = (m.conv.id.clone(), m.id.clone());
+        if m.etat == Etat::Echec {
+            return self.base.retirer(m.conv.reseau, Some(&conv), &id);
+        }
+        self.commander(m.conv.reseau, Commande::Supprimer { conv, id });
+        Ok(())
+    }
+
     pub fn ouvrir(&self, conv: &IdConv) -> Res<()> {
         self.lire(conv)?;
         self.commander(conv.reseau, Commande::ChargerHistorique { conv: conv.id.clone() });

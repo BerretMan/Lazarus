@@ -45,6 +45,16 @@ impl Reseau {
         self != Reseau::Instagram
     }
 
+    /// Âge maximal, en millisecondes, d'un message encore modifiable. WhatsApp ignore les changements plus tardifs.
+    pub fn delai_modifier(self) -> Option<i64> {
+        (self == Reseau::WhatsApp).then_some(15 * 60_000)
+    }
+
+    /// Âge maximal, en millisecondes, d'un message encore supprimable chez les autres.
+    pub fn delai_supprimer(self) -> Option<i64> {
+        (self == Reseau::WhatsApp).then_some(60 * 3_600_000)
+    }
+
     /// Seul Lazarus est présenté comme chiffré par l'appli : aucun cadenas ailleurs.
     pub fn chiffre(self) -> bool {
         self == Reseau::Lazarus

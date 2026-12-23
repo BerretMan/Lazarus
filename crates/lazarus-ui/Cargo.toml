@@ -18,6 +18,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 openh264 = "0.9"
 re_mp4 = "0.6"
 qrcode = { version = "0.15", default-features = false }
+# Dessin des emojis : police vectorielle COLRv1 lue par skrifa (celui d'egui), peinte par tiny-skia.
+skrifa = "0.42"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # Sélecteur de fichiers du bureau (portail XDG).

@@ -26,6 +26,26 @@ impl Demo {
         self.message(conv, auteur, texte, date, nouveau, None);
     }
 
+    /// Un message à moi, modifié, et des réactions.
+    fn emoji_demo(&self, conv: &str) {
+        let id = format!("demo:moi-{conv}");
+        let msg = Message {
+            conv: IdConv::new(self.e.reseau, conv),
+            id: id.clone(),
+            auteur: String::new(),
+            moi: true,
+            texte: "J'apporte le gateu".into(),
+            date: maintenant() - 120_000,
+            etat: Etat::Lu,
+            media: None,
+        };
+        let conv = conv.to_string();
+        self.e.emettre(Evenement::Message { msg, nouveau: false });
+        self.e.emettre(Evenement::Modifie { conv: conv.clone(), id: id.clone(), texte: "J'apporte le gâteau".into() });
+        let liste = vec![("❤️".to_string(), 3, true), ("🔥".to_string(), 1, false)];
+        self.e.emettre(Evenement::Reactions { conv, id, liste });
+    }
+
     fn message(&self, conv: &str, auteur: &str, texte: &str, date: i64, nouveau: bool, media: Option<Media>) {
         let msg = Message {
             conv: IdConv::new(self.e.reseau, conv),
@@ -72,6 +92,7 @@ impl Connecteur for Demo {
                 self.image(id, Genre::Image, t + 120_000);
                 self.image(id, Genre::Gif, t + 180_000);
                 self.recu(id, "Camille", "Trop bien 😂🔥 on fête ça ? 🎉👍🏽 ❤️ 🇫🇷 👩‍💻", t + 240_000, true);
+                self.emoji_demo(id);
                 if self.e.reseau != Reseau::Telegram {
                     self.e.avatar(id.into(), include_bytes!("../demo/profil.png"));
                 }

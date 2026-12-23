@@ -122,7 +122,7 @@ fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool, g: &mut Gale
     let teinte = if nouveau { theme::ACCENT() } else { theme::MUTED() };
     let heure = p.text(pos2(droite, r.top() + 14.0), Align2::RIGHT_TOP, quand(c.dernier), theme::regular(12.0), teinte);
     let titre = tronque(&p, &c.titre, theme::bold(15.5), theme::TEXT(), heure.left() - 8.0 - x);
-    p.galley(pos2(x, r.top() + 12.0), titre, theme::TEXT());
+    titre.peindre(&p, pos2(x, r.top() + 12.0));
     let mut fin = droite;
     if nouveau {
         let g = p.layout_no_wrap(c.non_lus.min(999).to_string(), theme::bold(12.0), theme::ON_FILL());
@@ -136,6 +136,6 @@ fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool, g: &mut Gale
     }
     let apercu = if c.apercu.is_empty() { "Aucun message" } else { &c.apercu };
     let ton = if nouveau { theme::TEXT() } else { theme::MUTED() };
-    p.galley(pos2(x, r.top() + 37.0), tronque(&p, apercu, theme::regular(13.5), ton, fin - x), ton);
+    tronque(&p, apercu, theme::regular(13.5), ton, fin - x).peindre(&p, pos2(x, r.top() + 37.0));
     rep.clicked()
 }

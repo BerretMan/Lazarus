@@ -1,13 +1,14 @@
 //! État de l'application et boucle d'affichage.
 use crate::ui::galerie::{But, Galerie};
-use crate::ui::{comptes, fil, liste, theme};
+use crate::ui::{comptes, emoji, fil, liste, theme};
 use crate::{clipboard, insets, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
 use lazarus_core::base::{Contact, EtatContact};
 use lazarus_core::connecteur::Commande;
 use lazarus_core::connecteur::EtatConnexion;
 use lazarus_core::hub::Hub;
-use lazarus_core::modele::{Conversation, IdConv, Media, Message, Reseau};
+use lazarus_core::modele::{Conversation, IdConv, Media, Message, Notes, Reseau};
+use std::collections::HashMap;
 use std::time::Duration;
 
 const MOBILE: f32 = 768.0;
@@ -18,6 +19,7 @@ pub struct App {
     conversations: Vec<Conversation>,
     active: Option<IdConv>,
     messages: Vec<Message>,
+    notes: HashMap<String, Notes>,
     /// Contact Lazarus de la conversation ouverte.
     contact: Option<Contact>,
     fiche: bool,
@@ -25,6 +27,8 @@ pub struct App {
     brouillon: String,
     /// Image prête à partir avec le prochain message.
     piece: Option<Media>,
+    /// Message en cours de modification : la saisie contient son texte, le brouillon attend dans la base.
+    modifie: Option<String>,
     galerie: Galerie,
     filtre: liste::Filtre,
     comptes: comptes::Comptes,
@@ -50,6 +54,8 @@ impl App {
             conversations: vec![],
             active: None,
             messages: vec![],
+            notes: HashMap::new(),
+            modifie: None,
             contact: None,
             fiche: false,
             bloquer: false,
@@ -69,6 +75,8 @@ impl App {
         };
         let r = a.hub.relever();
         a.suivre_liaisons(&r.etats);
+        let r = a.hub.base().reglage("emojis");
+        emoji::charger(a.signaler(r));
         a.recharger();
         a.voir_comptes = a.conversations.is_empty();
         a
@@ -87,7 +95,9 @@ impl App {
         self.conversations = self.signaler(l);
         if let Some(c) = &self.active {
             let m = self.hub.base().messages(c, MAX_MESSAGES);
+            let n = self.hub.base().notes(c);
             self.messages = self.signaler(m);
+            self.notes = self.signaler(n);
             if let Some(c) = self.active.clone().filter(|c| c.reseau.chiffre()) {
                 let k = self.hub.base().contact(&c.id);
                 self.contact = self.signaler(k);
@@ -129,6 +139,7 @@ impl App {
             };
             match but {
                 But::Message => {
+                    self.finir_modification();
                     self.retirer_piece();
                     let (genre, largeur, hauteur) = (p.genre, p.largeur, p.hauteur);
                     self.piece = Some(Media { genre, largeur, hauteur, reference: String::new(), fichier: Some(nom) });
@@ -175,8 +186,18 @@ impl App {
         self.hub.commander(Reseau::Lazarus, Commande::MaPhoto(nom));
     }
 
+    /// Rend à la saisie le brouillon d'avant la modification.
+    fn finir_modification(&mut self) {
+        if self.modifie.take().is_some()
+            && let Some(c) = &self.active
+        {
+            let b = self.hub.base().brouillon(c);
+            self.brouillon = self.signaler(b);
+        }
+    }
+
     fn garder_brouillon(&mut self) {
-        if let Some(c) = &self.active {
+        if let Some(c) = self.active.as_ref().filter(|_| self.modifie.is_none()) {
             let r = self.hub.base().garder_brouillon(c, &self.brouillon);
             self.signaler(r);
         }
@@ -184,6 +205,7 @@ impl App {
 
     fn choisir(&mut self, c: Option<IdConv>) {
         self.garder_brouillon();
+        self.modifie = None;
         self.retirer_piece();
         self.avis = None;
         self.voir_comptes = false;
@@ -241,6 +263,7 @@ impl App {
         }
         if refaire {
             theme::restyle(ctx, mobile);
+            ctx.options_mut(|o| o.input_options.max_click_duration = fil::APPUI_LONG);
             ctx.global_style_mut(|s| s.spacing.interact_size.y = if mobile { 44.0 } else { 28.0 });
             self.style_mobile = Some(mobile);
             ctx.request_repaint();
@@ -329,6 +352,7 @@ impl App {
                 }
                 if self.active.as_ref().is_some_and(|c| c.reseau == r) {
                     self.active = None;
+                    self.modifie = None;
                     self.brouillon.clear();
                     self.messages.clear();
                 }
@@ -357,7 +381,22 @@ impl App {
                     if demande {
                         return fil::demande(ui, &c.titre, &mut a);
                     }
-                    let r = fil::saisie(ui, &mut self.brouillon, self.piece.as_ref(), c.cle.reseau, mobile, &mut a, &mut self.galerie);
+                    let r = fil::saisie(
+                        ui,
+                        fil::Saisie {
+                            brouillon: &mut self.brouillon,
+                            piece: self.piece.as_ref(),
+                            modifie: self.modifie.is_some(),
+                            reseau: c.cle.reseau,
+                            mobile,
+                        },
+                        &mut a,
+                        &mut self.galerie,
+                    );
+                    if let Some(v) = emoji::a_garder() {
+                        let r = self.hub.base().regler("emojis", &v);
+                        self.signaler(r);
+                    }
                     if std::mem::take(&mut self.focus_saisie) && !mobile {
                         r.request_focus();
                     }
@@ -366,7 +405,8 @@ impl App {
                     }
                 },
             );
-            fil::messages(ui, &c, &self.messages, &mut a, &mut self.galerie);
+            let v = fil::Vue { c: &c, notes: &self.notes, mobile };
+            fil::messages(ui, &v, &self.messages, &mut a, &mut self.galerie);
         }
 
         if a.details {
@@ -388,7 +428,44 @@ impl App {
         if a.retirer {
             self.retirer_piece();
         }
-        if a.envoyer && (self.piece.is_some() || !self.brouillon.trim().is_empty()) {
+        if a.annuler {
+            self.finir_modification();
+            self.focus_saisie = true;
+        }
+        if let Some((id, emoji)) = a.reagir {
+            let r = self.hub.reagir(&c.cle, &id, &emoji);
+            self.signaler(r);
+            self.recharger();
+        }
+        let mut quitter = false;
+        if let Some(m) = a.supprimer.and_then(|id| self.messages.iter().find(|m| m.id == id)) {
+            if self.modifie.as_ref() == Some(&m.id) {
+                quitter = true;
+            }
+            let r = self.hub.supprimer(m);
+            self.signaler(r);
+            self.recharger();
+        }
+        if quitter {
+            self.finir_modification();
+        }
+        if let Some(m) = a.modifier.and_then(|id| self.messages.iter().find(|m| m.id == id)).cloned() {
+            self.garder_brouillon();
+            self.retirer_piece();
+            self.modifie = Some(m.id);
+            self.brouillon = m.texte;
+            self.focus_saisie = true;
+        }
+        if a.envoyer && self.modifie.is_some() {
+            let texte = self.brouillon.trim().to_string();
+            if let Some(id) = self.modifie.clone().filter(|_| !texte.is_empty()) {
+                if self.messages.iter().any(|m| m.id == id && m.texte != texte) {
+                    self.hub.commander(c.cle.reseau, Commande::Modifier { conv: c.cle.id.clone(), id, texte });
+                }
+                self.finir_modification();
+                self.focus_saisie = true;
+            }
+        } else if a.envoyer && (self.piece.is_some() || !self.brouillon.trim().is_empty()) {
             let r = self.hub.envoyer_media(&c.cle, &self.brouillon, self.piece.clone());
             let ok = r.is_ok();
             self.signaler(r);
@@ -467,9 +544,14 @@ impl eframe::App for App {
         let ecran = ctx.content_rect();
         let mobile = ecran.width() < MOBILE;
         self.suivre_systeme(&ctx, mobile);
-        if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
+            && !fil::fermer_menu(&ctx)
+            && !emoji::fermer(&ctx)
+        {
             if self.galerie.agrandie() {
                 self.galerie.fermer();
+            } else if self.modifie.is_some() && !self.voir_comptes {
+                self.finir_modification();
             } else if self.voir_comptes {
                 self.voir_comptes = false;
             } else if self.fiche {

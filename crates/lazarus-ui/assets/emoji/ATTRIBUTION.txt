@@ -1,0 +1,8 @@
+Noto-COLRv1.ttf : Noto Color Emoji 2.057 (Unicode 18), Copyright 2022 Google Inc.
+  Fichier d'origine, non modifié : github.com/googlefonts/noto-emoji, étiquette v2026-09-24-unicode18_0, 2D/fonts/.
+  SIL Open Font License 1.1 : LICENCE-Noto-Emoji.txt.
+
+index.tsv : ordre et catégories d'emoji-test.txt 18.0, noms et mots-clés français de CLDR 49.1,
+  Copyright © 1991-2026 Unicode, Inc. Unicode License v3 : LICENCE-Unicode-CLDR.txt.
+
+emoji-place.ttf, emoji-suite.ttf : polices sans aucun dessin, fabriquées pour Lazarus par fabriquer.py.
