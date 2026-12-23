@@ -275,8 +275,20 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          # Pas l'APK de test, qui porte le même nom de fichier.
+          pattern: "{linux,android}"
           path: dist
           merge-multiple: true
+      - name: Dernier contrôle de ce qui va partir
+        run: |
+          [ "$(ls dist | xargs)" = "lazarus-linux-x86_64.tar.gz lazarus.apk" ] || { ls -l dist; exit 1; }
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/apksigner" verify --print-certs dist/lazarus.apk | tee /dev/stderr | grep -q "SHA-256 digest: $CLE"
+          [ "$(stat -c %s dist/lazarus.apk)" -lt 200000000 ] || { echo "::error::APK trop lourd"; exit 1; }
+          tar tzf dist/lazarus-linux-x86_64.tar.gz | grep -q '/lazarus$'
+        env:
+          # Certificat de lazarus.jks : avec un autre, les téléphones refuseraient la mise à jour.
+          CLE: 0e5e59cb0ef42e0d2f52ab7ae98da1ec44d7783a89737a1d0e1b8a823983ac63
       - name: Sommes SHA-256
         working-directory: dist
         run: sha256sum lazarus.apk lazarus-linux-x86_64.tar.gz | tee SHA256SUMS
