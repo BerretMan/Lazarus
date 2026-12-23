@@ -1,21 +1,29 @@
 //! Connecteur « Lazarus » : relie le coffre, le relais et l'appli.
-use crate::coffre::{Coffre, Compte, Erreur, Recu};
+use crate::coffre::{Coffre, Compte, Depot, Erreur, MAX_PHOTO, Quoi, Recu};
+use crate::piece::{MORCEAU, Piece};
 use crate::relais::{Panne, Relais};
 use crate::ticket::relais_valide;
 use futures_util::{SinkExt, StreamExt};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
-use lazarus_core::modele::Etat;
+use lazarus_core::modele::{Etat, Media};
 use lazarus_core::pilote::{Fin, Ordres, Session, demander, echec};
 use reqwest::StatusCode;
+use sha2::{Digest, Sha256};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, sleep_until};
 
 const DELAI_RESEAU: Duration = Duration::from_secs(10);
 /// Relève de secours : espacée si la WebSocket veille, rapprochée sinon.
 const VEILLE: Duration = Duration::from_secs(300);
 const SANS_VEILLE: Duration = Duration::from_secs(30);
+/// Téléchargements simultanés : chacun garde son fichier entier en mémoire.
+const EN_MEME_TEMPS: usize = 3;
 
 pub struct Lazarus {
     coffre: Mutex<Coffre>,
@@ -80,7 +88,8 @@ impl Session for Lazarus {
     }
 
     async fn vivre(self: Arc<Self>, mut ordres: Ordres, e: Emetteur) -> Result<Fin, String> {
-        let r = Vie { l: &self, r: Relais::new()?, e }.vivre(&mut ordres).await;
+        let vie = Vie { l: self, r: Relais::new()?, e, morts: Arc::default(), places: Arc::new(Semaphore::new(EN_MEME_TEMPS)) };
+        let r = vie.vivre(&mut ordres).await;
         match r {
             Ok(f) | Err(Stop::Fin(f)) => Ok(f),
             Err(Stop::Panne(t)) => Err(t),
@@ -88,13 +97,55 @@ impl Session for Lazarus {
     }
 }
 
-struct Vie<'a> {
-    l: &'a Lazarus,
+#[derive(Clone)]
+struct Vie {
+    l: Arc<Lazarus>,
     r: Relais,
     e: Emetteur,
+    /// Relais d'autres personnes, injoignables : laissés de côté jusqu'à la prochaine relève de secours.
+    morts: Arc<Mutex<HashSet<String>>>,
+    places: Arc<Semaphore>,
 }
 
-impl Vie<'_> {
+/// L'événement est émis par la boucle, une fois la place libérée : sinon une nouvelle demande, faite aussitôt après
+/// un échec, passerait pour un doublon et resterait sans réponse.
+type Fini = Result<Option<Evenement>, Stop>;
+
+/// Transferts de fichiers, à côté de la boucle principale : un gros envoi ne retarde pas les messages.
+/// Tous s'arrêtent avec la session ; ceux qui comptent reprennent depuis la base.
+#[derive(Default)]
+struct Travaux {
+    taches: JoinSet<(String, Fini)>,
+    /// Ce qui est en cours ou à ne pas retenter tout de suite, et la réponse à donner si la session s'arrête avant la fin.
+    cours: HashMap<String, Option<Evenement>>,
+}
+
+const DEPOT: &str = "depot";
+
+impl Travaux {
+    /// Sans effet si le même travail est déjà en cours.
+    fn lancer(&mut self, cle: String, si_coupe: Option<Evenement>, f: impl Future<Output = Fini> + Send + 'static) {
+        if let Entry::Vacant(place) = self.cours.entry(cle.clone()) {
+            place.insert(si_coupe);
+            self.taches.spawn(async move { (cle, f.await) });
+        }
+    }
+}
+
+impl Vie {
+    /// Les relais des autres peuvent tomber sans me couper du mien.
+    fn panne(&self, a: &str, moi: &Compte, t: String) -> Result<(), Stop> {
+        if a == moi.relais {
+            return Err(Stop::Panne(t));
+        }
+        self.morts().insert(a.to_string());
+        Ok(())
+    }
+
+    fn morts(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.morts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     async fn inscrire(&self, o: &mut Ordres) -> Result<Option<Compte>, Stop> {
         let relais = match relais_par_defaut() {
             Some(r) => r,
@@ -133,18 +184,28 @@ impl Vie<'_> {
         self.e.emettre(Evenement::Ticket(ticket.ecrire()));
         self.relever(&compte).await?;
         self.entretenir(&compte).await?;
-        self.vider().await?;
+        self.vider(&compte).await?;
         self.e.etat(EtatConnexion::Connecte { compte: compte.nom.clone() });
+        self.reprendre(&compte).await?;
 
+        let mut travaux = Travaux::default();
+        let fin = self.boucle(o, &compte, &mut travaux).await;
+        // Sans quoi l'interface attendrait pour toujours un téléchargement interrompu.
+        travaux.cours.into_values().flatten().for_each(|e| self.e.emettre(e));
+        fin
+    }
+
+    async fn boucle(&self, o: &mut Ordres, compte: &Compte, travaux: &mut Travaux) -> Result<Fin, Stop> {
         let mut ws = None;
         let mut prochaine = Instant::now();
         let mut entretien = Instant::now() + Duration::from_secs(3600);
         loop {
+            self.lancer(compte, travaux)?;
             if ws.is_none() && prochaine <= Instant::now() {
-                ws = self.r.ecouter(&compte).await.ok();
+                ws = self.r.ecouter(compte).await.ok();
                 // Un message a pu arriver entre la dernière relève et l'ouverture de l'écoute.
-                self.relever(&compte).await?;
-                self.vider().await?;
+                self.relever(compte).await?;
+                self.vider(compte).await?;
                 prochaine = Instant::now() + if ws.is_some() { VEILLE } else { SANS_VEILLE };
             }
             let sonnerie = async {
@@ -156,15 +217,35 @@ impl Vie<'_> {
             tokio::select! {
                 vivante = sonnerie => {
                     if vivante {
-                        self.relever(&compte).await?;
+                        self.relever(compte).await?;
                     } else {
                         ws = None;
                         prochaine = Instant::now() + Duration::from_secs(2);
                     }
                 }
+                Some(fini) = travaux.taches.join_next() => {
+                    let (cle, r) = fini.map_err(|_| Stop::Panne("Transfert de fichier interrompu.".into()))?;
+                    // Une photo de profil qui échoue garde sa place : elle attend la prochaine relève de secours.
+                    if r.is_ok() || !cle.starts_with("photo:") {
+                        let e = r?;
+                        travaux.cours.remove(&cle);
+                        if let Some(e) = e {
+                            self.e.emettre(e);
+                        }
+                    }
+                    if cle == DEPOT {
+                        self.vider(compte).await?;
+                    }
+                    self.nettoyer(compte).await?;
+                }
                 _ = sleep_until(prochaine) => {
-                    self.relever(&compte).await?;
-                    self.vider().await?;
+                    self.morts().clear();
+                    if travaux.taches.is_empty() {
+                        travaux.cours.clear();
+                    }
+                    self.relever(compte).await?;
+                    self.vider(compte).await?;
+                    self.nettoyer(compte).await?;
                     if let Some(w) = &mut ws {
                         // Entretient la connexion, et révèle si elle est morte sans prévenir.
                         if w.send(tokio_websockets::Message::text("ping")).await.is_err() {
@@ -173,38 +254,60 @@ impl Vie<'_> {
                         prochaine = Instant::now() + VEILLE;
                     }
                     if entretien <= Instant::now() {
-                        self.entretenir(&compte).await?;
+                        self.entretenir(compte).await?;
                         entretien = Instant::now() + Duration::from_secs(3600);
                     }
                 }
                 c = o.recv() => match c {
                     None => return Err(Stop::Panne("appli fermée".into())),
                     Some(Commande::Deconnecter) => {
-                        let _ = tokio::time::timeout(DELAI_RESEAU, self.r.desinscrire(&compte)).await;
+                        let _ = tokio::time::timeout(DELAI_RESEAU, self.r.desinscrire(compte)).await;
                         return Ok(Fin::Deconnecte);
                     }
-                    Some(c) => self.ordre(c).await?,
+                    Some(c) => self.ordre(compte, travaux, c).await?,
                 }
             }
         }
     }
 
-    async fn ordre(&self, c: Commande) -> Result<(), Stop> {
+    async fn ordre(&self, moi: &Compte, travaux: &mut Travaux, c: Commande) -> Result<(), Stop> {
         match c {
-            Commande::Envoyer { conv, texte, local, .. } => match self.chiffrer(&conv, Some(&texte), Some(&local)).await {
-                Ok(()) => self.vider().await?,
-                Err(t) => {
-                    echec(&self.e, conv, local);
-                    self.e.emettre(Evenement::Avis(t));
+            Commande::Envoyer { conv, texte, local, media } => self.envoyer(moi, conv, texte, local, media).await?,
+            Commande::ChargerMedia { conv, id, .. } => {
+                let (piece, present) = {
+                    let c = self.l.c();
+                    (c.media_a_charger(&conv, &id)?, c.media_present(&conv, &id)?)
+                };
+                match (piece, present) {
+                    (Some(p), _) => {
+                        let (v, moi) = (self.clone(), moi.clone());
+                        let echec = Evenement::MediaEchec { conv: conv.clone(), id: id.clone() };
+                        travaux.lancer(format!("media:{conv}:{id}"), Some(echec), async move { v.charger_media(&moi, conv, id, p).await });
+                    }
+                    (_, Some(fichier)) => self.e.emettre(Evenement::MediaPret { conv, id, fichier }),
+                    _ => self.e.emettre(Evenement::MediaEchec { conv, id }),
                 }
-            },
+            }
+            // Une photo reçue est téléchargée d'office : il n'y a rien à demander à personne.
+            Commande::ChargerAvatar { .. } => {}
+            Commande::MaPhoto(nom) => {
+                match self.ma_photo(nom).await {
+                    Ok(()) => self.envoyer_photos(moi).await?,
+                    Err(Erreur::Refus(t)) => self.e.emettre(Evenement::Avis(t)),
+                    Err(x) => return Err(x.into()),
+                };
+            }
+            Commande::MarquerLu { conv } => {
+                self.accuser(&conv).await?;
+                self.vider(moi).await?;
+            }
             Commande::AjouterContact(t) => {
                 let r = self.l.c().ajouter(&t);
                 match r {
                     Ok((id, prevenir)) => {
                         self.e.emettre(Evenement::Ouvrir { conv: id.clone() });
                         if prevenir {
-                            self.saluer(&id).await?;
+                            self.saluer(moi, &id).await?;
                         }
                     }
                     Err(x) => self.e.emettre(Evenement::Avis(x.to_string())),
@@ -214,66 +317,275 @@ impl Vie<'_> {
                 let r = self.l.c().accepter(&conv);
                 self.e.emettre(Evenement::Rafraichir);
                 match r {
-                    Ok(()) => self.saluer(&conv).await?,
+                    Ok(()) => self.saluer(moi, &conv).await?,
                     Err(x) => self.e.emettre(Evenement::Avis(x.to_string())),
                 }
             }
             Commande::BloquerContact { conv } => {
-                self.l.c().bloquer(&conv)?;
+                let fichiers = self.l.c().bloquer(&conv)?;
+                fichiers.iter().for_each(|f| self.e.medias().supprimer(f));
                 self.e.emettre(Evenement::Rafraichir);
+                self.nettoyer(moi).await?;
             }
             _ => {}
         }
         Ok(())
     }
 
-    async fn saluer(&self, id: &str) -> Result<(), Stop> {
-        if let Err(t) = self.chiffrer(id, None, None).await {
+    async fn saluer(&self, moi: &Compte, id: &str) -> Result<(), Stop> {
+        if let Err(x) = self.chiffrer(id, Quoi::Bonjour, None).await {
             // Pas grave : le premier message portera aussi mon ticket.
-            self.e.emettre(Evenement::Avis(t));
+            self.e.emettre(Evenement::Avis(x.to_string()));
         }
-        self.vider().await
+        self.vider(moi).await?;
+        self.envoyer_photos(moi).await
     }
 
-    async fn chiffrer(&self, conv: &str, texte: Option<&str>, local: Option<&str>) -> Result<(), String> {
-        let r = self.l.c().chiffrer(conv, texte, local, None);
+    async fn envoyer(&self, moi: &Compte, conv: String, texte: String, local: String, media: Option<Media>) -> Result<(), Stop> {
+        let r = match &media {
+            None => self.chiffrer(&conv, Quoi::Texte(&texte), Some(&local)).await,
+            Some(m) => match self.preparer(m.fichier.clone().unwrap_or_default(), None).await {
+                Ok((_, piece)) => self.chiffrer(&conv, Quoi::Fichier { legende: &texte, media: m, piece: &piece }, Some(&local)).await,
+                Err(x) => Err(x),
+            },
+        };
+        match r {
+            Ok(_) => self.vider(moi).await,
+            Err(x) => {
+                echec(&self.e, conv, local);
+                self.e.emettre(Evenement::Avis(x.to_string()));
+                Ok(())
+            }
+        }
+    }
+
+    /// Empreinte et pièce d'un fichier local. Hors de la boucle : chiffrer 25 Mio prend un moment.
+    async fn preparer(&self, fichier: String, max: Option<usize>) -> Result<(String, Piece), Erreur> {
+        let medias = self.e.medias().clone();
+        let lu = spawn_blocking(move || {
+            let b = medias.lire(&fichier).ok()?;
+            let piece = Piece::preparer(&b).filter(|_| max.is_none_or(|m| b.len() <= m))?;
+            Some((crate::hex(&Sha256::digest(&b)), piece))
+        });
+        lu.await.ok().flatten().ok_or_else(|| Erreur::Refus("Fichier illisible ou trop gros.".into()))
+    }
+
+    async fn ma_photo(&self, nom: Option<String>) -> Result<(), Erreur> {
+        let Some(nom) = nom else { return self.l.c().changer_photo(None) };
+        let (version, _) = self.preparer(nom.clone(), Some(MAX_PHOTO)).await?;
+        self.l.c().changer_photo(Some((&nom, &version)))
+    }
+
+    /// Envoie ma photo, ou son retrait, aux contacts acceptés qui ne l'ont pas. Une clé neuve pour chacun.
+    async fn envoyer_photos(&self, moi: &Compte) -> Result<(), Stop> {
+        let (contacts, photo) = {
+            let c = self.l.c();
+            (c.contacts_sans_ma_photo()?, c.ma_photo()?)
+        };
+        for contact in contacts {
+            let r = match &photo {
+                None => self.chiffrer(&contact, Quoi::Photo { version: "", photo: None }, None).await,
+                Some((f, version)) => match self.preparer(f.clone(), Some(MAX_PHOTO)).await {
+                    Ok((v, piece)) if v == *version => {
+                        self.chiffrer(&contact, Quoi::Photo { version, photo: Some((f, &piece)) }, None).await
+                    }
+                    // Fichier disparu : rien à envoyer à personne.
+                    _ => break,
+                },
+            };
+            match r {
+                Err(Erreur::Base(t)) => return Err(Stop::Panne(format!("base locale : {t}"))),
+                // Nouvel essai à la prochaine connexion.
+                Err(x) => log::info!("photo de profil non envoyée : {x}"),
+                Ok(_) => {}
+            }
+        }
+        self.vider(moi).await
+    }
+
+    /// Dit à l'autre ce que j'ai lu. Refusé par le coffre pour un inconnu : il n'en saura rien.
+    async fn accuser(&self, conv: &str) -> Result<(), Stop> {
+        loop {
+            match self.chiffrer(conv, Quoi::Lus, None).await {
+                Ok(true) => {}
+                Err(Erreur::Base(t)) => return Err(Stop::Panne(format!("base locale : {t}"))),
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// Ce qu'un arrêt ou une coupure a laissé en plan.
+    async fn reprendre(&self, moi: &Compte) -> Result<(), Stop> {
+        let (orphelins, lus) = {
+            let c = self.l.c();
+            (c.orphelins()?, c.lus_a_accuser()?)
+        };
+        for o in orphelins {
+            self.envoyer(moi, o.contact, o.texte, o.local, o.media).await?;
+        }
+        for conv in lus {
+            self.accuser(&conv).await?;
+        }
+        self.envoyer_photos(moi).await?;
+        self.nettoyer(moi).await
+    }
+
+    async fn chiffrer(&self, conv: &str, quoi: Quoi<'_>, local: Option<&str>) -> Result<bool, Erreur> {
+        let r = self.l.c().chiffrer(conv, quoi, local, None);
         match r {
             Err(Erreur::SansSession) => {}
-            r => return r.map_err(|e| e.to_string()),
+            r => return r,
         }
-        let a = self.l.c().adresse(conv).map_err(|e| e.to_string())?;
+        let a = self.l.c().adresse(conv)?;
         let p = self.r.cles(&a).await.map_err(|p| match p {
-            Panne::Passagere(t) => t,
-            Panne::Refus(_) => "Ce contact n'a plus de compte sur son relais.".into(),
+            Panne::Passagere(t) => Erreur::Refus(t),
+            Panne::Refus(_) => Erreur::Refus("Ce contact n'a plus de compte sur son relais.".into()),
         })?;
-        self.l.c().chiffrer(conv, texte, local, Some(&p)).map_err(|e| e.to_string())
+        self.l.c().chiffrer(conv, quoi, local, Some(&p))
     }
 
     /// Dépose la file, dans l'ordre. Une enveloppe déjà déposée porte le même identifiant : pas de doublon.
-    async fn vider(&self) -> Result<(), Stop> {
+    async fn vider(&self, moi: &Compte) -> Result<(), Stop> {
         loop {
-            let l = self.l.c().envois()?;
+            let mut l = self.l.c().envois()?;
+            l.retain(|x| !self.morts().contains(&x.adresse.relais));
             if l.is_empty() {
                 return Ok(());
             }
             for x in l {
+                if self.morts().contains(&x.adresse.relais) {
+                    continue;
+                }
                 let etat = match self.r.deposer(&x.adresse, &x.enveloppe, &x.corps).await {
                     Ok(()) => Etat::Envoye,
                     Err(Panne::Refus(s)) => {
-                        self.e.emettre(Evenement::Avis(match s {
-                            StatusCode::INSUFFICIENT_STORAGE => "La boîte de ce contact est pleine.".into(),
-                            _ => "Le relais du contact a refusé le message.".into(),
-                        }));
+                        if !x.discret {
+                            self.avis_refus(s);
+                        }
                         Etat::Echec
                     }
-                    Err(Panne::Passagere(t)) => return Err(Stop::Panne(t)),
+                    Err(Panne::Passagere(t)) => {
+                        self.panne(&x.adresse.relais, moi, t)?;
+                        continue;
+                    }
                 };
-                self.l.c().retirer(x.n)?;
-                if let Some(local) = x.local {
-                    self.e.emettre(Evenement::Accuse { conv: x.contact, local, distant: None, etat });
-                }
+                self.finir(x.n, x.contact, x.local, etat)?;
             }
         }
+    }
+
+    fn avis_refus(&self, s: StatusCode) {
+        self.e.emettre(Evenement::Avis(match s {
+            StatusCode::INSUFFICIENT_STORAGE => "La boîte de ce contact est pleine.".into(),
+            _ => "Le relais du contact a refusé le message.".into(),
+        }));
+    }
+
+    fn finir(&self, n: i64, conv: String, local: Option<String>, etat: Etat) -> Result<(), Stop> {
+        self.l.c().retirer(n, etat)?;
+        if let Some(local) = local {
+            self.e.emettre(Evenement::Accuse { conv, local, distant: None, etat });
+        }
+        Ok(())
+    }
+
+    /// Démarre les transferts en attente : un seul envoi à la fois, et les photos de profil annoncées.
+    fn lancer(&self, moi: &Compte, travaux: &mut Travaux) -> Result<(), Stop> {
+        let (depot, photos) = {
+            let (c, morts) = (self.l.c(), self.morts());
+            (c.prochain_depot(&morts)?, c.photos_a_charger()?)
+        };
+        if let Some(d) = depot {
+            let (v, moi) = (self.clone(), moi.clone());
+            travaux.lancer(DEPOT.into(), None, async move { v.deposer(&moi, d).await.map(|()| None) });
+        }
+        for (contact, p) in photos {
+            let (v, moi) = (self.clone(), moi.clone());
+            travaux.lancer(format!("photo:{contact}:{}", p.id), None, async move { v.charger_photo(&moi, contact, p).await });
+        }
+        Ok(())
+    }
+
+    /// Dépose un fichier, en reprenant au premier morceau manquant.
+    async fn deposer(&self, moi: &Compte, d: Depot) -> Result<(), Stop> {
+        let (medias, fichier, piece) = (self.e.medias().clone(), d.fichier.clone(), d.piece.clone());
+        let chiffre = spawn_blocking(move || piece.chiffrer(&medias.lire(&fichier).ok()?)).await.ok().flatten();
+        let Some(chiffre) = chiffre else {
+            // Le fichier local a disparu ou changé.
+            return self.finir(d.n, d.contact, d.local, Etat::Echec);
+        };
+        for (i, m) in chiffre.chunks(MORCEAU).enumerate().skip(d.faits) {
+            match self.r.deposer_morceau(&d.adresse, &d.piece.id, i, m).await {
+                Ok(()) => {}
+                Err(Panne::Passagere(t)) => return self.panne(&d.adresse.relais, moi, t),
+                Err(Panne::Refus(s)) => {
+                    if d.local.is_some() {
+                        self.avis_refus(s);
+                    }
+                    return self.finir(d.n, d.contact, d.local, Etat::Echec);
+                }
+            }
+            if !self.l.c().morceau_depose(d.n, i + 1)? {
+                return Ok(());
+            }
+        }
+        Ok(self.l.c().fichier_depose(d.n)?)
+    }
+
+    /// `Ok(None)` : fichier absent, ou qui n'est pas celui annoncé.
+    async fn telecharger(&self, moi: &Compte, p: &Piece) -> Result<Option<Vec<u8>>, Panne> {
+        let _place = self.places.acquire().await;
+        let mut b = vec![];
+        for (i, n) in p.morceaux().enumerate() {
+            match self.r.morceau(moi, &p.id, i).await {
+                Ok(m) if m.len() == n => b.extend(m),
+                Ok(_) | Err(Panne::Refus(_)) => return Ok(None),
+                Err(x) => return Err(x),
+            }
+        }
+        let p = p.clone();
+        Ok(spawn_blocking(move || p.ouvrir(b)).await.ok().flatten())
+    }
+
+    async fn charger_media(&self, moi: &Compte, conv: String, id: String, p: Piece) -> Fini {
+        let b = self.telecharger(moi, &p).await.ok().flatten();
+        let Some(fichier) = b.and_then(|b| self.e.medias().ranger(self.e.reseau, &b).ok()) else {
+            return Ok(Some(Evenement::MediaEchec { conv, id }));
+        };
+        // En base d'abord : le relais n'efface sa copie qu'ensuite.
+        let garde = self.l.c().media_charge(&conv, &id, &p, &fichier);
+        if !matches!(garde, Ok(true)) {
+            // Contact bloqué pendant le téléchargement, ou base en panne.
+            self.e.medias().supprimer(&fichier);
+            garde?;
+            return Ok(None);
+        }
+        Ok(Some(Evenement::MediaPret { conv, id, fichier }))
+    }
+
+    async fn charger_photo(&self, moi: &Compte, contact: String, p: Piece) -> Fini {
+        let b = self.telecharger(moi, &p).await?;
+        let fichier = match b {
+            Some(b) => {
+                Some(self.e.medias().ranger(self.e.reseau, &b).map_err(|_| Stop::Panne("Écriture impossible sur le disque.".into()))?)
+            }
+            None => None,
+        };
+        let inutile = self.l.c().photo_chargee(&contact, &p, fichier.as_deref())?;
+        inutile.iter().for_each(|f| self.e.medias().supprimer(f));
+        Ok(Some(Evenement::Rafraichir))
+    }
+
+    /// Efface du relais les fichiers reçus ou refusés. Sans urgence : ils y expirent de toute façon.
+    async fn nettoyer(&self, moi: &Compte) -> Result<(), Stop> {
+        let l = self.l.c().effacements()?;
+        for id in l {
+            match self.r.effacer_fichier(moi, &id).await {
+                Err(Panne::Passagere(_)) => return Ok(()),
+                _ => self.l.c().efface(&id)?,
+            }
+        }
+        Ok(())
     }
 
     async fn relever(&self, c: &Compte) -> Result<(), Stop> {
@@ -290,6 +602,10 @@ impl Vie<'_> {
                     Ok(Recu::Demande(nom)) => {
                         self.e.emettre(Evenement::Rafraichir);
                         self.e.emettre(Evenement::Avis(format!("{nom} veut vous écrire.")));
+                    }
+                    Ok(Recu::SansPhoto(ancienne)) => {
+                        ancienne.iter().for_each(|f| self.e.medias().supprimer(f));
+                        self.e.emettre(Evenement::Rafraichir);
                     }
                     Ok(Recu::Rien) => self.e.emettre(Evenement::Rafraichir),
                     // Rien n'a été enregistré : garder l'enveloppe sur le relais.

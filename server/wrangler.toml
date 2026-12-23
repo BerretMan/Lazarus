@@ -5,6 +5,7 @@ compatibility_date = "2025-01-01"
 # 1. `npx wrangler d1 create lazarus-relais`, puis coller l'identifiant obtenu ci-dessous ;
 # 2. `npx wrangler d1 execute lazarus-relais --remote --file=schema.sql` ;
 # 3. `npx wrangler deploy`.
+# Mise à jour : refaire 2 (sans effet sur les données) AVANT 3, sinon les tables nouvelles manquent et l'envoi de fichiers échoue.
 [[d1_databases]]
 binding = "DB"
 database_name = "lazarus-relais"

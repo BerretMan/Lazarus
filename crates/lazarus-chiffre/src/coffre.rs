@@ -1,16 +1,18 @@
 //! Clés, sessions, contacts et file d'envoi. Chaque opération est une transaction unique : l'état de chiffrement
 //! et le message sont écrits ensemble, avant tout envoi réseau et avant tout accusé au relais.
 use crate::magasin::{self, DERNIER, EC, KYBER, Magasin, SIGNEE, adresse, empreinte};
+use crate::piece::Piece;
 use crate::ticket::{Ticket, nettoyer_nom};
 use crate::{hasard, hex};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use lazarus_core::base::{self, EtatContact};
-use lazarus_core::modele::{Conversation, Etat, IdConv, Message, Reseau, maintenant};
+use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau, maintenant};
 use libsignal_protocol::*;
 use rand::{Rng, TryRngCore, rngs::OsRng};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::task::{Context, Poll, Waker};
@@ -23,6 +25,14 @@ const ANCIENNES: i64 = 45 * JOUR;
 const RESERVE: u32 = 60;
 const SEUIL: u32 = 20;
 const MAX_CLAIR: usize = 65_536;
+/// Une photo de profil part vers chaque contact : elle doit rester légère.
+pub const MAX_PHOTO: usize = 5 * 1024 * 1024;
+/// Messages accusés dans une seule enveloppe.
+const MAX_LUS: usize = 500;
+/// Genres d'enveloppes en file (`lz_envois.genre`).
+const MESSAGE: i64 = 0;
+const PHOTO: i64 = 1;
+const ACCUSE: i64 = 2;
 /// Certificat signé par l'expéditeur lui-même : sa date de fin n'apporte rien.
 const FIN_CERTIFICAT: Timestamp = Timestamp::from_epoch_millis(32_503_680_000_000);
 
@@ -73,6 +83,7 @@ fn refus<T>(t: &str) -> Res<T> {
     Err(Erreur::Refus(t.into()))
 }
 
+#[derive(Clone)]
 pub struct Compte {
     pub nom: String,
     pub relais: String,
@@ -89,6 +100,47 @@ pub struct Envoi {
     pub enveloppe: String,
     pub corps: String,
     pub adresse: Adresse,
+    /// Photo de profil ou accusé : un refus du relais n'a pas à déranger l'utilisateur.
+    pub discret: bool,
+}
+
+/// Fichier à déposer sur le relais avant son enveloppe.
+pub struct Depot {
+    pub n: i64,
+    pub contact: String,
+    pub local: Option<String>,
+    pub piece: Piece,
+    pub fichier: String,
+    pub faits: usize,
+    pub adresse: Adresse,
+}
+
+/// Ce qu'on envoie à un contact.
+#[derive(Clone, Copy)]
+pub enum Quoi<'a> {
+    /// Simple prise de contact.
+    Bonjour,
+    Texte(&'a str),
+    Fichier {
+        legende: &'a str,
+        media: &'a Media,
+        piece: &'a Piece,
+    },
+    /// Ma photo de profil (nom local et pièce), ou son retrait.
+    Photo {
+        version: &'a str,
+        photo: Option<(&'a str, &'a Piece)>,
+    },
+    /// Accusé de lecture de tout ce qui a été lu et pas encore accusé.
+    Lus,
+}
+
+/// Message resté sans suite après un arrêt.
+pub struct Orphelin {
+    pub contact: String,
+    pub local: String,
+    pub texte: String,
+    pub media: Option<Media>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +155,8 @@ pub enum Recu {
     Message(Message),
     /// Quelqu'un d'inconnu veut écrire.
     Demande(String),
+    /// Un contact a retiré sa photo ; nom du fichier devenu inutile.
+    SansPhoto(Option<String>),
     /// Déjà vu, bloqué ou sans rien à montrer.
     Rien,
 }
@@ -136,6 +190,28 @@ struct Contenu {
     /// Mon ticket, tant que l'autre ne m'a jamais écrit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ticket: Option<String>,
+    // Champs ajoutés après la première version, qui les ignore : ne jamais les rendre obligatoires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fichier: Option<Joint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    photo: Option<Photo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lus: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Joint {
+    piece: Piece,
+    genre: i64,
+    largeur: u32,
+    hauteur: u32,
+    legende: String,
+}
+
+/// `piece` absente : photo retirée.
+#[derive(Serialize, Deserialize)]
+struct Photo {
+    piece: Option<Piece>,
 }
 
 /// Le magasin SQLite répond toujours tout de suite.
@@ -197,7 +273,7 @@ impl Coffre {
     /// Même fichier que l'historique : une seule transaction couvre la session et le message.
     pub fn ouvrir(fichier: &Path) -> rusqlite::Result<Self> {
         let cx = base::ouvrir_connexion(fichier)?;
-        cx.execute_batch(magasin::SCHEMA)?;
+        magasin::preparer(&cx)?;
         Ok(Self { cx })
     }
 
@@ -298,14 +374,38 @@ impl Coffre {
         if n == 0 { refus("Ce contact n'a pas donné son adresse.") } else { Ok(()) }
     }
 
-    pub fn bloquer(&mut self, id: &str) -> Res<()> {
+    /// Efface tout ce qui vient du contact ; rend les fichiers locaux à supprimer.
+    pub fn bloquer(&mut self, id: &str) -> Res<Vec<String>> {
         let tx = self.tx()?;
+        let lz = Reseau::Lazarus.cle();
         tx.execute("UPDATE contacts SET etat=?2 WHERE id=?1", params![id, EtatContact::Bloque as i64])?;
-        tx.execute("DELETE FROM lz_envois WHERE contact=?1", [id])?;
-        for sql in ["DELETE FROM messages WHERE reseau=?1 AND conv=?2", "DELETE FROM conversations WHERE reseau=?1 AND id=?2"] {
-            tx.execute(sql, params![Reseau::Lazarus.cle(), id])?;
+        // Ce qui n'a pas été téléchargé attend encore sur le relais.
+        let mut references = textes(&tx, "SELECT m_ref FROM messages WHERE reseau=?1 AND conv=?2 AND moi=0 AND m_ref<>''", [lz, id])?;
+        references.extend(textes(&tx, "SELECT piece FROM lz_photos_recues WHERE contact=?1", [id])?);
+        for p in references.iter().filter_map(|r| lire_piece(r)) {
+            a_effacer(&tx, &p.id)?;
         }
-        Ok(tx.commit()?)
+        let mut fichiers = textes(
+            &tx,
+            "SELECT m_fichier FROM messages WHERE reseau=?1 AND conv=?2 UNION SELECT avatar FROM conversations WHERE reseau=?1 AND id=?2",
+            [lz, id],
+        )?;
+        for sql in [
+            "DELETE FROM lz_pieces WHERE envoi IN (SELECT n FROM lz_envois WHERE contact=?1)",
+            "DELETE FROM lz_envois WHERE contact=?1",
+            "DELETE FROM lz_photos_envoyees WHERE contact=?1",
+            "DELETE FROM lz_photos_recues WHERE contact=?1",
+        ] {
+            tx.execute(sql, [id])?;
+        }
+        for sql in ["DELETE FROM messages WHERE reseau=?1 AND conv=?2", "DELETE FROM conversations WHERE reseau=?1 AND id=?2"] {
+            tx.execute(sql, params![lz, id])?;
+        }
+        // La même image a pu être envoyée aussi à quelqu'un d'autre.
+        let encore: HashSet<String> = textes(&tx, "SELECT DISTINCT m_fichier FROM messages WHERE m_fichier<>''", [])?.into_iter().collect();
+        fichiers.retain(|f| !f.is_empty() && !encore.contains(f));
+        tx.commit()?;
+        Ok(fichiers)
     }
 
     pub fn adresse(&self, id: &str) -> Res<Adresse> {
@@ -317,14 +417,34 @@ impl Coffre {
         }
     }
 
-    /// Chiffre et met en file. `texte` absent : prise de contact. Rappelée avec le même `local`, ne fait rien de plus.
-    pub fn chiffrer(&mut self, contact: &str, texte: Option<&str>, local: Option<&str>, paquet: Option<&Paquet>) -> Res<()> {
+    /// Chiffre et met en file ; rend faux s'il n'y avait rien à faire. Rappelée avec le même `local`, ne fait rien de plus.
+    pub fn chiffrer(&mut self, contact: &str, quoi: Quoi<'_>, local: Option<&str>, paquet: Option<&Paquet>) -> Res<bool> {
         self.adresse(contact)?;
         let tx = self.tx()?;
-        if let Some(l) = local
-            && tx.query_row("SELECT 1 FROM lz_envois WHERE local=?1", [l], |_| Ok(())).optional()?.is_some()
-        {
-            return Ok(());
+        let lz = Reseau::Lazarus.cle();
+        if let Some(l) = local {
+            let deja = "SELECT EXISTS(SELECT 1 FROM lz_envois WHERE local=?1)
+                OR EXISTS(SELECT 1 FROM messages WHERE reseau=?2 AND conv=?3 AND id=?1 AND etat>=?4)";
+            if tx.query_row(deja, params![l, lz, contact, Etat::Envoye as i64], |r| r.get(0))? {
+                return Ok(false);
+            }
+        }
+        let mut lus = vec![];
+        if let Quoi::Lus = quoi {
+            // Un message reçu passe à « Lu » une fois accusé. Un non-lu : il est arrivé après que l'utilisateur a regardé.
+            lus = textes(
+                &tx,
+                &format!(
+                    "SELECT m.id FROM messages m JOIN conversations c ON c.reseau=m.reseau AND c.id=m.conv
+                     WHERE m.reseau=?1 AND m.conv=?2 AND c.non_lus=0 AND m.moi=0 AND m.etat={} AND m.id LIKE 'r:%'
+                     ORDER BY m.date DESC LIMIT {MAX_LUS}",
+                    Etat::Envoye as i64
+                ),
+                [lz, contact],
+            )?;
+            if lus.is_empty() {
+                return Ok(false);
+            }
         }
         let (moi, cles) = moi(&tx)?;
         let (a, b) = (adr(&moi), adr(contact));
@@ -346,26 +466,72 @@ impl Coffre {
             v: 1,
             id: local.map_or_else(|| hex(&hasard::<16>()), |l| l.trim_start_matches("local:").to_string()),
             date: maintenant(),
-            texte: texte.map(str::to_string),
+            texte: match quoi {
+                Quoi::Texte(t) => Some(t.to_string()),
+                // Lu seulement par une version qui ne connaît pas `fichier`.
+                Quoi::Fichier { legende, media, .. } => {
+                    Some(format!("{legende}\n[{} : mettez Lazarus à jour pour l'ouvrir]", media.genre.nom()).trim().into())
+                }
+                _ => None,
+            },
             ticket: if connu { None } else { Some(ticket(&tx)?.ecrire()) },
+            fichier: match quoi {
+                Quoi::Fichier { legende, media: m, piece } => Some(Joint {
+                    piece: piece.clone(),
+                    genre: m.genre as i64,
+                    largeur: m.largeur,
+                    hauteur: m.hauteur,
+                    legende: legende.into(),
+                }),
+                _ => None,
+            },
+            photo: match quoi {
+                Quoi::Photo { photo, .. } => Some(Photo { piece: photo.map(|(_, p)| p.clone()) }),
+                _ => None,
+            },
+            lus: lus.iter().filter_map(|l| l.strip_prefix("r:")).map(str::to_string).collect(),
         };
         let clair = serde_json::to_vec(&c).map_err(|e| Erreur::Refus(e.to_string()))?;
         let Some(clair) = completer(clair) else { return refus("Message trop long. Coupez-le en plusieurs parties.") };
         let srv = ServerCertificate::new(1, *cles.public_key(), cles.private_key(), &mut rng)?;
         let cert = SenderCertificate::new(moi, None, *cles.public_key(), a.device_id(), FIN_CERTIFICAT, srv, cles.private_key(), &mut rng)?;
         let env = prete(sealed_sender_encrypt(&b, &cert, &clair, &mut s, &mut i, now, &mut rng))?;
+        let genre = match quoi {
+            Quoi::Photo { .. } => PHOTO,
+            Quoi::Lus => ACCUSE,
+            _ => MESSAGE,
+        };
         tx.execute(
-            "INSERT INTO lz_envois(contact,local,enveloppe,corps) VALUES(?1,?2,?3,?4)",
-            params![contact, local, hex(&hasard::<16>()), B64.encode(env)],
+            "INSERT INTO lz_envois(contact,local,enveloppe,corps,genre) VALUES(?1,?2,?3,?4,?5)",
+            params![contact, local, hex(&hasard::<16>()), B64.encode(env), genre],
         )?;
+        let n = tx.last_insert_rowid();
+        let a_deposer = match quoi {
+            Quoi::Fichier { media, piece, .. } => Some((media.fichier.as_deref().unwrap_or_default(), piece)),
+            Quoi::Photo { photo, .. } => photo,
+            _ => None,
+        };
+        if let Some((fichier, piece)) = a_deposer {
+            tx.execute("INSERT INTO lz_pieces(envoi,piece,fichier) VALUES(?1,?2,?3)", params![n, ecrire_piece(piece), fichier])?;
+        }
+        if let Quoi::Photo { version, .. } = quoi {
+            tx.execute("INSERT OR REPLACE INTO lz_photos_envoyees VALUES(?1,?2)", [contact, version])?;
+        }
+        for l in &lus {
+            let sql = "UPDATE messages SET etat=?4 WHERE reseau=?1 AND conv=?2 AND id=?3";
+            tx.execute(sql, params![lz, contact, l, Etat::Lu as i64])?;
+        }
         securiser(&tx, contact)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(true)
     }
 
+    /// Enveloppes prêtes : celles dont le fichier n'est pas encore déposé attendent.
     pub fn envois(&self) -> Res<Vec<Envoi>> {
         let mut s = self.cx.prepare_cached(
-            "SELECT e.n,e.contact,e.local,e.enveloppe,e.corps,c.relais,c.boite,c.depot
-             FROM lz_envois e JOIN contacts c ON c.id=e.contact ORDER BY e.n LIMIT 100",
+            "SELECT e.n,e.contact,e.local,e.enveloppe,e.corps,c.relais,c.boite,c.depot,e.genre
+             FROM lz_envois e JOIN contacts c ON c.id=e.contact
+             WHERE NOT EXISTS(SELECT 1 FROM lz_pieces p WHERE p.envoi=e.n) ORDER BY e.n LIMIT 1000",
         )?;
         let l = s.query_map([], |r| {
             Ok(Envoi {
@@ -375,13 +541,197 @@ impl Coffre {
                 enveloppe: r.get(3)?,
                 corps: r.get(4)?,
                 adresse: Adresse { relais: r.get(5)?, boite: r.get(6)?, depot: r.get(7)? },
+                discret: r.get::<_, i64>(8)? != MESSAGE,
             })
         })?;
         Ok(l.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn retirer(&mut self, n: i64) -> Res<()> {
-        self.cx.execute("DELETE FROM lz_envois WHERE n=?1", [n])?;
+    /// Fin d'un envoi. L'état du message change avec la file : un arrêt juste après ne le fait pas repartir.
+    pub fn retirer(&mut self, n: i64, etat: Etat) -> Res<()> {
+        let tx = self.tx()?;
+        let lu = tx
+            .query_row("SELECT contact,local,genre FROM lz_envois WHERE n=?1", [n], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()?;
+        let Some((contact, local, genre)) = lu else { return Ok(()) };
+        tx.execute("DELETE FROM lz_envois WHERE n=?1", [n])?;
+        tx.execute("DELETE FROM lz_pieces WHERE envoi=?1", [n])?;
+        if let Some(l) = local {
+            let sql = "UPDATE messages SET etat=?4 WHERE reseau=?1 AND conv=?2 AND id=?3 AND etat=?5";
+            tx.execute(sql, params![Reseau::Lazarus.cle(), contact, l, etat as i64, Etat::EnCours as i64])?;
+        }
+        if genre == PHOTO && etat == Etat::Echec {
+            // Nouvel essai à la prochaine connexion.
+            tx.execute("DELETE FROM lz_photos_envoyees WHERE contact=?1", [contact])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Messages enregistrés par l'appli mais jamais mis en file (arrêt entre les deux). Les reprendre est sans risque :
+    /// leur identifiant ne change pas, le destinataire écarte un doublon.
+    pub fn orphelins(&self) -> Res<Vec<Orphelin>> {
+        let mut s = self.cx.prepare_cached(
+            "SELECT m.conv,m.id,m.texte,m.m_genre,m.m_large,m.m_haut,m.m_fichier FROM messages m JOIN contacts c ON c.id=m.conv AND c.etat=?3
+             WHERE m.reseau=?1 AND m.moi=1 AND m.etat=?2 AND NOT EXISTS(SELECT 1 FROM lz_envois e WHERE e.local=m.id) ORDER BY m.date",
+        )?;
+        let l = s.query_map(params![Reseau::Lazarus.cle(), Etat::EnCours as i64, EtatContact::Accepte as i64], |r| {
+            let media = match Genre::depuis(r.get(3)?) {
+                Some(genre) => {
+                    Some(Media { genre, largeur: r.get(4)?, hauteur: r.get(5)?, reference: String::new(), fichier: Some(r.get(6)?) })
+                }
+                None => None,
+            };
+            Ok(Orphelin { contact: r.get(0)?, local: r.get(1)?, texte: r.get(2)?, media })
+        })?;
+        Ok(l.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Prochain fichier à déposer, messages d'abord. `morts` : relais à laisser de côté pour l'instant.
+    pub fn prochain_depot(&self, morts: &HashSet<String>) -> Res<Option<Depot>> {
+        let mut s = self.cx.prepare_cached(
+            "SELECT e.n,e.contact,e.local,p.piece,p.fichier,p.faits,c.relais,c.boite,c.depot
+             FROM lz_pieces p JOIN lz_envois e ON e.n=p.envoi JOIN contacts c ON c.id=e.contact ORDER BY e.genre, e.n",
+        )?;
+        let mut l = s.query([])?;
+        while let Some(r) = l.next()? {
+            let adresse = Adresse { relais: r.get(6)?, boite: r.get(7)?, depot: r.get(8)? };
+            if morts.contains(&adresse.relais) {
+                continue;
+            }
+            let Some(piece) = lire_piece(&r.get::<_, String>(3)?) else { return Err(Erreur::Base("fichier en file illisible".into())) };
+            return Ok(Some(Depot {
+                n: r.get(0)?,
+                contact: r.get(1)?,
+                local: r.get(2)?,
+                piece,
+                fichier: r.get(4)?,
+                faits: r.get::<_, u32>(5)? as usize,
+                adresse,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Note l'avancement ; faux si l'envoi a été abandonné entre-temps (contact bloqué, photo remplacée).
+    pub fn morceau_depose(&mut self, n: i64, faits: usize) -> Res<bool> {
+        Ok(self.cx.execute("UPDATE lz_pieces SET faits=?2 WHERE envoi=?1", params![n, faits as u32])? > 0)
+    }
+
+    /// Le fichier est entier sur le relais : son enveloppe peut partir.
+    pub fn fichier_depose(&mut self, n: i64) -> Res<()> {
+        self.cx.execute("DELETE FROM lz_pieces WHERE envoi=?1", [n])?;
+        Ok(())
+    }
+
+    /// Pièce d'un message reçu, lue dans la base et non dans la demande. `None` : rien à télécharger, ou contact non accepté.
+    pub fn media_a_charger(&self, contact: &str, id: &str) -> Res<Option<Piece>> {
+        let sql = "SELECT m.m_ref FROM messages m JOIN contacts c ON c.id=m.conv
+                   WHERE m.reseau=?1 AND m.conv=?2 AND m.id=?3 AND m.moi=0 AND m.m_fichier='' AND c.etat=?4";
+        let r: Option<String> =
+            self.cx.query_row(sql, params![Reseau::Lazarus.cle(), contact, id, EtatContact::Accepte as i64], |r| r.get(0)).optional()?;
+        Ok(r.as_deref().and_then(lire_piece))
+    }
+
+    /// Fichier local d'un message, s'il est déjà là.
+    pub fn media_present(&self, contact: &str, id: &str) -> Res<Option<String>> {
+        let sql = "SELECT m_fichier FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_fichier<>''";
+        Ok(self.cx.query_row(sql, params![Reseau::Lazarus.cle(), contact, id], |r| r.get(0)).optional()?)
+    }
+
+    /// Range le fichier téléchargé, oublie sa clé et prévoit son effacement du relais. Faux si le message n'existe plus.
+    pub fn media_charge(&mut self, contact: &str, id: &str, piece: &Piece, fichier: &str) -> Res<bool> {
+        let tx = self.tx()?;
+        let sql = "UPDATE messages SET m_fichier=?4,m_ref='' WHERE reseau=?1 AND conv=?2 AND id=?3 AND moi=0 AND m_fichier=''";
+        if tx.execute(sql, params![Reseau::Lazarus.cle(), contact, id, fichier])? == 0 {
+            return Ok(false);
+        }
+        a_effacer(&tx, &piece.id)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Ma photo : nom local et empreinte. `None` si je n'en ai pas.
+    pub fn ma_photo(&self) -> Res<Option<(String, String)>> {
+        Ok(self.cx.query_row("SELECT fichier,version FROM lz_photo", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
+
+    pub fn changer_photo(&mut self, photo: Option<(&str, &str)>) -> Res<()> {
+        let avant = self.ma_photo()?.map(|p| p.1);
+        let tx = self.tx()?;
+        if avant.as_deref() != photo.map(|p| p.1) {
+            // L'ancienne photo n'a plus à partir.
+            tx.execute("DELETE FROM lz_envois WHERE genre=?1 AND n IN (SELECT envoi FROM lz_pieces)", [PHOTO])?;
+            tx.execute("DELETE FROM lz_pieces WHERE envoi NOT IN (SELECT n FROM lz_envois)", [])?;
+        }
+        match photo {
+            Some((f, v)) => tx.execute("INSERT OR REPLACE INTO lz_photo VALUES(1,?1,?2)", [f, v])?,
+            None => tx.execute("DELETE FROM lz_photo", [])?,
+        };
+        Ok(tx.commit()?)
+    }
+
+    /// Contacts acceptés qui n'ont pas ma photo actuelle.
+    pub fn contacts_sans_ma_photo(&self) -> Res<Vec<String>> {
+        textes(
+            &self.cx,
+            &format!(
+                "SELECT c.id FROM contacts c LEFT JOIN lz_photos_envoyees p ON p.contact=c.id
+                 WHERE c.etat={} AND c.boite<>'' AND ifnull(p.version,'')<>ifnull((SELECT version FROM lz_photo),'')",
+                EtatContact::Accepte as i64
+            ),
+            [],
+        )
+    }
+
+    /// Photos annoncées par des contacts acceptés, pas encore téléchargées.
+    pub fn photos_a_charger(&self) -> Res<Vec<(String, Piece)>> {
+        let mut s = self.cx.prepare_cached(
+            "SELECT p.contact,p.piece FROM lz_photos_recues p JOIN contacts c ON c.id=p.contact WHERE c.etat=?1 AND p.piece<>''",
+        )?;
+        let l = s.query_map([EtatContact::Accepte as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let l: Vec<_> = l.collect::<rusqlite::Result<_>>()?;
+        Ok(l.into_iter().filter_map(|(c, p)| Some((c, lire_piece(&p)?))).collect())
+    }
+
+    /// Fin du téléchargement d'une photo ; `fichier` absent : introuvable ou refusée, on n'essaie plus.
+    /// Rend le fichier local devenu inutile : l'ancien, ou le nouveau si une autre photo l'a remplacé entre-temps.
+    pub fn photo_chargee(&mut self, contact: &str, piece: &Piece, fichier: Option<&str>) -> Res<Option<String>> {
+        let tx = self.tx()?;
+        let n = tx.execute("UPDATE lz_photos_recues SET piece='' WHERE contact=?1 AND piece=?2", [contact, &ecrire_piece(piece)])?;
+        let (Some(f), true) = (fichier, n > 0) else {
+            tx.commit()?;
+            return Ok(fichier.map(str::to_string));
+        };
+        a_effacer(&tx, &piece.id)?;
+        let ancien = changer_avatar(&tx, contact, f)?;
+        tx.commit()?;
+        Ok(ancien)
+    }
+
+    /// Conversations déjà lues dont l'autre n'a pas reçu l'accusé (lues hors ligne).
+    pub fn lus_a_accuser(&self) -> Res<Vec<String>> {
+        textes(
+            &self.cx,
+            &format!(
+                "SELECT v.id FROM conversations v JOIN contacts c ON c.id=v.id AND c.etat={}
+                 WHERE v.reseau=?1 AND v.non_lus=0
+                   AND EXISTS(SELECT 1 FROM messages m WHERE m.reseau=?1 AND m.conv=v.id AND m.moi=0 AND m.etat={} AND m.id LIKE 'r:%')",
+                EtatContact::Accepte as i64,
+                Etat::Envoye as i64
+            ),
+            [Reseau::Lazarus.cle()],
+        )
+    }
+
+    /// Fichiers à effacer du relais.
+    pub fn effacements(&self) -> Res<Vec<String>> {
+        textes(&self.cx, "SELECT id FROM lz_effacements LIMIT 100", [])
+    }
+
+    pub fn efface(&mut self, id: &str) -> Res<()> {
+        self.cx.execute("DELETE FROM lz_effacements WHERE id=?1", [id])?;
         Ok(())
     }
 
@@ -447,16 +797,47 @@ impl Coffre {
         }
         let nom: String = tx.query_row("SELECT nom FROM contacts WHERE id=?1", [&de], |r| r.get(0))?;
         let mut recu = if avant.is_none() { Recu::Demande(nom.clone()) } else { Recu::Rien };
-        if let Some(texte) = c.texte {
+        let date = c.date.clamp(0, maintenant()); // une horloge en avance ne doit pas rester en bas du fil
+        if avant == Some(EtatContact::Accepte) {
+            for l in &c.lus {
+                let sql = "UPDATE messages SET etat=?4 WHERE reseau=?1 AND conv=?2 AND id=?3 AND moi=1";
+                tx.execute(sql, params![Reseau::Lazarus.cle(), de, format!("local:{l}"), Etat::Lu as i64])?;
+            }
+        }
+        // Retenue même d'un inconnu, mais téléchargée seulement une fois accepté.
+        if let Some(p) = c.photo.filter(|p| p.piece.as_ref().is_none_or(|p| p.valide() && p.taille() <= MAX_PHOTO)) {
+            let sql = "SELECT date,piece FROM lz_photos_recues WHERE contact=?1";
+            let vue: Option<(i64, String)> = tx.query_row(sql, [&de], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if vue.as_ref().is_none_or(|v| v.0 <= date) {
+                if let Some(p) = vue.and_then(|v| lire_piece(&v.1)) {
+                    a_effacer(&tx, &p.id)?;
+                }
+                let piece = p.piece.as_ref().map(ecrire_piece).unwrap_or_default();
+                tx.execute("INSERT OR REPLACE INTO lz_photos_recues VALUES(?1,?2,?3)", params![de, date, piece])?;
+                if p.piece.is_none() && avant.is_some() {
+                    recu = Recu::SansPhoto(changer_avatar(&tx, &de, "")?);
+                }
+            }
+        }
+        // Un genre inconnu vient d'une version plus récente : `texte` dit alors quoi faire.
+        let joint = c.fichier.and_then(|j| Some((Genre::depuis(j.genre)?, j))).filter(|(_, j)| j.piece.valide());
+        let (texte, media) = match joint {
+            Some((genre, j)) => {
+                let reference = ecrire_piece(&j.piece);
+                (Some(j.legende), Some(Media { genre, largeur: j.largeur, hauteur: j.hauteur, reference, fichier: None }))
+            }
+            None => (c.texte, None),
+        };
+        if let Some(texte) = texte {
             let msg = Message {
                 conv: IdConv::new(Reseau::Lazarus, &*de),
                 id: format!("r:{}", c.id),
                 auteur: nom,
                 moi: false,
                 texte,
-                date: c.date.clamp(0, maintenant()), // une horloge en avance ne doit pas rester en bas du fil
+                date,
                 etat: Etat::Envoye,
-                media: None,
+                media,
             };
             if base::enregistrer_message(&tx, &msg, true)? && avant.is_some() {
                 recu = Recu::Message(msg);
@@ -499,6 +880,35 @@ pub(crate) fn octets<const N: usize>(h: &str) -> Option<[u8; N]> {
         *x = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
     }
     Some(b)
+}
+
+fn textes(cx: &Connection, sql: &str, p: impl rusqlite::Params) -> Res<Vec<String>> {
+    Ok(cx.prepare_cached(sql)?.query_map(p, |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn ecrire_piece(p: &Piece) -> String {
+    serde_json::to_string(p).expect("une pièce s'écrit toujours en JSON")
+}
+
+fn lire_piece(s: &str) -> Option<Piece> {
+    serde_json::from_str(s).ok().filter(Piece::valide)
+}
+
+fn a_effacer(cx: &Connection, id: &str) -> Res<()> {
+    cx.execute("INSERT OR IGNORE INTO lz_effacements VALUES(?1)", [id])?;
+    Ok(())
+}
+
+/// Change la photo d'un contact (vide : aucune) ; rend l'ancien fichier. Écrit ici plutôt que par `Evenement::Avatar` :
+/// la photo doit être en base avant que le relais n'efface sa copie.
+fn changer_avatar(cx: &Connection, contact: &str, fichier: &str) -> Res<Option<String>> {
+    let lz = Reseau::Lazarus.cle();
+    let sql = "SELECT avatar FROM conversations WHERE reseau=?1 AND id=?2";
+    let Some(avant) = cx.query_row(sql, [lz, contact], |r| r.get::<_, String>(0)).optional()? else {
+        return Ok(Some(fichier.to_string()).filter(|f| !f.is_empty()));
+    };
+    cx.execute("UPDATE conversations SET avatar=?3 WHERE reseau=?1 AND id=?2", [lz, contact, fichier])?;
+    Ok(Some(avant).filter(|a| !a.is_empty()))
 }
 
 fn etat(cx: &Connection, id: &str) -> Res<Option<EtatContact>> {
@@ -591,5 +1001,14 @@ mod tests {
         assert!(completer(vec![1; MAX_CLAIR]).is_none());
         assert_eq!(decompleter(&[0; 9]), None);
         assert_eq!(decompleter(&[1, 0]), None);
+    }
+
+    /// Les deux sens de la compatibilité avec la première version, qui ignore les champs qu'elle ne connaît pas.
+    #[test]
+    fn contenus_d_une_autre_version() {
+        let c: Contenu = serde_json::from_str(r#"{"v":1,"id":"ab","date":5,"texte":"salut"}"#).unwrap();
+        assert!(c.texte.as_deref() == Some("salut") && c.fichier.is_none() && c.photo.is_none() && c.lus.is_empty());
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v, json!({"v": 1, "id": "ab", "date": 5, "texte": "salut"}));
     }
 }

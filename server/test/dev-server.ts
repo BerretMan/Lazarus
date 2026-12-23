@@ -8,7 +8,8 @@ import { handle, sha256, type Env } from "../src/index.ts";
 
 export function fauxD1(fichier = ":memory:") {
   const db = new DatabaseSync(fichier);
-  db.exec("PRAGMA foreign_keys = ON");
+  // Les tests ouvrent le même fichier : attendre son tour plutôt que répondre 500.
+  db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000");
   db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
   const prepare = (sql: string) => ({
     bind: (...v: any[]) => ({
@@ -36,11 +37,14 @@ export function demarrer(port: number, fichier?: string) {
   const ecoutes = new Map<string, Set<Duplex>>();
   // Trame texte « ! » non masquée : le strict nécessaire du protocole WebSocket côté serveur.
   const env: Env = { DB: d1, SONNER: (c) => ecoutes.get(c)?.forEach((s) => s.write(Buffer.from([0x81, 1, 0x21]))) };
+  // Pour les tests : le relais « tombe » après ce nombre de morceaux de fichier reçus ou rendus.
+  let avantPanne = Number(process.env.LAZARUS_PANNE_APRES ?? Infinity);
   const s = createServer(async (req, res) => {
     const l: Buffer[] = [];
     for await (const c of req) l.push(c as Buffer);
     const body = l.length ? Buffer.concat(l) : undefined;
     const r = await handle(new Request(`http://localhost${req.url}`, { method: req.method, headers: req.headers as any, body }), env);
+    if (req.method !== "DELETE" && req.url?.startsWith("/fichiers/") && --avantPanne < 0) process.exit(1);
     res.writeHead(r.status, Object.fromEntries(r.headers));
     res.end(await r.text());
   });

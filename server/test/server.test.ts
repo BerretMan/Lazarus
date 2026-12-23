@@ -95,11 +95,58 @@ test("bornes : taille, boîte pleine, débit, expiration", async () => {
   for (const t of ["messages", "debits"]) assert.equal((m.db.prepare(`SELECT count(*) n FROM ${t}`).get() as any).n, 0);
 });
 
+test("fichiers : reprise sans doublon, lecture et effacement réservés au destinataire", async () => {
+  const m = monde();
+  const { id: c } = (await m.compte()).v;
+  await m.compte(s("c"), s("d"));
+  const poser = (n: unknown, corps = "QUJD", depot = s("b")) => m.appel("POST", `/fichiers/${c}`, { depot, corps: { id: id(1), n, corps } });
+  const lire = async (n: unknown, jeton = s("a")) => m.appel("GET", `/fichiers/${id(1)}?n=${n}`, { jeton });
+  for (const n of [0, 1, 0]) assert.equal((await poser(n)).status, 201);
+  // Un morceau déposé ne se remplace pas.
+  assert.equal((await poser(1, "RkFV")).status, 201);
+  assert.equal((await lire(1)).v.corps, "QUJD");
+  assert.equal((m.db.prepare("SELECT count(*) n FROM fichiers").get() as any).n, 2);
+  assert.equal((await poser(2, "QUJD", s("d"))).status, 403);
+  for (const n of [36, -1, 1.5, "0", null]) assert.equal((await poser(n)).status, 400, `${n}`);
+  for (const n of [2, "", "x", "1 OR 1"]) assert.equal((await lire(n)).status, 404, `${n}`);
+  assert.equal((await lire(0, s("c"))).status, 404);
+  assert.equal((await lire(0, s("b"))).status, 401);
+  await m.appel("DELETE", `/fichiers/${id(1)}`, { jeton: s("c") });
+  assert.equal((await lire(0)).status, 200);
+  await m.appel("DELETE", `/fichiers/${id(1)}`, { jeton: s("a") });
+  assert.equal((await lire(0)).status, 404);
+  assert.deepEqual(m.sonnes, [], "un morceau seul ne réveille personne");
+});
+
+test("fichiers : taille, quota, débit, expiration", async () => {
+  const m = monde();
+  const { id: c } = (await m.compte()).v;
+  const poser = (f: number, n = 0, corps = "QUJD", ip = "192.0.2.1") => m.appel("POST", `/fichiers/${c}`, { depot: s("b"), corps: { id: id(f), n, corps }, ip });
+  const gros = "A".repeat(983_040);
+  assert.equal((await poser(1, 0, gros)).status, 201);
+  assert.equal((await poser(1, 1, gros + "AAAA")).status, 413);
+  // 136 morceaux pleins font 127,5 Mio : le suivant ne tient pas, un petit si.
+  m.db.exec(`WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM k WHERE i<135)
+    INSERT INTO fichiers(compte,id,n,corps,taille,recu) SELECT '${c}', 'x'||i, 0, 'QQ==', 983040, 1800000000000 FROM k`);
+  assert.equal((await poser(2, 0, gros)).status, 507);
+  assert.equal((await poser(1, 0, gros)).status, 201, "déjà là : la reprise passe même sans place");
+  assert.equal((await poser(3)).status, 201);
+  assert.equal((m.db.prepare("SELECT taille FROM fichiers WHERE id=?").get(id(3)) as any).taille, 16384);
+  for (let i = 0; i < 235; i++) await poser(3);
+  assert.equal((await poser(3)).status, 429);
+  assert.equal((await poser(3, 1, "QUJD", "192.0.2.2")).status, 201);
+  m.avancer(31 * 86_400_000);
+  assert.equal((await m.appel("GET", `/fichiers/${id(3)}?n=0`, { jeton: s("a") })).status, 404);
+  await purger(m.env);
+  assert.equal((m.db.prepare("SELECT count(*) n FROM fichiers").get() as any).n, 0);
+});
+
 test("suppression du compte : plus rien ne reste", async () => {
   const m = monde();
   const { id: c } = (await m.compte()).v;
   await m.appel("POST", `/boite/${c}`, { depot: s("b"), corps: { id: id(1), corps: "QUJD" } });
+  await m.appel("POST", `/fichiers/${c}`, { depot: s("b"), corps: { id: id(1), n: 0, corps: "QUJD" } });
   assert.equal((await m.appel("DELETE", "/comptes", { jeton: s("a") })).status, 200);
-  for (const t of ["comptes", "messages", "cles_uniques"]) assert.equal((m.db.prepare(`SELECT count(*) n FROM ${t}`).get() as any).n, 0);
+  for (const t of ["comptes", "messages", "fichiers", "cles_uniques"]) assert.equal((m.db.prepare(`SELECT count(*) n FROM ${t}`).get() as any).n, 0);
   assert.equal((await m.appel("GET", "/boite", { jeton: s("a") })).status, 401);
 });
