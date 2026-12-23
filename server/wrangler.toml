@@ -9,7 +9,7 @@ compatibility_date = "2025-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "lazarus-relais"
-database_id = "A_REMPLACER"
+database_id = "89ca1947-ebf0-4f15-bb8c-4d3ddfd48036"
 
 [[durable_objects.bindings]]
 name = "REVEIL"

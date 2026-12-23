@@ -476,3 +476,38 @@ fn relais_connu_seul_le_nom_est_demande() {
     a.connecte();
     a.arreter();
 }
+
+/// Contre le relais public, avec deux comptes jetables effacés à la fin : `cargo test -p lazarus-chiffre -- --ignored relais_public`.
+#[test]
+#[ignore = "réseau : relais public"]
+fn relais_public() {
+    let d = dossier();
+    let r = lazarus_chiffre::RELAIS_PUBLIC;
+    let (mut a, mut b) = (Appli::avec_relais(&d.0.join("a"), Some(r.into())), Appli::avec_relais(&d.0.join("b"), Some(r.into())));
+    for (x, nom) in [(&mut a, "Essai A"), (&mut b, "Essai B")] {
+        x.hub.commander(Reseau::Lazarus, Commande::Connecter);
+        x.attendre("nom", |x| matches!(x.hub.etat(Reseau::Lazarus), EtatConnexion::Attend(d) if d.titre == "Votre nom"));
+        x.hub.commander(Reseau::Lazarus, Commande::Repondre(nom.into()));
+        x.connecte();
+    }
+    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(b.hub.ticket().unwrap().to_string()));
+    b.attendre("demande", |b| b.conv().is_some());
+    let c = b.conv().unwrap().id;
+    b.hub.commander(Reseau::Lazarus, Commande::AccepterContact { conv: c.clone() });
+    b.attendre("acceptation", |b| b.hub.base().contact(&c).unwrap().unwrap().etat == EtatContact::Accepte);
+    a.ecrire("aller");
+    b.a_recu("aller");
+    b.ecrire("retour");
+    a.a_recu("retour");
+    let photo = fichier(200_000);
+    a.joindre(Genre::Image, &photo, "photo");
+    assert_eq!(b.recevoir_media("photo"), photo);
+    for x in [&mut a, &mut b] {
+        x.hub.deconnecter(Reseau::Lazarus).unwrap();
+        x.attendre("départ", |x| x.hub.etat(Reseau::Lazarus) == EtatConnexion::Absent);
+    }
+    // La désinscription part juste après : lui laisser le temps d'arriver.
+    std::thread::sleep(Duration::from_secs(3));
+    a.arreter();
+    b.arreter();
+}
