@@ -2,6 +2,7 @@
 use super::texte;
 use lazarus_core::modele::{Genre, Media};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 
 /// Au-delà, une image coûte plus qu'elle n'apporte à l'écran.
 const COTE: u32 = 1080;
@@ -125,6 +126,25 @@ pub fn contenu(i: &Value) -> Option<(String, Option<Media>)> {
     Some((if mot.is_empty() { etiquette.into() } else { format!("{etiquette} {mot}") }, None))
 }
 
+/// Totaux par emoji : (emoji, nombre, la mienne en est). Une personne n'a qu'une réaction par message.
+pub fn reactions(i: &Value, moi: &str) -> Vec<(String, u32, bool)> {
+    let mut gens = HashSet::new();
+    let mut l: BTreeMap<String, (u32, bool)> = BTreeMap::new();
+    // Les vieux « j'aime » ont leur propre liste, sans emoji ; un cœur peut figurer dans les deux.
+    for (liste, defaut) in [("emojis", ""), ("likes", "❤")] {
+        for r in i["reactions"][liste].as_array().into_iter().flatten() {
+            let qui = texte(&r["sender_id"]);
+            let emoji = Some(net(&r["emoji"])).filter(|e| !e.is_empty()).unwrap_or(defaut.into());
+            let sur = !emoji.is_empty() && emoji.len() <= 64 && !emoji.chars().any(char::is_control);
+            if sur && !qui.is_empty() && gens.insert(qui.clone()) {
+                let e = l.entry(emoji).or_default();
+                *e = (e.0 + 1, e.1 || qui == moi);
+            }
+        }
+    }
+    l.into_iter().map(|(e, (n, m))| (e, n, m)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +212,13 @@ mod tests {
         assert_eq!((t.as_str(), m.unwrap().hauteur), ("Reel de zoe", 1136));
         let story = json!({"item_type": "reel_share", "reel_share": {"text": "joli", "media": {"id": "1", "image_versions2": versions()}}});
         assert_eq!(c(story).0, "Story\njoli");
+    }
+
+    #[test]
+    fn reactions_comptees_une_fois_par_personne() {
+        let r = json!({"reactions": {"likes": [{"sender_id": 1}, {"sender_id": 3}],
+            "emojis": [{"sender_id": 1, "emoji": "❤"}, {"sender_id": "2", "emoji": "😂"}, {"sender_id": 4, "emoji": "a\nb"}, {"emoji": "😂"}]}});
+        assert_eq!(reactions(&r, "2"), [("❤".to_string(), 2, false), ("😂".to_string(), 1, true)]);
+        assert!(reactions(&json!({"reactions": null}), "2").is_empty());
     }
 }
