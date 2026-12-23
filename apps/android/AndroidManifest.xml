@@ -14,10 +14,10 @@
         android:hasCode="true"
         android:allowBackup="false">
         <activity
-            android:name="android.app.NativeActivity"
+            android:name="fr.lazarus.app.Fenetre"
             android:exported="true"
             android:launchMode="singleTask"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode|density|fontScale|locale|layoutDirection|navigation|touchscreen|mcc|mnc|colorMode"
             android:windowSoftInputMode="adjustResize">
             <meta-data android:name="android.app.lib_name" android:value="lazarus_android" />
             <intent-filter>

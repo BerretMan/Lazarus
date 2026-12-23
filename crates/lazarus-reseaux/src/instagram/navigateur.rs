@@ -149,7 +149,7 @@ mod tests {
             }
         });
         let profil = std::env::temp_dir().join(format!("lazarus-nav-{}", std::process::id()));
-        let f = Fenetre::lancer(&p, profil.clone(), &["--headless=new", &url]).unwrap();
+        let mut f = Fenetre::lancer(&p, profil.clone(), &["--headless=new", &url]).unwrap();
         let mut a = None;
         for _ in 0..90 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -158,8 +158,9 @@ mod tests {
                 break;
             }
         }
+        let etat = format!("{} fermé : {}, cookies : {:?}", p.display(), f.fermee(), f.cookies(&["127.0.0.1"]).map(|l| l.len()));
         f.finir().await;
-        let a = a.expect("cookies non trouvés");
+        let a = a.unwrap_or_else(|| panic!("cookies non trouvés, {etat}"));
         assert_eq!(a.entete(), "csrftoken=jeton; ds_user_id=1000; sessionid=1000%3AAbCdEfGhIjKlMn%3A12");
         assert!(a.agent.contains("Chrome/"), "{}", a.agent);
         assert!(!profil.exists(), "le profil contient une session : il doit disparaître");
