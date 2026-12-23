@@ -29,6 +29,49 @@ pub fn brancher(hub: &mut Hub, dossier: &Path, rt: &tokio::runtime::Handle) -> R
     Ok(())
 }
 
+/// Relie cet appareil aux autres appareils de la même personne. Après `brancher`.
+pub fn synchroniser(hub: &mut Hub, dossier: &Path, rt: &tokio::runtime::Handle) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reveil = hub.reveil();
+    let moteur = lazarus_synchro::Moteur::new(dossier, rt, move |n| {
+        let _ = tx.send(n);
+        reveil();
+    });
+    hub.synchroniser(Box::new(moteur), Box::new(Sessions(dossier.into())), rx)?;
+    Ok(())
+}
+
+/// Session Instagram gardée sur le disque. WhatsApp et Telegram, eux, veulent une session propre à chaque appareil.
+struct Sessions(std::path::PathBuf);
+
+impl Sessions {
+    fn fichier(&self, r: Reseau) -> Option<std::path::PathBuf> {
+        (r == Reseau::Instagram).then(|| self.0.join("instagram.json"))
+    }
+}
+
+impl lazarus_core::synchro::Comptes for Sessions {
+    fn possede(&self, r: Reseau) -> bool {
+        self.fichier(r).is_some_and(|f| f.exists())
+    }
+
+    fn lire(&self, r: Reseau) -> Option<String> {
+        std::fs::read_to_string(self.fichier(r)?).ok()
+    }
+
+    #[cfg(feature = "instagram")]
+    fn poser(&self, r: Reseau, donnees: &str) -> bool {
+        // Relu puis réécrit par le connecteur : seuls les cookies attendus passent.
+        let Some(f) = self.fichier(r).filter(|_| instagram::session_lisible(donnees)) else { return false };
+        lazarus_core::dossiers::ecrire_prive(&f, donnees.as_bytes()).is_ok()
+    }
+
+    #[cfg(not(feature = "instagram"))]
+    fn poser(&self, _: Reseau, _: &str) -> bool {
+        false
+    }
+}
+
 /// Conversations factices sur les quatre réseaux, pour essayer l'interface sans compte.
 pub fn demonstration(hub: &mut Hub, rt: &tokio::runtime::Handle) {
     for r in Reseau::TOUS {

@@ -44,6 +44,13 @@ public class Fenetre extends NativeActivity {
     /** Fichier copié dans le cache, ou `null` avec la raison (`null` aussi si rien n'est choisi). */
     static native void choisi(String chemin, String erreur);
 
+    /** Image donnée par le clavier : fichier copié dans le cache, ou `null` avec la raison. */
+    static native void recu(String chemin, String erreur);
+
+    private interface Reponse {
+        void dire(String chemin, String erreur);
+    }
+
     private Champ champ;
     /** Bas de la fenêtre pendant que le clavier glisse, -1 sinon. */
     volatile int basEnMouvement = -1;
@@ -121,19 +128,27 @@ public class Fenetre extends NativeActivity {
             choisi(null, null);
             return;
         }
+        new Thread(() -> prendre(u, Fenetre::choisi)).start();
+    }
+
+    /** `fin` : rend au clavier l'accès au fichier. */
+    void recevoir(Uri u, Runnable fin) {
         new Thread(() -> {
-            File f = new File(getCacheDir(), "choix");
-            try {
-                copier(u, f);
-                choisi(f.getPath(), null);
-            } catch (TropGros e) {
-                f.delete();
-                choisi(null, "Fichier trop gros : 100 Mo au plus.");
-            } catch (IOException | RuntimeException e) {
-                f.delete();
-                choisi(null, "Fichier illisible.");
-            }
+            prendre(u, Fenetre::recu);
+            fin.run();
         }).start();
+    }
+
+    private void prendre(Uri u, Reponse r) {
+        File f = null;
+        try {
+            f = File.createTempFile("choix", null, getCacheDir());
+            copier(u, f);
+            r.dire(f.getPath(), null);
+        } catch (IOException | RuntimeException e) {
+            if (f != null) f.delete();
+            r.dire(null, e instanceof TropGros ? "Fichier trop gros : 100 Mo au plus." : "Fichier illisible.");
+        }
     }
 
     private static final class TropGros extends IOException {}

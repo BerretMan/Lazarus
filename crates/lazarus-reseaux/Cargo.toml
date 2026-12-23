@@ -11,11 +11,12 @@ description = "Lazarus : connecteurs des messageries externes"
 default = ["telegram", "whatsapp", "instagram"]
 telegram = ["dep:grammers-client", "dep:grammers-session", "dep:grammers-mtsender"]
 instagram = ["dep:reqwest", "dep:aes", "dep:cbc", "dep:rusqlite"]
-whatsapp = ["dep:whatsapp-rust", "dep:image"]
+whatsapp = ["dep:whatsapp-rust", "dep:image", "dep:mp4", "dep:openh264"]
 
 [dependencies]
 lazarus-chiffre.workspace = true
 lazarus-core.workspace = true
+lazarus-synchro.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,4 +33,7 @@ aes = { version = "0.9", optional = true }
 cbc = { version = "0.2", optional = true }
 # WhatsApp attend du JPEG et une vignette. Seulement les formats qu'on sait convertir.
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"], optional = true }
+# WhatsApp ne joue que des MP4 : les GIF y sont convertis.
+mp4 = { version = "0.14", optional = true }
+openh264 = { version = "0.9", optional = true }
 whatsapp-rust = { version = "0.9", optional = true }

@@ -1,3 +1,4 @@
+pub mod appareils;
 pub mod comptes;
 pub mod emoji;
 pub mod fil;

@@ -5,6 +5,7 @@ use crate::invitation;
 use crate::liens::Web;
 use crate::medias::Medias;
 use crate::modele::{Conversation, Etat, IdConv, Media, Message, Reseau, id_local, maintenant};
+use crate::synchro::Synchro;
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 
@@ -26,13 +27,15 @@ pub struct Releve {
     pub medias_echec: Vec<(IdConv, String)>,
     /// Réseaux dont l'état de connexion a changé.
     pub etats: Vec<Reseau>,
+    /// À dire à l'utilisateur au sujet de ses autres appareils.
+    pub synchro: Vec<String>,
 }
 
 pub struct Hub {
     base: Base,
     connecteurs: BTreeMap<Reseau, Box<dyn Connecteur>>,
     etats: BTreeMap<Reseau, EtatConnexion>,
-    ticket: Option<String>,
+    pub(crate) ticket: Option<String>,
     /// Mon nom et mon numéro, d'après WhatsApp.
     identite: Option<(String, String)>,
     /// Conversation dont je viens d'accepter l'invitation : montrer le contact dès qu'il est ajouté.
@@ -42,7 +45,8 @@ pub struct Hub {
     web: Option<Box<dyn Web>>,
     tx: mpsc::Sender<(Reseau, Evenement)>,
     rx: mpsc::Receiver<(Reseau, Evenement)>,
-    reveil: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) reveil: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) synchro: Synchro,
 }
 
 impl Hub {
@@ -61,7 +65,13 @@ impl Hub {
             tx,
             rx,
             reveil,
+            synchro: Synchro::default(),
         })
+    }
+
+    /// À appeler d'un autre fil quand il y a du nouveau à relever.
+    pub fn reveil(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.reveil.clone()
     }
 
     pub fn emetteur(&self, r: Reseau) -> Emetteur {
@@ -92,6 +102,11 @@ impl Hub {
     }
 
     pub fn etat(&self, r: Reseau) -> EtatConnexion {
+        if r == Reseau::Lazarus
+            && let Some(e) = self.etat_invite()
+        {
+            return e;
+        }
         self.etats.get(&r).cloned().unwrap_or_default()
     }
 
@@ -104,6 +119,16 @@ impl Hub {
     }
 
     pub fn commander(&self, r: Reseau, c: Commande) {
+        if r == Reseau::Lazarus && self.invite() {
+            if let Err(e) = self.confier(c) {
+                log::error!("synchro : {e}");
+            }
+            return;
+        }
+        // Pour Lazarus, le refus tient : créer son propre compte ici, c'est ne plus passer par l'autre appareil.
+        if c == Commande::Connecter && r != Reseau::Lazarus {
+            let _ = self.refuser_compte(r, false);
+        }
         if let Some(k) = self.connecteurs.get(&r) {
             k.commander(c);
         }
@@ -149,6 +174,7 @@ impl Hub {
     pub fn renvoyer(&self, conv: &IdConv, id: &str) -> Res<()> {
         let Some(m) = self.base.message(conv, id)?.filter(|m| m.moi && m.etat == Etat::Echec) else { return Ok(()) };
         self.base.supprimer_message(conv, id)?;
+        self.retirer_chez_principal(conv, id)?;
         self.envoyer_media(conv, &m.texte, m.media)
     }
 
@@ -163,6 +189,7 @@ impl Hub {
     pub fn supprimer(&self, m: &Message) -> Res<()> {
         let (conv, id) = (m.conv.id.clone(), m.id.clone());
         if m.etat == Etat::Echec {
+            self.retirer_chez_principal(&m.conv, &id)?;
             return self.base.retirer(m.conv.reseau, Some(&conv), &id);
         }
         self.commander(m.conv.reseau, Commande::Supprimer { conv, id });
@@ -190,7 +217,12 @@ impl Hub {
 
     /// Déconnecte et efface les conversations locales de ce réseau.
     pub fn deconnecter(&mut self, r: Reseau) -> Res<()> {
+        self.refuser_compte(r, true)?;
+        if r == Reseau::Lazarus && self.invite() {
+            return self.quitter_principal();
+        }
         self.commander(r, Commande::Deconnecter);
+        self.oublier_position(r)?;
         self.base.oublier_reseau(r)
     }
 
@@ -249,15 +281,24 @@ impl Hub {
     /// Applique les événements en attente.
     pub fn relever(&mut self) -> Releve {
         let mut rel = Releve::default();
+        self.relever_reseaux(&mut rel);
+        // Après : ce que les réseaux viennent d'apporter part aussitôt vers les autres appareils.
+        if let Err(e) = self.relever_synchro(&mut rel) {
+            log::error!("synchro : {e}");
+        }
+        rel
+    }
+
+    fn relever_reseaux(&mut self, rel: &mut Releve) {
         let lot: Vec<_> = self.rx.try_iter().take(2000).collect();
         if lot.is_empty() {
-            return rel;
+            return;
         }
         rel.change = true;
         // Une seule transaction par lot : un gros historique ne gèle pas l'interface.
         let groupe = self.base.cx.execute_batch("BEGIN IMMEDIATE").is_ok();
         for (r, e) in lot {
-            if let Err(err) = self.appliquer(r, e, &mut rel) {
+            if let Err(err) = self.appliquer(r, e, rel) {
                 log::error!("base locale ({}) : {err}", r.cle());
                 rel.avis.push((r, "Écriture impossible dans la base locale".into()));
             }
@@ -265,7 +306,22 @@ impl Hub {
         if groupe && let Err(err) = self.base.cx.execute_batch("COMMIT") {
             log::error!("base locale : {err}");
         }
-        rel
+    }
+
+    /// Message reçu et jusque-là inconnu, par le réseau ou par un autre de mes appareils.
+    pub(crate) fn arrive(&self, msg: Message, nouveau: bool, rel: &mut Releve) -> Res<()> {
+        // Réponse à mon invitation : ajouter la personne sans rien demander. Un ticket que je n'attends pas, lui,
+        // demande un geste.
+        if msg.conv.reseau != Reseau::Lazarus
+            && let Some((t, _)) = invitation::extraire(&msg.texte)
+            && self.base.invitation_en_attente(&msg.conv)?
+        {
+            self.commander(Reseau::Lazarus, Commande::AjouterContact(t.ecrire(), Some(msg.conv.clone())));
+        }
+        if nouveau {
+            rel.nouveaux.push(msg);
+        }
+        Ok(())
     }
 
     fn appliquer(&mut self, r: Reseau, e: Evenement, rel: &mut Releve) -> Res<()> {
@@ -274,15 +330,27 @@ impl Hub {
         let cle = |id: String| IdConv::new(r, id);
         match e {
             Evenement::Etat(s) => {
+                if r == Reseau::Lazarus && self.invite() {
+                    return Ok(());
+                }
                 if s == EtatConnexion::Absent {
                     if r == Reseau::Lazarus {
                         self.ticket = None;
                     }
                     // Un message a pu arriver entre la demande de déconnexion et son exécution.
                     b.oublier_reseau(r)?;
+                    self.oublier_position(r)?;
                 }
                 if r == Reseau::WhatsApp && !matches!(s, EtatConnexion::Connecte { .. }) {
                     self.cherche = false;
+                }
+                match &s {
+                    EtatConnexion::Absent => self.noter_compte(r, "")?,
+                    // WhatsApp : c'est le numéro qui compte, voir `Identite`.
+                    EtatConnexion::Connecte { compte } if !matches!(r, Reseau::WhatsApp | Reseau::Lazarus) => {
+                        self.noter_compte(r, compte)?
+                    }
+                    _ => {}
                 }
                 self.etats.insert(r, s);
                 rel.etats.push(r);
@@ -293,24 +361,21 @@ impl Hub {
             }
             Evenement::Message { mut msg, nouveau } => {
                 msg.conv.reseau = r;
-                let inconnu = base::enregistrer_message(&b.cx, &msg, nouveau)?;
-                // Réponse à mon invitation : ajouter la personne sans rien demander. Un ticket que je n'attends pas, lui,
-                // demande un geste.
-                if inconnu
-                    && !msg.moi
-                    && r != Reseau::Lazarus
-                    && let Some((t, _)) = invitation::extraire(&msg.texte)
-                    && b.invitation_en_attente(&msg.conv)?
-                {
-                    self.commander(Reseau::Lazarus, Commande::AjouterContact(t.ecrire(), Some(msg.conv.clone())));
+                if self.demande_recue(&msg) {
+                    return Ok(());
                 }
-                if inconnu && nouveau && !msg.moi {
-                    rel.nouveaux.push(msg);
+                let b = &self.base;
+                let inconnu = base::enregistrer_message(&b.cx, &msg, nouveau)?;
+                if inconnu && !msg.moi {
+                    self.arrive(msg, nouveau, rel)?;
                 }
             }
             Evenement::DejaEnregistre(msg) => rel.nouveaux.push(msg),
             Evenement::Ticket(t) => self.ticket = Some(t),
-            Evenement::Identite { nom, numero } => self.identite = Some((nom, numero)),
+            Evenement::Identite { nom, numero } => {
+                self.noter_compte(Reseau::WhatsApp, &numero)?;
+                self.identite = Some((nom, numero));
+            }
             Evenement::Numero(x) => {
                 if std::mem::take(&mut self.cherche) {
                     match x {
@@ -333,6 +398,10 @@ impl Hub {
             Evenement::Rafraichir => {}
             Evenement::Ouvrir { conv } => rel.ouvrir = Some(cle(conv)),
             Evenement::Accuse { conv, local, distant, etat } => {
+                if self.annonce_partie(&local, distant.as_deref(), etat, rel) {
+                    return Ok(());
+                }
+                let b = &self.base;
                 b.accuser(&cle(conv), &local, distant.as_deref(), etat)?;
             }
             Evenement::Supprime { conv, id } => b.retirer(r, conv.as_deref(), &id)?,
@@ -340,7 +409,13 @@ impl Hub {
             Evenement::Reaction { conv, id, auteur, emoji } => b.reagir(&cle(conv), &id, &auteur, &emoji)?,
             Evenement::Reactions { conv, id, liste } => b.reactions(&cle(conv), &id, &liste)?,
             Evenement::MediaPret { conv, id, fichier } => b.media_pret(&cle(conv), &id, &fichier)?,
-            Evenement::MediaEchec { conv, id } => rel.medias_echec.push((cle(conv), id)),
+            // Le réseau ne l'a plus : un autre de mes appareils l'a peut-être gardé.
+            Evenement::MediaEchec { conv, id } => {
+                let c = cle(conv);
+                if !self.demander_fichier(&c, &id) {
+                    rel.medias_echec.push((c, id));
+                }
+            }
             Evenement::Apercu { conv, id, apercu: Some(a) } => b.garder_apercu(&cle(conv), &id, &a)?,
             Evenement::Film { conv, id, fichier: Some(f) } => b.garder_film(&cle(conv), &id, &f)?,
             Evenement::Apercu { conv, id, .. } | Evenement::Film { conv, id, .. } => rel.medias_echec.push((cle(conv), id)),

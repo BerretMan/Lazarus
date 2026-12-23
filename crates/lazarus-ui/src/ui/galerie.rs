@@ -730,13 +730,14 @@ impl Galerie {
 
     #[cfg(target_os = "android")]
     pub fn choisir(&self, ctx: &egui::Context, but: But) {
-        self.preparer(ctx, but, move || {
-            crate::fichiers::choisir(but == But::Message).map(|p| {
-                let p = p?;
-                let o = lire_fichier(&p);
-                let _ = std::fs::remove_file(p);
-                o
-            })
+        self.preparer(ctx, but, move || crate::fichiers::choisir(but == But::Message).map(lire_copie));
+    }
+
+    /// Image envoyée par le clavier d'Android. Sans conversation ouverte (`garder` faux), elle est seulement effacée.
+    pub fn recevoir(&self, ctx: &egui::Context, f: Result<PathBuf, String>, garder: bool) {
+        self.preparer(ctx, But::Message, move || {
+            let o = lire_copie(f);
+            garder.then_some(o)
         });
     }
 
@@ -770,6 +771,13 @@ fn coupure(e: &EtatConnexion) -> &'static str {
 fn debut_mp4(p: &std::path::Path) -> bool {
     let mut b = [0; 12];
     std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok() && decodage::est_mp4(&b)
+}
+
+fn lire_copie(p: Result<PathBuf, String>) -> Result<Vec<u8>, String> {
+    let p = p?;
+    let o = lire_fichier(&p);
+    let _ = std::fs::remove_file(p);
+    o
 }
 
 fn lire_fichier(p: &std::path::Path) -> Result<Vec<u8>, String> {

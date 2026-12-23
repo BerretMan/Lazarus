@@ -25,6 +25,8 @@ pub struct Comptes {
     /// Mon nom et mon numéro, d'après WhatsApp.
     identite: Option<(String, String)>,
     photo: Option<String>,
+    /// Le compte Lazarus est tenu par un autre de mes appareils.
+    invite: bool,
     /// Moment de la dernière copie, pour le confirmer sur le bouton.
     copie: Option<f64>,
     /// Réseau dont on attend la confirmation : (réseau, déconnexion ?).
@@ -52,6 +54,7 @@ impl Comptes {
     pub fn afficher(&mut self, ui: &mut egui::Ui, hub: &Hub, g: &mut Galerie) -> Option<Action> {
         let mut action = None;
         self.photo = hub.base().reglage(MA_PHOTO).ok().flatten().filter(|f| !f.is_empty());
+        self.invite = hub.invite();
         self.identite = hub.identite().map(|(n, t)| (n.to_string(), t.to_string()));
         for r in hub.reseaux() {
             theme::card(ui, Margin::same(16), |ui| {
@@ -219,7 +222,8 @@ fn ma_photo(ui: &mut egui::Ui, photo: Option<&str>, g: &mut Galerie) -> bool {
 impl Comptes {
     /// Ajouter quelqu'un : par son numéro, ou en échangeant des tickets.
     fn contacts(&mut self, ui: &mut egui::Ui, ticket: &str, g: &mut Galerie) -> Option<Action> {
-        if ma_photo(ui, self.photo.as_deref(), g) {
+        // Appareil invité : la photo se change sur celui qui a le compte.
+        if !self.invite && ma_photo(ui, self.photo.as_deref(), g) {
             return Some(Action::RetirerPhoto);
         }
         let k = theme::ACCENT();

@@ -64,6 +64,7 @@ fn preparer(cx: &Connection) -> Res<()> {
         let la: i64 = cx.query_row("SELECT count(*) FROM pragma_table_info(?1) WHERE name=?2", [table, col], |r| r.get(0))?;
         if la == 0 { cx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}")) } else { Ok(()) }
     });
+    let r = r.and_then(|()| crate::synchro::preparer(cx));
     cx.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
     r
 }
@@ -163,7 +164,8 @@ impl Base {
     }
 
     pub fn garder_brouillon(&self, c: &IdConv, t: &str) -> Res<()> {
-        self.cx.execute("UPDATE conversations SET brouillon=?3 WHERE reseau=?1 AND id=?2", params![c.reseau.cle(), c.id, t]).map(drop)
+        let sql = "UPDATE conversations SET brouillon=?3 WHERE reseau=?1 AND id=?2 AND brouillon<>?3";
+        if self.cx.execute(sql, params![c.reseau.cle(), c.id, t])? > 0 { self.noter_brouillon(c, t) } else { Ok(()) }
     }
 
     pub fn marquer_lu(&self, c: &IdConv) -> Res<()> {
@@ -262,6 +264,7 @@ impl Base {
             self.cx.prepare_cached(sql)?.query_map(params![r, id, conv], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Res<_>>()?;
         for (conv, fichier) in l {
             self.cx.execute("DELETE FROM reactions WHERE reseau=?1 AND conv=?2 AND message=?3", params![r, conv, id])?;
+            self.cx.execute("INSERT OR IGNORE INTO morts VALUES(?1,?2,?3)", params![r, conv, id])?;
             let c = IdConv::new(reseau, conv);
             self.oublier_apercu(&c, id)?;
             self.supprimer_message(&c, id)?;
@@ -291,15 +294,19 @@ impl Base {
     /// Totaux donnés par le réseau : les autres personnes sont comptées ensemble, sous l'auteur « * ».
     pub fn reactions(&self, c: &IdConv, id: &str, liste: &[(String, u32, bool)]) -> Res<()> {
         let r = c.reseau.cle();
-        self.cx.execute("DELETE FROM reactions WHERE reseau=?1 AND conv=?2 AND message=?3", params![r, c.id, id])?;
+        // Relu à chaque passage : ne rien écrire si rien n'a changé.
+        let mut voulu = vec![];
         for (emoji, n, moi) in liste.iter().filter(|l| !l.0.is_empty()) {
-            let autres = n.saturating_sub(u32::from(*moi));
-            for (auteur, n) in [("", u32::from(*moi)), ("*", autres)] {
-                if n > 0 {
-                    self.cx
-                        .execute("INSERT OR REPLACE INTO reactions VALUES(?1,?2,?3,?4,?5,?6)", params![r, c.id, id, auteur, emoji, n])?;
-                }
-            }
+            let n = [("", u32::from(*moi)), ("*", n.saturating_sub(u32::from(*moi)))];
+            voulu.extend(n.into_iter().filter(|x| x.1 > 0).map(|(a, n)| (a.to_string(), emoji.clone(), n)));
+        }
+        voulu.sort();
+        if crate::synchro::reactions(&self.cx, r, &c.id, id)? == voulu {
+            return Ok(());
+        }
+        self.cx.execute("DELETE FROM reactions WHERE reseau=?1 AND conv=?2 AND message=?3", params![r, c.id, id])?;
+        for (auteur, emoji, n) in voulu {
+            self.cx.execute("INSERT OR REPLACE INTO reactions VALUES(?1,?2,?3,?4,?5,?6)", params![r, c.id, id, auteur, emoji, n])?;
         }
         Ok(())
     }
@@ -377,9 +384,14 @@ impl Base {
     pub fn oublier_reseau(&self, r: Reseau) -> Res<()> {
         // SAVEPOINT et non BEGIN : appelée aussi au milieu du lot d'événements.
         self.cx.execute_batch("SAVEPOINT oubli")?;
-        for sql in
-            ["DELETE FROM reactions WHERE reseau=?1", "DELETE FROM messages WHERE reseau=?1", "DELETE FROM conversations WHERE reseau=?1"]
-        {
+        for sql in [
+            "DELETE FROM reactions WHERE reseau=?1",
+            "DELETE FROM messages WHERE reseau=?1",
+            "DELETE FROM conversations WHERE reseau=?1",
+            "DELETE FROM morts WHERE reseau=?1",
+            "DELETE FROM journal WHERE reseau=?1",
+            "DELETE FROM partages WHERE cle LIKE 'brouillon/'||?1||'/%'",
+        ] {
             self.cx.execute(sql, [r.cle()])?;
         }
         if r == Reseau::Lazarus {

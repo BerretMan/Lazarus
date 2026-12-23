@@ -1,8 +1,8 @@
 //! État de l'application et boucle d'affichage.
 use crate::maj::Maj;
 use crate::ui::galerie::{But, Galerie, Ordre};
-use crate::ui::{comptes, emoji, fil, liste, parametres, theme};
-use crate::{clavier, clipboard, insets, notify, sysprefs};
+use crate::ui::{appareils, comptes, emoji, fil, liste, parametres, theme};
+use crate::{clavier, clipboard, fichiers, insets, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
 use lazarus_core::base::{Contact, EtatContact};
 use lazarus_core::connecteur::Commande;
@@ -187,6 +187,9 @@ impl App {
                 But::Profil => self.changer_photo(Some(nom)),
             }
         }
+        for f in fichiers::recus() {
+            self.galerie.recevoir(ctx, f, self.active.is_some() && self.page == Page::Fil);
+        }
         for f in ctx.input(|i| i.raw.dropped_files.clone()).into_iter().filter_map(|f| f.path) {
             if self.active.is_some() && self.page == Page::Fil {
                 self.galerie.deposer(ctx, But::Message, f);
@@ -290,6 +293,9 @@ impl App {
         if let Some((res, t)) = r.avis.last() {
             self.avis = Some((format!("{} : {t}", res.nom()), 0.0));
         }
+        if let Some(t) = r.synchro.last() {
+            self.avis = Some((t.clone(), 0.0));
+        }
         if r.change {
             self.recharger();
         }
@@ -366,6 +372,9 @@ impl App {
         if let Some(a) = parametres::bandeau(ui, &self.maj) {
             self.agir_maj(ui.ctx(), a);
         }
+        if let Some(a) = self.parametres.appareils.bandeau(ui, &self.hub) {
+            self.agir_appareils(a);
+        }
         // Un filtre sans conversation ne mènerait à rien.
         let mut reseaux = self.hub.reseaux();
         reseaux.retain(|r| self.personnes.iter().flat_map(|p| &p.comptes).any(|c| c.cle.reseau == *r));
@@ -381,12 +390,30 @@ impl App {
 
     fn agir_maj(&mut self, ctx: &egui::Context, a: parametres::Action) {
         match a {
+            parametres::Action::Appareils(a) => self.agir_appareils(a),
             parametres::Action::Verifier => self.maj.verifier(ctx, true),
             parametres::Action::Installer => self.maj.installer(ctx),
             parametres::Action::Redemarrer => self.maj.redemarrer(ctx),
             parametres::Action::Auto(oui) => {
                 let r = self.hub.base().regler(parametres::MAJ_AUTO, if oui { "" } else { "non" });
                 self.signaler(r);
+            }
+        }
+    }
+
+    fn agir_appareils(&mut self, a: appareils::Action) {
+        match a {
+            appareils::Action::Chercher(par_whatsapp) => self.hub.chercher_appareils(par_whatsapp),
+            appareils::Action::Annuler => self.hub.annuler_recherche(),
+            appareils::Action::Repondre(code) => self.hub.repondre_demande(code.as_deref()),
+            appareils::Action::Lire(t) => {
+                let ok = self.hub.lire_demande(&t);
+                self.parametres.appareils.lue(ok);
+            }
+            appareils::Action::Oublier(id) => {
+                let r = self.hub.oublier_appareil(&id);
+                self.signaler(r);
+                self.recharger();
             }
         }
     }
@@ -408,7 +435,7 @@ impl App {
                 });
                 ui.add_space(6.0);
                 let auto = self.maj_auto();
-                if let Some(a) = self.parametres.afficher(ui, &self.maj, auto) {
+                if let Some(a) = self.parametres.afficher(ui, &self.hub, &self.maj, auto, mobile) {
                     self.agir_maj(ui.ctx(), a);
                 }
             }
@@ -544,7 +571,7 @@ impl App {
             self.recharger();
         }
         if let Some(v) = a.verifie {
-            let r = self.hub.base().verifier_contact(&c.cle.id, v);
+            let r = self.hub.verifier_contact(&c.cle.id, v);
             self.signaler(r);
             self.recharger();
         }

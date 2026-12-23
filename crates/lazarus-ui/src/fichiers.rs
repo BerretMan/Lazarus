@@ -1,6 +1,6 @@
 //! Choix d'une photo ou d'une vidéo dans la galerie du système, fourni par l'hôte (Android). Ailleurs : `rfd`.
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// `videos` : les proposer aussi. Bloque jusqu'à la réponse ; `None` si rien n'est choisi. Le fichier est une copie à effacer.
 type Choisir = Box<dyn Fn(bool) -> Option<Result<PathBuf, String>> + Send + Sync>;
@@ -12,4 +12,16 @@ pub fn set_provider(f: impl Fn(bool) -> Option<Result<PathBuf, String>> + Send +
 
 pub fn choisir(videos: bool) -> Option<Result<PathBuf, String>> {
     HOTE.get().and_then(|f| f(videos))
+}
+
+type Recus = Vec<Result<PathBuf, String>>;
+static RECUS: Mutex<Recus> = Mutex::new(vec![]);
+
+/// Image envoyée par le clavier (GIF, autocollant). Le fichier est une copie à effacer.
+pub fn recevoir(f: Result<PathBuf, String>) {
+    RECUS.lock().unwrap_or_else(PoisonError::into_inner).push(f);
+}
+
+pub fn recus() -> Recus {
+    std::mem::take(&mut RECUS.lock().unwrap_or_else(PoisonError::into_inner))
 }

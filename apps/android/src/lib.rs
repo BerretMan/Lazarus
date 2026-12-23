@@ -11,7 +11,7 @@ use std::sync::Arc;
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     // Le journal Android est lisible par d'autres outils : grammers y écrit parfois un message entier en avertissement.
-    let filtre = android_logger::FilterBuilder::new().parse("info,grammers=error").build();
+    let filtre = android_logger::FilterBuilder::new().parse("info,grammers=error,iroh=warn,iroh_relay=warn,iroh_dns=warn,noq=warn,noq_proto=warn,netwatch=warn,portmapper=warn,swarm_discovery=warn").build();
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_filter(filtre).with_tag("lazarus"),
     );
@@ -78,7 +78,9 @@ fn lancer(app: AndroidApp, demo: bool) -> Result<(), Box<dyn std::error::Error>>
             if demo {
                 lazarus_reseaux::demonstration(&mut hub, &handle);
             } else {
-                lazarus_reseaux::brancher(&mut hub, &lazarus_core::dossiers::donnees()?, &handle)?;
+                let d = lazarus_core::dossiers::donnees()?;
+                lazarus_reseaux::brancher(&mut hub, &d, &handle)?;
+                lazarus_reseaux::synchroniser(&mut hub, &d, &handle)?;
             }
             Ok(Box::new(App::new(hub, handle)))
         }),
@@ -653,14 +655,30 @@ mod saisie {
         redessiner();
     }
 
+    fn fichier(env: &mut jni::Env, chemin: &JString, erreur: &JString) -> jni::errors::Result<Choix> {
+        Ok(match (texte(env, chemin)?, texte(env, erreur)?) {
+            (Some(c), _) => Some(Ok(c.into())),
+            (None, Some(e)) => Some(Err(e)),
+            _ => None,
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_fr_lazarus_app_Fenetre_recu(mut env: EnvUnowned, _: JClass, chemin: JString, erreur: JString) {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            if let Some(f) = fichier(env, &chemin, &erreur)? {
+                lazarus_ui::fichiers::recevoir(f);
+                redessiner();
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_fr_lazarus_app_Fenetre_choisi(mut env: EnvUnowned, _: JClass, chemin: JString, erreur: JString) {
         env.with_env(|env| -> jni::errors::Result<()> {
-            let c = match (texte(env, &chemin)?, texte(env, &erreur)?) {
-                (Some(c), _) => Some(Ok(c.into())),
-                (None, Some(e)) => Some(Err(e)),
-                _ => None,
-            };
+            let c = fichier(env, &chemin, &erreur)?;
             if let Some(tx) = CHOIX.lock().unwrap_or_else(PoisonError::into_inner).take() {
                 let _ = tx.send(c);
             }

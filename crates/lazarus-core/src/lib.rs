@@ -14,4 +14,5 @@ pub mod personnes;
 pub mod pilote;
 pub mod platform;
 pub mod supervision;
+pub mod synchro;
 pub mod ticket;

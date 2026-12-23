@@ -52,6 +52,11 @@ pub struct Instagram {
     permis: fn(&Url) -> bool,
 }
 
+/// Session enregistrée par un autre appareil : de la forme attendue ?
+pub fn session_lisible(s: &str) -> bool {
+    Acces::relire(s.as_bytes()).is_some()
+}
+
 impl Instagram {
     pub fn new(dossier: &Path) -> Self {
         Self { fichier: dossier.join("instagram.json"), site: SITE.into(), rythme: Duration::from_secs(45), permis: medias::permis }

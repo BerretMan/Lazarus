@@ -1,7 +1,9 @@
 //! Page « Paramètres » : version, mises à jour, crédits.
+use super::appareils;
 use super::theme::{self, Role};
 use crate::maj::{Etat, Maj};
 use eframe::egui::{self, Color32, Margin, RichText, TextureHandle, vec2};
+use lazarus_core::hub::Hub;
 use lazarus_core::maj::{DEPOT, VERSION, publiee};
 
 /// Réglage : « non » si l'utilisateur ne veut pas de mise à jour automatique.
@@ -21,6 +23,7 @@ const BIBLIOTHEQUES: [(&str, &str); 4] = [
 ];
 
 pub enum Action {
+    Appareils(appareils::Action),
     Verifier,
     Installer,
     Redemarrer,
@@ -30,6 +33,7 @@ pub enum Action {
 #[derive(Default)]
 pub struct Parametres {
     portraits: Vec<TextureHandle>,
+    pub appareils: appareils::Appareils,
 }
 
 /// En haut de la liste, seulement quand l'utilisateur a quelque chose à faire.
@@ -53,12 +57,17 @@ fn gris(ui: &mut egui::Ui, t: impl Into<String>) {
 }
 
 impl Parametres {
-    pub fn afficher(&mut self, ui: &mut egui::Ui, m: &Maj, auto: bool) -> Option<Action> {
+    pub fn afficher(&mut self, ui: &mut egui::Ui, hub: &Hub, m: &Maj, auto: bool, mobile: bool) -> Option<Action> {
         egui::ScrollArea::vertical()
             .id_salt("parametres")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(640.0));
+                let d = theme::card(ui, Margin::same(16), |ui| {
+                    ui.set_width(ui.available_width());
+                    self.appareils.afficher(ui, hub, mobile).map(Action::Appareils)
+                });
+                ui.add_space(8.0);
                 let a = theme::card(ui, Margin::same(16), |ui| {
                     ui.set_width(ui.available_width());
                     mise_a_jour(ui, m, auto)
@@ -69,7 +78,7 @@ impl Parametres {
                     self.credits(ui);
                 });
                 ui.add_space(12.0);
-                a.inner
+                d.inner.or(a.inner)
             })
             .inner
     }

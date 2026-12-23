@@ -1,6 +1,7 @@
 //! WhatsApp comme appareil lié (`whatsapp-rust`). Client non officiel : le compte peut être suspendu.
 mod contenu;
 mod envoi;
+mod film;
 mod medias;
 mod photos;
 mod registre;

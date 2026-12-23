@@ -1,6 +1,8 @@
 package fr.lazarus.app;
 
+import android.content.ClipDescription;
 import android.content.Context;
+import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -8,6 +10,7 @@ import android.view.KeyEvent;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
+import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 
@@ -18,6 +21,8 @@ import android.widget.EditText;
 final class Champ extends EditText implements TextWatcher {
     // Mêmes valeurs que `clavier::Genre`.
     private static final int MESSAGE = 0, SECRET = 2, NUMERO = 3;
+
+    private static final String[] IMAGES = {"image/gif", "image/webp", "image/png", "image/jpeg"};
 
     /** Numéro du dernier texte imposé par l'appli : elle ignore ce qui a été tapé avant. */
     private int epoque;
@@ -119,6 +124,8 @@ final class Champ extends EditText implements TextWatcher {
     public InputConnection onCreateInputConnection(EditorInfo i) {
         InputConnection c = super.onCreateInputConnection(i);
         if (c == null) return null;
+        // Ouvre les GIF et les autocollants du clavier, là où une image a un sens.
+        i.contentMimeTypes = genre == MESSAGE ? IMAGES : null;
         return new Liaison(c, this);
     }
 
@@ -128,6 +135,26 @@ final class Champ extends EditText implements TextWatcher {
         Liaison(InputConnection c, Champ champ) {
             super(c, true);
             this.champ = champ;
+        }
+
+        /** GIF, autocollant ou image choisi dans le clavier. */
+        @Override
+        public boolean commitContent(InputContentInfo c, int drapeaux, Bundle options) {
+            if (champ.genre != MESSAGE || !accepte(c.getDescription())) return false;
+            if ((drapeaux & INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0) {
+                try {
+                    c.requestPermission();
+                } catch (RuntimeException e) {
+                    return false;
+                }
+            }
+            ((Fenetre) champ.getContext()).recevoir(c.getContentUri(), c::releasePermission);
+            return true;
+        }
+
+        private static boolean accepte(ClipDescription d) {
+            for (String t : IMAGES) if (d.hasMimeType(t)) return true;
+            return false;
         }
 
         /** Sinon la touche irait à la fenêtre native, et serait comptée deux fois. */

@@ -1,7 +1,7 @@
 //! Envois, un par un et dans l'ordre, sans bloquer la réception pendant qu'une image monte.
 use super::medias::Medias;
 use super::registre::{Acteur, Fiche, Geste, Partage};
-use super::{DELAI, distant};
+use super::{DELAI, distant, film};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbImage};
 use lazarus_core::connecteur::{Emetteur, Evenement};
 use lazarus_core::modele::{Etat, Genre, Media, maintenant};
@@ -211,7 +211,7 @@ pub enum Forme {
     Video {
         gif: bool,
     },
-    /// Animation que WhatsApp ne sait montrer que convertie en MP4 : jointe telle quelle, elle reste animée.
+    /// Animation que l'on n'a pas su convertir en MP4 : jointe telle quelle, elle reste animée.
     Fichier {
         mime: &'static str,
         nom: &'static str,
@@ -243,6 +243,12 @@ pub fn preparer(octets: Vec<u8>, genre: Genre) -> Option<Pret> {
     }
     let (image, format) = decoder(&octets)?;
     let vignette = jpeg(&image.thumbnail(COTE_VIGNETTE, COTE_VIGNETTE), 60);
+    if matches!(format, ImageFormat::Gif | ImageFormat::WebP)
+        && (format != ImageFormat::Gif || gif_anime(&octets))
+        && let Some(octets) = film::convertir(&octets)
+    {
+        return Some(Pret { octets, forme: Forme::Video { gif: true }, vignette });
+    }
     let fichier = match format {
         ImageFormat::Gif if gif_anime(&octets) => Some(Forme::Fichier { mime: "image/gif", nom: "animation.gif" }),
         ImageFormat::WebP if webp::is_animated(&octets) => Some(Forme::Fichier { mime: "image/webp", nom: "animation.webp" }),
@@ -257,7 +263,7 @@ pub fn preparer(octets: Vec<u8>, genre: Genre) -> Option<Pret> {
     Some(Pret { octets: jpeg(&image, 88)?, forme, vignette })
 }
 
-fn limites() -> Limits {
+pub(super) fn limites() -> Limits {
     let mut l = Limits::default();
     (l.max_image_width, l.max_image_height) = (Some(16_384), Some(16_384));
     l
@@ -282,18 +288,21 @@ fn gif_anime(octets: &[u8]) -> bool {
     d.set_limits(limites()).is_ok() && d.into_frames().take(2).filter(Result::is_ok).count() == 2
 }
 
-/// Le JPEG n'a pas de transparence : fond blanc, sinon elle deviendrait noire.
+/// Ni le JPEG ni la vidéo n'ont de transparence : fond blanc, sinon elle deviendrait noire.
+pub(super) fn sur_blanc(image: &DynamicImage) -> RgbImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb8();
+    }
+    let i = image.to_rgba8();
+    RgbImage::from_fn(i.width(), i.height(), |x, y| {
+        let [r, v, b, a] = i.get_pixel(x, y).0;
+        let melange = |c: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8;
+        image::Rgb([melange(r), melange(v), melange(b)])
+    })
+}
+
 fn jpeg(image: &DynamicImage, qualite: u8) -> Option<Vec<u8>> {
-    let opaque: RgbImage = if image.color().has_alpha() {
-        let i = image.to_rgba8();
-        RgbImage::from_fn(i.width(), i.height(), |x, y| {
-            let [r, v, b, a] = i.get_pixel(x, y).0;
-            let sur_blanc = |c: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8;
-            image::Rgb([sur_blanc(r), sur_blanc(v), sur_blanc(b)])
-        })
-    } else {
-        image.to_rgb8()
-    };
+    let opaque = sur_blanc(image);
     let mut s = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut s, qualite).encode_image(&opaque).ok()?;
     Some(s)
@@ -318,6 +327,7 @@ fn message(
         Forme::Video { gif } => {
             let mut o = VideoOptions::default();
             (o.caption, o.gif_playback) = (legende, gif.then_some(true));
+            o.jpeg_thumbnail = vignette;
             let mut m = media::video_message(r, o);
             if annonce.0 > 0 && annonce.1 > 0 {
                 m.video_message.modify(|v| (v.width, v.height) = (Some(annonce.0), Some(annonce.1)));
@@ -392,10 +402,9 @@ mod tests {
 
     #[test]
     fn gif_et_video() {
-        let anime = gif(2);
-        let p = preparer(anime.clone(), Genre::Gif).unwrap();
-        assert_eq!(p.forme, Forme::Fichier { mime: "image/gif", nom: "animation.gif" });
-        assert!(p.octets == anime && p.vignette.is_some());
+        let p = preparer(gif(3), Genre::Gif).unwrap();
+        assert_eq!(p.forme, Forme::Video { gif: true });
+        assert!(p.octets.get(4..8) == Some(b"ftyp") && p.vignette.is_some());
         assert!(matches!(preparer(gif(1), Genre::Gif).unwrap().forme, Forme::Photo { .. }));
         let mp4 = b"\0\0\0\x18ftypmp42....".to_vec();
         assert_eq!(preparer(mp4.clone(), Genre::Gif).unwrap().forme, Forme::Video { gif: true });

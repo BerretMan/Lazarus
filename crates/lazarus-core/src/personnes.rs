@@ -119,13 +119,14 @@ impl Base {
                     params![c.reseau.cle(), c.id, p],
                 )?;
             }
-            Ok(())
+            crate::synchro::noter_personnes(&self.cx)
         })
     }
 
     /// Remet ce compte à part. Aucun message n'est touché.
     pub fn separer(&self, c: &IdConv) -> Res<()> {
-        self.cx.execute("DELETE FROM personnes WHERE reseau=?1 AND conv=?2", params![c.reseau.cle(), c.id]).map(drop)
+        self.cx.execute("DELETE FROM personnes WHERE reseau=?1 AND conv=?2", params![c.reseau.cle(), c.id])?;
+        crate::synchro::noter_personnes(&self.cx)
     }
 
     /// Tout ou rien. SAVEPOINT et non BEGIN : une transaction peut déjà être ouverte.

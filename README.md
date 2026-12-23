@@ -3,7 +3,8 @@
 Une seule application, sur Linux et Android, pour :
 
 - lire et écrire ses messages **WhatsApp**, **Telegram** et **Instagram** ;
-- échanger des messages **chiffrés de bout en bout** avec d'autres utilisateurs de Lazarus.
+- échanger des messages **chiffrés de bout en bout** avec d'autres utilisateurs de Lazarus ;
+- retrouver les mêmes conversations sur son téléphone et son PC.
 
 > Projet en développement. Voir « Limites » avant de lui confier quoi que ce soit d'important.
 
@@ -32,18 +33,33 @@ Les messages passent par un petit **relais** (`server/`), qui les garde jusqu'à
 
 Qui exploite le relais peut toutefois rapprocher les adresses IP et les horaires pour deviner qui parle à qui.
 
+## Synchroniser ses appareils
+
+Dans « Paramètres », partie « Appareils ». Reliez WhatsApp au même numéro sur les deux appareils, puis touchez « Retrouver mes autres appareils » : l'autre affiche la demande, on y tape le code à six chiffres. La demande passe par votre discussion WhatsApp avec vous-même et s'en efface ensuite. Sans WhatsApp, elle se copie à la main.
+
+Les appareils se parlent ensuite **directement**, par une connexion chiffrée ([iroh](https://github.com/n0-computer/iroh)), quand Lazarus est ouvert des deux côtés. Sur le même réseau, rien ne passe par Internet pour les données ; ailleurs, un relais public d'iroh peut transporter les données chiffrées, sans pouvoir les lire. Il voit les adresses IP.
+
+| | Sur l'autre appareil |
+|---|---|
+| Conversations, messages, suppressions | synchronisés, pour chaque compte relié des deux côtés |
+| Regroupements de comptes, brouillons | synchronisés |
+| Instagram | se relie tout seul : la session est copiée |
+| WhatsApp, Telegram | à relier une fois, chaque appareil a sa propre session |
+| Lazarus | l'appareil qui a le compte garde les clés ; l'autre lit et écrit à travers lui |
+
 ## Limites
 
 - **L'intégration de libsignal dans Lazarus n'a pas été auditée.** Le protocole est celui de Signal, pas l'assurance qui va avec.
 - Les fichiers locaux (messages, clés, sessions) ne sont pas chiffrés : ils sont seulement réservés à votre session (droits 0600, ou bac à sable Android).
 - WhatsApp et Instagram n'autorisent pas les clients non officiels et peuvent suspendre un compte. Commencez avec un compte secondaire.
 - Lazarus n'ajoute aucun chiffrement à WhatsApp, Telegram ou Instagram.
-- Un compte Lazarus vit sur un seul appareil. Le perdre, c'est perdre le compte. PC et téléphone sont deux contacts distincts.
+- Les clés d'un compte Lazarus vivent sur un seul appareil. Le perdre, c'est perdre le compte. Un appareil synchronisé n'envoie et ne reçoit ses messages Lazarus que lorsque celui qui a les clés est ouvert. Deux comptes déjà créés sur deux appareils restent séparés.
+- Retirer un appareil arrête la synchronisation, mais n'efface pas ce qu'il a déjà. S'il est perdu, fermez aussi ses sessions sur chaque réseau.
 - Instagram passe par l'interface non documentée de son site : relève toutes les 45 s environ, et elle peut cesser de marcher sans prévenir. La connexion se fait dans une fenêtre Chrome ou Chromium séparée, sur le site d'Instagram, ou en collant le cookie `sessionid`.
-- Les comptes d'une même personne se regroupent à la main, depuis le bouton « Contact » d'une conversation. Chaque réseau garde son propre fil, en onglets ; ce regroupement reste sur l'appareil.
+- Les comptes d'une même personne se regroupent à la main, depuis le bouton « Contact » d'une conversation. Chaque réseau garde son propre fil, en onglets.
 - Les vidéos MP4 (H.264, son AAC) se lisent dans l'application : un clic les télécharge puis les lance, 25 Mo au plus. Les reels publics aussi, y compris depuis un lien reçu sur un autre réseau, sans passer par votre compte.
 - Le premier lien d'un message a son aperçu. Il est chargé d'office pour les grands sites connus ; pour les autres, il faut cliquer sur « Afficher l'aperçu », car aller voir un site lui révèle votre adresse IP.
-- Images, GIF, photos de profil et réactions marchent partout. Sur Instagram, le texte joint à une image part dans un second message, et modifier ou supprimer un message n'est pas encore possible.
+- Images, GIF, photos de profil et réactions marchent partout. Sur Android, les GIF et autocollants du clavier se joignent au message. Vers WhatsApp, un GIF part converti en MP4, seule forme qu'il anime. Sur Instagram, le texte joint à une image part dans un second message, et modifier ou supprimer un message n'est pas encore possible.
 - Pas encore de groupes chiffrés, d'appels, ni de réception Android quand l'appli est fermée.
 
 ## Compiler

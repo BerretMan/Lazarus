@@ -46,7 +46,9 @@ fn main() -> Result<(), Erreur> {
             if demo {
                 lazarus_reseaux::demonstration(&mut hub, &handle);
             } else {
-                lazarus_reseaux::brancher(&mut hub, &lazarus_core::dossiers::donnees()?, &handle)?;
+                let d = lazarus_core::dossiers::donnees()?;
+                lazarus_reseaux::brancher(&mut hub, &d, &handle)?;
+                lazarus_reseaux::synchroniser(&mut hub, &d, &handle)?;
             }
             Ok(Box::new(App::new(hub, handle)))
         }),

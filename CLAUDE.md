@@ -7,6 +7,7 @@ Rust 2024, egui/eframe, tokio ; PC (Linux) et Android (`NativeActivity`). Code, 
 - `crates/lazarus-core` : modèle, base SQLite, `Hub`, contrat `Commande` / `Evenement`, `pilote` (reprise, saisie, déconnexion).
 - `crates/lazarus-reseaux` : `telegram.rs` (grammers), `whatsapp.rs` (whatsapp-rust), `instagram.rs` (site web, cookie `sessionid`, faux site dans les tests), `web.rs` (aperçus de liens et reels publics, sans compte) ; `brancher()` les ajoute au hub.
 - `crates/lazarus-chiffre` : `coffre.rs` (libsignal, une transaction par opération), `magasin.rs` (stockage des clés), `relais.rs` (HTTP), `service.rs` (connecteur), `ticket.rs`.
+- `crates/lazarus-synchro` : liaison directe entre les appareils d'une personne (iroh) et mise en relation ; ce qui circule est décidé par `lazarus-core/src/synchro.rs` (journal par déclencheurs SQL, testé avec deux hubs).
 - `crates/lazarus-ui` : interface partagée ; `lecteur.rs` lit les vidéos. `apps/desktop`, `apps/android` : points d'entrée.
 - `.github/workflows/ci.yml` : un envoi sur `main` publie une version que les applications installent (`lazarus-core/src/maj.rs`, `lazarus-ui/src/maj.rs`).
 - `server/` : relais Cloudflare Worker + D1.
@@ -24,6 +25,7 @@ Rust 2024, egui/eframe, tokio ; PC (Linux) et Android (`NativeActivity`). Code, 
 - L'état d'une session et son message s'écrivent dans la même transaction, avant l'envoi et avant l'accusé au relais.
 - L'adresse d'un contact est l'empreinte de sa clé d'identité. Ne jamais accepter une clé qui ne correspond pas.
 - La couleur `SCEAU` et le cadenas sont réservés aux conversations chiffrées par Lazarus.
+- Synchro : `oublier_reseau` (déconnexion) ne se propage jamais, `retirer` toujours. Un réseau n'est échangé que si le même compte est relié des deux côtés. Les clés Lazarus ne quittent pas leur appareil : l'autre est « invité » (`Hub::invite`).
 - Ne jamais journaliser texte, numéro, jeton ou ticket. `Commande` n'affiche pas son contenu en `Debug`.
 - `rusqlite` reste en 0.43 : whatsapp-rust impose `libsqlite3-sys` 0.40, et il ne peut y en avoir qu'un.
 - Clés Telegram, `.env` et clés de signature Android ne sont jamais commités.

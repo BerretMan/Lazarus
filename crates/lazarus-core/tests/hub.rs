@@ -209,6 +209,11 @@ fn base_d_une_ancienne_version_completee() {
     let c = IdConv::new(Reseau::Telegram, "a");
     drop(Base::ouvrir(&p).unwrap());
     let cx = rusqlite::Connection::open(&p).unwrap();
+    // Avant la synchro : ni journal, ni ses déclencheurs.
+    let sql = "SELECT 'DROP '||type||' '||name||';' FROM sqlite_master WHERE name LIKE 'journal%' AND type IN ('trigger','table') ORDER BY type DESC";
+    let retraits: Vec<String> = cx.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert!(retraits.len() > 5);
+    cx.execute_batch(&retraits.concat()).unwrap();
     for (t, k) in [("messages", "m_genre"), ("messages", "m_ref"), ("conversations", "avatar")] {
         cx.execute_batch(&format!("ALTER TABLE {t} DROP COLUMN {k}")).unwrap();
     }
@@ -217,6 +222,9 @@ fn base_d_une_ancienne_version_completee() {
     drop(cx);
     let b = Base::ouvrir(&p).unwrap();
     assert_eq!(b.messages(&c, 9).unwrap()[0].texte, "avant");
+    // L'historique d'avant partira aussi vers les autres appareils.
+    let n: i64 = b.cx.query_row("SELECT count(*) FROM journal WHERE genre=1 AND conv='a' AND id='1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
     std::fs::remove_dir_all(d).unwrap();
 }
 
