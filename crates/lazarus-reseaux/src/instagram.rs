@@ -267,18 +267,19 @@ impl Api {
         }
     }
 
-    /// Dépose une image, comme le site avant de l'envoyer, et rend son numéro. Personne ne la voit encore.
+    /// Dépose une image ou une vidéo, comme le site avant de l'envoyer, et rend son numéro. Personne ne la voit encore.
     async fn deposer(&mut self, octets: Vec<u8>, genre: Genre) -> Result<String, Panne> {
         let mut r = self.depot(&octets, genre).await;
         if r == Err(Panne::Jetons) {
             self.jetons = Self::page(&self.http, &self.site, &self.acces).await?;
             r = self.depot(&octets, genre).await;
         }
-        self.confirmer("dépôt d'image", r).await
+        self.confirmer("dépôt de fichier", r).await
     }
 
     async fn depot(&self, octets: &[u8], genre: Genre) -> Result<String, Panne> {
         let (ou, nom, mime) = match genre {
+            Genre::Video => ("messenger_video", "video.mp4", "video/mp4"),
             Genre::Gif => ("messenger_gif", "image.gif", "image/gif"),
             _ if octets.starts_with(b"\x89PNG") => ("messenger_image", "image.png", "image/png"),
             _ => ("messenger_image", "image.jpg", "image/jpeg"),
@@ -289,7 +290,7 @@ impl Api {
         let r = self
             .http
             .post(u)
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(if genre == Genre::Video { 900 } else { 120 }))
             .header(header::COOKIE, Self::cookies(&self.acces)?)
             .header(header::ORIGIN, SITE)
             .header(header::REFERER, format!("{SITE}/"))
@@ -298,7 +299,7 @@ impl Api {
             .header("x-entity-length", octets.len())
             .header("offset", "0")
             .header("ig-u-ds-user-id", self.acces.compte())
-            .header("image_type", "FILE_ATTACHMENT")
+            .header(if genre == Genre::Video { "video_type" } else { "image_type" }, "FILE_ATTACHMENT")
             .header("sec-fetch-dest", "empty")
             .header("sec-fetch-mode", "cors")
             .header("sec-fetch-site", "same-site")
@@ -949,9 +950,16 @@ impl Vie {
     async fn envoyer_image(&mut self, conv: String, local: String, m: Media) -> Result<(), Panne> {
         let octets = m.fichier.as_deref().and_then(|f| self.e.medias().lire(f).ok());
         // Une animation WebP passerait pour une vidéo.
-        let Some(octets) = octets.filter(|o| m.genre != Genre::Gif || o.starts_with(b"GIF8")) else {
+        let convient = |o: &Vec<u8>| match m.genre {
+            Genre::Gif => o.starts_with(b"GIF8"),
+            Genre::Video => o.get(4..8) == Some(b"ftyp"),
+            _ => true,
+        };
+        let Some(octets) = octets.filter(convient) else {
             echec(&self.e, conv, local);
-            self.e.emettre(Evenement::Avis("Image non envoyée : Instagram n'accepte que les photos et les vrais GIF.".into()));
+            self.e.emettre(Evenement::Avis(
+                "Fichier non envoyé : Instagram n'accepte que les photos, les vidéos MP4 et les vrais GIF.".into(),
+            ));
             return Ok(());
         };
         if !chiffres(&conv) {
@@ -1251,10 +1259,14 @@ mod tests {
         }
         if let Some((ou, suite)) = adresse[1..].split_once('/').filter(|x| x.0.starts_with("messenger_")) {
             let bas = req.to_lowercase();
-            for h in ["offset: 0", "x-entity-length: 6", "x-entity-type: image/", "ig-u-ds-user-id: 1000", "image_type: file_attachment"] {
+            let (type_mime, genre, fin) = match ou {
+                "messenger_video" => ("x-entity-type: video/mp4", "video_type: file_attachment", "ftypisom"),
+                _ => ("x-entity-type: image/", "image_type: file_attachment", "GIF89a"),
+            };
+            for h in ["offset: 0", "x-entity-length: ", type_mime, "ig-u-ds-user-id: 1000", genre] {
                 assert!(bas.contains(h), "{h}");
             }
-            assert!(suite.contains("fb_dtsg=jeton") && suite.find('?') == Some(36) && req.ends_with("GIF89a"));
+            assert!(suite.contains("fb_dtsg=jeton") && suite.find('?') == Some(36) && req.ends_with(fin));
             e.vues.push(ou.into());
             if e.renvoyees.contains(&"dépôt") {
                 return (412, json!({"debug_info": {"type": "AuthorizationFailedError"}}).to_string());
@@ -1524,6 +1536,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await; // plusieurs relèves : aucun doublon
         hub.relever();
         assert_eq!((miens(&hub).len(), vue("messenger_"), vue("Mutation")), (3, 2, 2));
+        // Une vidéo passe par un autre dépôt, puis s'envoie comme une image.
+        let film = Media { genre: Genre::Video, ..piece(&hub, b"\0\0\0\x08ftypisom").unwrap() };
+        hub.envoyer_media(&c, "", Some(film)).unwrap();
+        attendre(&mut hub, "vidéo déposée", |_, _| vue("messenger_video") == 1 && vue("Mutation") == 3).await;
         std::fs::remove_dir_all(d).unwrap();
     }
 

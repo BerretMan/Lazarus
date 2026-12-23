@@ -2,7 +2,7 @@
 use crate::maj::Maj;
 use crate::ui::galerie::{But, Galerie, Ordre};
 use crate::ui::{comptes, emoji, fil, liste, parametres, theme};
-use crate::{clipboard, insets, notify, sysprefs};
+use crate::{clavier, clipboard, insets, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
 use lazarus_core::base::{Contact, EtatContact};
 use lazarus_core::connecteur::Commande;
@@ -261,7 +261,8 @@ impl App {
             let (o, b) = (self.hub.ouvrir(&c), self.hub.base().brouillon(&c));
             self.signaler(o);
             self.brouillon = self.signaler(b);
-            self.focus_saisie = true;
+            // Sur téléphone, ouvrir une conversation ne doit pas faire surgir le clavier.
+            self.focus_saisie = self.style_mobile != Some(true);
         }
         self.recharger();
     }
@@ -315,7 +316,7 @@ impl App {
         }
     }
 
-    /// Android : le « Coller » du clavier n'atteint pas une `NativeActivity`, d'où cette pastille.
+    /// Android : le menu « Coller » du système n'existe pas ici. Un appui long dans un champ montre cette pastille.
     fn presse_papiers(&mut self, ctx: &egui::Context) {
         if !clipboard::native() {
             return;
@@ -325,13 +326,13 @@ impl App {
         });
         copies.iter().for_each(|t| clipboard::set(t));
         let t = ctx.input(|i| i.time);
-        if ctx.egui_wants_keyboard_input()
+        if clavier::appui_long()
             && let Some(id) = ctx.memory(|m| m.focused())
         {
             self.champ = Some((id, t));
         }
         let Some((id, vu)) = self.champ else { return };
-        if t - vu > 0.8 {
+        if t - vu > 4.0 {
             self.champ = None;
             return;
         }
@@ -346,7 +347,7 @@ impl App {
         if rep.contains_pointer() && ctx.input(|i| i.pointer.any_pressed()) {
             self.a_coller = clipboard::get();
             ctx.memory_mut(|m| m.request_focus(id));
-            self.champ = Some((id, t));
+            self.champ = None;
             ctx.request_repaint();
         }
     }
@@ -504,7 +505,7 @@ impl App {
                         let r = self.hub.base().regler("emojis", &v);
                         self.signaler(r);
                     }
-                    if std::mem::take(&mut self.focus_saisie) && !mobile {
+                    if std::mem::take(&mut self.focus_saisie) {
                         r.request_focus();
                     }
                     if r.lost_focus() {
@@ -648,6 +649,7 @@ impl eframe::App for App {
         if let Some(t) = self.a_coller.take() {
             raw.events.push(egui::Event::Paste(t));
         }
+        clavier::avant(ctx, &mut raw.events);
         if let Some(m) = insets::current_px() {
             if self.marges.0 != m {
                 self.marges = (m, ctx.input(|i| i.time));
@@ -730,5 +732,6 @@ impl eframe::App for App {
         self.galerie.agrandissement(&ctx, mobile);
         self.bandeau(&ctx);
         self.presse_papiers(&ctx);
+        clavier::apres(&ctx);
     }
 }

@@ -715,9 +715,28 @@ impl Galerie {
 
     #[cfg(not(target_os = "android"))]
     pub fn choisir(&self, ctx: &egui::Context, but: But) {
-        self.preparer(ctx, but, || {
-            let d = rfd::FileDialog::new().set_title("Choisir une image");
-            d.add_filter("Images", &["jpg", "jpeg", "png", "webp", "gif"]).pick_file().map(|p| lire_fichier(&p))
+        self.preparer(ctx, but, move || {
+            let d = rfd::FileDialog::new();
+            let images = ["jpg", "jpeg", "png", "webp", "gif"];
+            let d = match but {
+                But::Message => {
+                    d.set_title("Choisir une photo ou une vidéo").add_filter("Photos et vidéos", &[&images[..], &["mp4", "m4v"]].concat())
+                }
+                But::Profil => d.set_title("Choisir une image").add_filter("Images", &images),
+            };
+            d.pick_file().map(|p| lire_fichier(&p))
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn choisir(&self, ctx: &egui::Context, but: But) {
+        self.preparer(ctx, but, move || {
+            crate::fichiers::choisir(but == But::Message).map(|p| {
+                let p = p?;
+                let o = lire_fichier(&p);
+                let _ = std::fs::remove_file(p);
+                o
+            })
         });
     }
 
@@ -755,8 +774,8 @@ fn debut_mp4(p: &std::path::Path) -> bool {
 
 fn lire_fichier(p: &std::path::Path) -> Result<Vec<u8>, String> {
     let lisible = std::fs::metadata(p).map_err(|_| "Fichier illisible.".to_string())?;
-    if !lisible.is_file() || lisible.len() > lazarus_core::medias::MAX as u64 {
-        return Err("Fichier trop gros : 25 Mo au plus.".into());
+    if !lisible.is_file() || lisible.len() > lazarus_core::medias::MAX_ENVOI as u64 {
+        return Err("Fichier trop gros : 100 Mo au plus.".into());
     }
     std::fs::read(p).map_err(|_| "Fichier illisible.".into())
 }

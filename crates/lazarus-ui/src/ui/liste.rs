@@ -50,13 +50,14 @@ pub fn afficher(
     active: Option<&IdConv>,
     g: &mut Galerie,
 ) -> Option<IdConv> {
-    ui.add(
+    let rep = ui.add(
         egui::TextEdit::singleline(&mut f.texte)
             .id(egui::Id::new("recherche"))
             .hint_text("Rechercher")
             .desired_width(f32::INFINITY)
             .margin(vec2(10.0, 8.0)),
     );
+    crate::clavier::suivre(&rep, &f.texte, crate::clavier::Genre::Ligne);
     if reseaux.len() > 1 {
         // À la ligne plutôt qu'en défilement : aucun réseau ne reste caché.
         ui.horizontal_wrapped(|ui| {

@@ -5,7 +5,7 @@ use android_activity::AndroidApp;
 use lazarus_core::base::Base;
 use lazarus_core::hub::Hub;
 use lazarus_core::platform::{self, Dirs};
-use lazarus_ui::{app::App, clipboard, insets, notify, sysprefs, ui::theme};
+use lazarus_ui::{app::App, clavier, clipboard, fichiers, insets, notify, sysprefs, ui::theme};
 use std::sync::Arc;
 
 #[unsafe(no_mangle)]
@@ -32,6 +32,14 @@ fn android_main(app: AndroidApp) {
             clipboard_set(&ecrire, t);
         },
     );
+    let a = app.clone();
+    clavier::set_provider(move |o| {
+        if let Err(e) = saisie::ordonner(&a, o) {
+            log::warn!("clavier : {e}");
+        }
+    });
+    let a = app.clone();
+    fichiers::set_provider(move |videos| saisie::choisir(&a, videos));
     // Notifications : diffusion interne vers `Notif` (récepteur non exporté).
     let a = app.clone();
     notify::set_notifier(move |titre, texte| {
@@ -65,6 +73,7 @@ fn lancer(app: AndroidApp, demo: bool) -> Result<(), Box<dyn std::error::Error>>
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
+            saisie::brancher(ctx.clone());
             let mut hub = Hub::new(base, Arc::new(move || ctx.request_repaint()))?;
             if demo {
                 lazarus_reseaux::demonstration(&mut hub, &handle);
@@ -101,32 +110,20 @@ fn system_prefs(app: &AndroidApp) -> Option<lazarus_ui::sysprefs::Prefs> {
 }
 
 fn system_insets(app: &AndroidApp) -> Option<[f32; 4]> {
-    use jni::objects::JObject;
+    use jni::objects::{JIntArray, JObject};
     use std::mem::ManuallyDrop;
     let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
     vm.attach_current_thread(|env| -> jni::errors::Result<Option<[f32; 4]>> {
         // `activity_as_ptr` est une référence globale : ne pas la libérer en fin de portée.
         let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
-        let window = env.call_method(&*activity, jni::jni_str!("getWindow"), jni::jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
-        let decor = env.call_method(&window, jni::jni_str!("getDecorView"), jni::jni_sig!("()Landroid/view/View;"), &[])?.l()?;
-        let insets =
-            env.call_method(&decor, jni::jni_str!("getRootWindowInsets"), jni::jni_sig!("()Landroid/view/WindowInsets;"), &[])?.l()?;
-        if insets.is_null() {
+        let t = env.call_method(&*activity, jni::jni_str!("marges"), jni::jni_sig!("()[I"), &[])?.l()?;
+        if t.is_null() {
             return Ok(None);
         }
-        let mut v = [0.0f32; 4];
-        for (i, name) in [
-            jni::jni_str!("getSystemWindowInsetTop"),
-            jni::jni_str!("getSystemWindowInsetRight"),
-            jni::jni_str!("getSystemWindowInsetBottom"),
-            jni::jni_str!("getSystemWindowInsetLeft"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            v[i] = env.call_method(&insets, name, jni::jni_sig!("()I"), &[])?.i()? as f32;
-        }
-        Ok(Some(v))
+        let t = env.cast_local::<JIntArray>(t)?;
+        let mut v = [0; 4];
+        t.get_region(env, 0, &mut v)?;
+        Ok(Some(v.map(|x| x as f32)))
     })
     .ok()
     .flatten()
@@ -543,5 +540,132 @@ mod maj {
                 rappel(Suivi::Echec("Impossible d'ouvrir l'installeur Android.".into()));
             }
         }
+    }
+}
+
+/// Échanges avec `Fenetre.java` : champ de texte du clavier, galerie.
+mod saisie {
+    use android_activity::AndroidApp;
+    use eframe::egui;
+    use jni::EnvUnowned;
+    use jni::objects::{JClass, JObject, JString, JValue};
+    use jni::sys::jint;
+    use lazarus_ui::clavier::{self, Ordre, rang, utf16};
+    use std::mem::ManuallyDrop;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
+
+    type Choix = Option<Result<PathBuf, String>>;
+    static CTX: OnceLock<egui::Context> = OnceLock::new();
+    static CHOIX: Mutex<Option<mpsc::Sender<Choix>>> = Mutex::new(None);
+
+    pub fn brancher(ctx: egui::Context) {
+        let _ = CTX.set(ctx);
+    }
+
+    fn redessiner() {
+        if let Some(c) = CTX.get() {
+            c.request_repaint();
+        }
+    }
+
+    fn avec<T>(app: &AndroidApp, f: impl FnOnce(&mut jni::Env, &JObject) -> jni::errors::Result<T>) -> jni::errors::Result<T> {
+        let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
+        vm.attach_current_thread(|env| {
+            // Référence globale détenue par android-activity : ne pas la libérer.
+            let activity = ManuallyDrop::new(unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) });
+            f(env, &activity)
+        })
+    }
+
+    pub fn ordonner(app: &AndroidApp, o: Ordre<'_>) -> jni::errors::Result<()> {
+        avec(app, |env, a| {
+            match o {
+                Ordre::Montrer => env.call_method(a, jni::jni_str!("montrerClavier"), jni::jni_sig!("()V"), &[])?,
+                Ordre::Cacher => env.call_method(a, jni::jni_str!("cacherClavier"), jni::jni_sig!("()V"), &[])?,
+                Ordre::Ecrire { epoque, etat, genre, montrer } => {
+                    let t = JString::from_str(env, &etat.texte)?;
+                    let pos = |n| JValue::Int(utf16(&etat.texte, n) as i32);
+                    env.call_method(
+                        a,
+                        jni::jni_str!("ecrire"),
+                        jni::jni_sig!("(ILjava/lang/String;IIIZ)V"),
+                        &[
+                            JValue::Int(epoque),
+                            JValue::Object(&t),
+                            pos(etat.debut),
+                            pos(etat.fin),
+                            JValue::Int(genre as i32),
+                            JValue::Bool(montrer),
+                        ],
+                    )?
+                }
+            };
+            Ok(())
+        })
+    }
+
+    /// Ouvre la galerie et attend la réponse. Un choix resté ouvert est abandonné.
+    pub fn choisir(app: &AndroidApp, videos: bool) -> Choix {
+        let (tx, rx) = mpsc::channel();
+        *CHOIX.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        let r =
+            avec(app, |env, a| env.call_method(a, jni::jni_str!("choisir"), jni::jni_sig!("(Z)V"), &[JValue::Bool(videos)]).map(|_| ()));
+        if let Err(e) = r {
+            log::warn!("galerie : {e}");
+            return Some(Err("La galerie ne s'ouvre pas.".into()));
+        }
+        rx.recv().ok().flatten()
+    }
+
+    fn texte(env: &mut jni::Env, t: &JString) -> jni::errors::Result<Option<String>> {
+        if t.is_null() { Ok(None) } else { t.try_to_string(env).map(Some) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_fr_lazarus_app_Fenetre_saisi(
+        mut env: EnvUnowned,
+        _: JClass,
+        epoque: jint,
+        t: JString,
+        debut: jint,
+        fin: jint,
+    ) {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            if let Some(t) = texte(env, &t)? {
+                let (a, b) = (rang(&t, debut.max(0) as usize), rang(&t, fin.max(0) as usize));
+                clavier::saisi(epoque, t, a.min(b), a.max(b));
+                redessiner();
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_fr_lazarus_app_Fenetre_valider(_: EnvUnowned, _: JClass) {
+        clavier::valider();
+        redessiner();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_fr_lazarus_app_Fenetre_reveil(_: EnvUnowned, _: JClass) {
+        redessiner();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_fr_lazarus_app_Fenetre_choisi(mut env: EnvUnowned, _: JClass, chemin: JString, erreur: JString) {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let c = match (texte(env, &chemin)?, texte(env, &erreur)?) {
+                (Some(c), _) => Some(Ok(c.into())),
+                (None, Some(e)) => Some(Err(e)),
+                _ => None,
+            };
+            if let Some(tx) = CHOIX.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                let _ = tx.send(c);
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
     }
 }

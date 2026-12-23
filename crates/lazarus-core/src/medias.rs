@@ -3,8 +3,10 @@ use crate::modele::Reseau;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Au-delà, un média n'est ni téléchargé ni envoyé.
+/// Au-delà, un média n'est pas téléchargé, ni accepté par le relais de Lazarus.
 pub const MAX: usize = 25 * 1024 * 1024;
+/// Au-delà, un fichier choisi par l'utilisateur est refusé.
+pub const MAX_ENVOI: usize = 100 * 1024 * 1024;
 
 pub struct Medias {
     dossier: PathBuf,
@@ -22,7 +24,7 @@ impl Medias {
 
     /// Enregistre des octets et renvoie leur nom (`instagram/3f…`), à garder en base.
     pub fn ranger(&self, r: Reseau, octets: &[u8]) -> io::Result<String> {
-        if octets.is_empty() || octets.len() > MAX {
+        if octets.is_empty() || octets.len() > MAX_ENVOI {
             return Err(io::Error::other("média vide ou trop gros"));
         }
         let nom = format!("{}/{}", r.cle(), alea());

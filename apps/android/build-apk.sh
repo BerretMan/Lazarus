@@ -51,7 +51,7 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
   --manifest "$HERE/AndroidManifest.xml" "$OUT/res.zip" --auto-add-overlay --java "$OUT/gen" \
   --version-name "$VERSION" --version-code "$VERSION_CODE" --replace-version
 # Code Java (apps/android/java) → classes.dex, sans Gradle : javac + d8.
-javac -nowarn -Xlint:-options -source 8 -target 8 -encoding UTF-8 -bootclasspath "$ANDROID_HOME/platforms/android-34/android.jar" \
+javac -nowarn -Xlint:-options -source 8 -target 8 -encoding UTF-8 -bootclasspath "$ANDROID_HOME/platforms/android-34/android.jar:$BT/core-lambda-stubs.jar" \
   -d "$OUT/classes" $(find "$HERE/java" "$OUT/gen" -name '*.java')
 "$BT/d8" --min-api 26 --lib "$ANDROID_HOME/platforms/android-34/android.jar" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 (cd "$OUT/dex" && zip -q "$OUT/base.apk" classes.dex)

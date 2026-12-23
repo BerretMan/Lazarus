@@ -3,7 +3,7 @@ use grammers_client::media::{Downloadable, Media as MediaTg};
 use grammers_client::{Client, tl};
 use grammers_mtsender::InvocationError;
 use grammers_session::types::PeerRef;
-use lazarus_core::medias::MAX;
+use lazarus_core::medias::{MAX, MAX_ENVOI};
 use lazarus_core::modele::{Genre, Media};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -327,7 +327,7 @@ async fn relire(c: &Client, pair: PeerRef, id: &str) -> Result<Reference, String
 
 /// Nom et type d'un fichier à envoyer, d'après son contenu : Telegram se fie à l'extension.
 pub fn format(octets: &[u8], genre: Genre) -> Result<(&'static str, &'static str), String> {
-    if octets.is_empty() || octets.len() > MAX {
+    if octets.is_empty() || octets.len() > MAX_ENVOI {
         return Err("Fichier vide ou trop gros.".into());
     }
     match octets {
@@ -593,7 +593,7 @@ pub(super) mod tests {
         assert!(ajouter(&mut o, &[0; 6], 10));
         assert!(!ajouter(&mut o, &[0; 5], 10));
         assert_eq!(o.len(), 6);
-        assert!(format(&vec![0xff; MAX + 1], Genre::Image).is_err());
+        assert!(format(&vec![0xff; MAX_ENVOI + 1], Genre::Image).is_err());
     }
 
     #[test]

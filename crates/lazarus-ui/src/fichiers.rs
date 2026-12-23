@@ -1,0 +1,15 @@
+//! Choix d'une photo ou d'une vidéo dans la galerie du système, fourni par l'hôte (Android). Ailleurs : `rfd`.
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// `videos` : les proposer aussi. Bloque jusqu'à la réponse ; `None` si rien n'est choisi. Le fichier est une copie à effacer.
+type Choisir = Box<dyn Fn(bool) -> Option<Result<PathBuf, String>> + Send + Sync>;
+static HOTE: OnceLock<Choisir> = OnceLock::new();
+
+pub fn set_provider(f: impl Fn(bool) -> Option<Result<PathBuf, String>> + Send + Sync + 'static) {
+    let _ = HOTE.set(Box::new(f));
+}
+
+pub fn choisir(videos: bool) -> Option<Result<PathBuf, String>> {
+    HOTE.get().and_then(|f| f(videos))
+}

@@ -1,8 +1,8 @@
 //! Fil d'une conversation et saisie.
-#[cfg(not(target_os = "android"))]
 use super::galerie::But;
 use super::galerie::Galerie;
 use super::{couleur, emoji, icone, liste, theme, tronque};
+use crate::clavier;
 use eframe::egui::{self, Key, Modifiers, RichText};
 use lazarus_core::base::Contact;
 use lazarus_core::liens::{self, Apercu};
@@ -153,7 +153,8 @@ fn comptes(ui: &mut egui::Ui, p: &Personne, tous: &[Personne], recherche: &mut S
     );
     ui.add_space(4.0);
     let champ = egui::TextEdit::singleline(recherche).id(egui::Id::new("recherche-compte")).hint_text("Chercher un nom");
-    ui.add(champ.desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)));
+    let rep = ui.add(champ.desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)));
+    clavier::suivre(&rep, recherche, clavier::Genre::Ligne);
     ui.add_space(6.0);
     let t = recherche.trim().to_lowercase();
     let garde = |x: &&Personne| {
@@ -280,14 +281,20 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
     let indice = match (modifie, piece) {
         (true, _) => "Nouveau texte".to_string(),
         (_, Some(_)) => "Ajouter une légende".to_string(),
+        // Sur téléphone, la place manque : le réseau est déjà écrit en haut.
+        _ if mobile => "Message".to_string(),
         _ => format!("Message via {}", reseau.nom()),
     };
     if let Some(k) = piece {
         ui.horizontal(|ui| {
             g.miniature(ui, k);
             ui.label(
-                RichText::new(format!("{} prête à partir", if k.genre == Genre::Gif { "Animation" } else { "Photo" }))
-                    .color(theme::MUTED()),
+                RichText::new(match k.genre {
+                    Genre::Gif => "Animation prête à partir",
+                    Genre::Video => "Vidéo prête à partir",
+                    _ => "Photo prête à partir",
+                })
+                .color(theme::MUTED()),
             );
             a.retirer |= ui.button("Retirer").clicked();
         });
@@ -296,9 +303,8 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
     let r = ui.horizontal(|ui| {
         // Place réservée d'abord, bouton posé ensuite : il s'aligne sur la saisie, dont la hauteur varie.
         let cote = if mobile { 44.0 } else { 40.0 };
-        #[cfg(not(target_os = "android"))]
         let gauche = ui.cursor().left();
-        if cfg!(not(target_os = "android")) && images {
+        if images {
             ui.add_space(cote + 4.0);
         }
         let l = (ui.available_width() - 104.0 - emoji::cote_bouton(mobile) - 8.0).max(80.0);
@@ -312,7 +318,6 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
                 })
             })
             .inner;
-        #[cfg(not(target_os = "android"))]
         if images {
             let place = egui::Rect::from_center_size(egui::pos2(gauche + cote / 2.0, rep.rect.center().y), egui::Vec2::splat(cote));
             if joindre(ui, place) {
@@ -333,11 +338,10 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
     r.inner
 }
 
-/// Bouton « Joindre une image » : un cadre avec sa montagne et son soleil.
-#[cfg(not(target_os = "android"))]
+/// Bouton « Joindre une photo ou une vidéo » : un cadre avec sa montagne et son soleil.
 fn joindre(ui: &mut egui::Ui, r: egui::Rect) -> bool {
     let rep = ui.interact(r, egui::Id::new("joindre"), egui::Sense::click());
-    rep.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Joindre une image"));
+    rep.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Joindre une photo ou une vidéo"));
     let (p, c) = (ui.painter(), r.center());
     if rep.hovered() || rep.has_focus() {
         p.rect_filled(r, theme::RADIUS, theme::CARD_HOVER());
@@ -347,7 +351,7 @@ fn joindre(ui: &mut egui::Ui, r: egui::Rect) -> bool {
     p.circle_filled(c + egui::vec2(-4.5, -3.0), 1.9, theme::ACCENT());
     let v = |x: f32, y: f32| c + egui::vec2(x, y);
     p.add(egui::Shape::line(vec![v(-9.5, 6.0), v(-3.5, 1.0), v(-0.5, 3.5), v(4.5, -2.0), v(9.5, 3.5)], s));
-    rep.on_hover_text("Joindre une image").clicked()
+    rep.on_hover_text("Joindre une photo ou une vidéo").clicked()
 }
 
 /// Ce que toutes les bulles d'un fil ont en commun.

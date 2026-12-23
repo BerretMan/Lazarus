@@ -6,6 +6,7 @@ mod selecteur;
 
 pub use selecteur::{a_garder, bouton, charger, choisir, cote_bouton, fermer, panneau};
 
+use crate::clavier;
 use eframe::egui::text::{CCursor, CCursorRange, CharIndex, LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{self, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Galley, Key, Painter, Pos2, Rect, vec2};
@@ -383,6 +384,7 @@ pub fn champ(ui: &mut egui::Ui, t: &mut String, regler: impl FnOnce(egui::TextEd
             s.state.store(ui.ctx(), id_champ());
         }
     }
+    clavier::suivre(&s.response.response, t, clavier::Genre::Message);
     s.response.response
 }
 

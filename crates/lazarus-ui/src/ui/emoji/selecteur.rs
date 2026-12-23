@@ -300,6 +300,7 @@ fn contenu(ui: &mut Ui, e: &mut Etat, brouillon: &mut String, haut: f32) {
             let marge = vec2(10.0, if e.mobile { 12.0 } else { 9.0 });
             let t = egui::TextEdit::singleline(&mut e.recherche).id(id_recherche()).hint_text("Rechercher un emoji").margin(marge);
             let rep = ui.add_sized([l - h - 8.0, h], t);
+            crate::clavier::suivre(&rep, &e.recherche, crate::clavier::Genre::Ligne);
             rep.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, "Rechercher un emoji"));
             let (r, _) = ui.allocate_exact_size(vec2(h, h), Sense::hover());
             let main = CATALOGUE.par_suite["👋"];

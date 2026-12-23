@@ -254,12 +254,50 @@ pub struct Piece {
     pub hauteur: u32,
 }
 
+/// Une vidéo part telle quelle, sans ce que l'appareil y a noté (position GPS, modèle).
+fn film(o: &[u8]) -> Res<Piece> {
+    let illisible = "Vidéo illisible. Choisissez un fichier MP4.";
+    let m = re_mp4::Mp4::read_bytes(o).map_err(|_| illisible)?;
+    let t = m.tracks().values().find(|t| t.width > 0 && t.height > 0).ok_or(illisible)?;
+    let couchee = t.trak(&m).tkhd.matrix.a == 0;
+    let (l, h) = (u32::from(t.width), u32::from(t.height));
+    let (largeur, hauteur) = if couchee { (h, l) } else { (l, h) };
+    let mut octets = o.to_vec();
+    anonymiser(&mut octets, 0);
+    Ok(Piece { octets, genre: Genre::Video, largeur, hauteur })
+}
+
+/// Rend illisibles les boîtes de notes d'un MP4. Leur place reste prise : les images du film ne bougent pas.
+fn anonymiser(mut o: &mut [u8], profondeur: u8) {
+    while o.len() >= 8 {
+        let taille = u32::from_be_bytes([o[0], o[1], o[2], o[3]]) as usize;
+        let (tete, taille) = match taille {
+            0 => (8, o.len()),
+            1 if o.len() >= 16 => (16, u64::from_be_bytes(std::array::from_fn(|i| o[8 + i])) as usize),
+            n => (8, n),
+        };
+        if taille < tete || taille > o.len() {
+            return;
+        }
+        let (boite, suite) = o.split_at_mut(taille);
+        match &boite[4..8] {
+            b"udta" | b"meta" => {
+                boite[4..8].copy_from_slice(b"free");
+                boite[tete..].fill(0);
+            }
+            b"moov" | b"trak" if profondeur < 4 => anonymiser(&mut boite[tete..], profondeur + 1),
+            _ => {}
+        }
+        o = suite;
+    }
+}
+
 /// Prépare un fichier choisi par l'utilisateur. Une photo est réencodée : ni position GPS ni modèle d'appareil ne partent.
 /// `carre` : recadre au centre à cette taille (photo de profil).
 pub fn preparer(o: &[u8], carre: Option<u32>) -> Res<Piece> {
-    let illisible = |_| "Format non pris en charge. Choisissez une image JPEG, PNG, WebP ou GIF.".to_string();
+    let illisible = |_| "Format non pris en charge. Choisissez une image JPEG, PNG, WebP ou GIF, ou une vidéo MP4.".to_string();
     if est_mp4(o) {
-        return Err("L'envoi de vidéos n'est pas encore possible.".into());
+        return if carre.is_some() { Err("Choisissez une image, pas une vidéo.".into()) } else { film(o) };
     }
     if carre.is_none()
         && let Some(v) = animation(o, COTE_ANIMATION).map_err(illisible)?
@@ -350,6 +388,13 @@ mod tests {
         assert_eq!((p.largeur, p.hauteur), (256, 256));
         let p = preparer(GIF, None).unwrap();
         assert_eq!((p.genre, p.octets.as_slice()), (Genre::Gif, GIF));
-        assert!(preparer(MP4, None).is_err());
+        // Position GPS notée dans la vidéo : effacée, sans déplacer les images du film.
+        assert!(preparer(MP4, Some(256)).is_err());
+        let porte = |o: &[u8], t: &[u8]| o.windows(t.len()).any(|w| w == t);
+        assert!(porte(MP4, b"udta") && porte(MP4, b"Lavf"));
+        let p = preparer(MP4, None).unwrap();
+        assert_eq!((p.genre, p.largeur, p.hauteur, p.octets.len()), (Genre::Video, 160, 120, MP4.len()));
+        assert!(!porte(&p.octets, b"udta") && !porte(&p.octets, b"Lavf"));
+        assert_eq!(decoder(&p.octets, 1024, true).unwrap().images.len(), 8);
     }
 }

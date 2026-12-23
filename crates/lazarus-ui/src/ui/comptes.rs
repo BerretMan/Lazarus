@@ -1,9 +1,9 @@
 //! Comptes reliés : connexion, QR, codes, déconnexion.
-#[cfg(not(target_os = "android"))]
 use super::galerie::But;
 use super::galerie::Galerie;
 use super::theme::{self, Role};
 use super::{icone, qr};
+use crate::clavier;
 use eframe::egui::{self, Margin, RichText};
 use lazarus_core::connecteur::{Commande, EtatConnexion};
 use lazarus_core::hub::Hub;
@@ -107,6 +107,7 @@ impl Comptes {
                 note(ui, &d.aide);
                 let s = self.saisies.entry(r).or_default();
                 let rep = ui.add(egui::TextEdit::singleline(s).password(d.secret).desired_width(320.0).margin(egui::vec2(10.0, 8.0)));
+                clavier::suivre(&rep, s, if d.secret { clavier::Genre::Secret } else { clavier::Genre::Ligne });
                 // Une nouvelle question prend le clavier, une seule fois.
                 if self.question.as_ref() != Some(&(r, d.titre.clone())) {
                     self.question = Some((r, d.titre.clone()));
@@ -203,12 +204,9 @@ fn ma_photo(ui: &mut egui::Ui, photo: Option<&str>, g: &mut Galerie) -> bool {
             if let Some(f) = photo {
                 g.rond(ui, f, 56.0);
             }
-            #[cfg(not(target_os = "android"))]
-            {
-                let t = if photo.is_some() { "Changer ma photo" } else { "Ajouter ma photo" };
-                if theme::bouton(ui, t, Role::Normal, theme::ACCENT(), false) {
-                    g.choisir(ui.ctx(), But::Profil);
-                }
+            let t = if photo.is_some() { "Changer ma photo" } else { "Ajouter ma photo" };
+            if theme::bouton(ui, t, Role::Normal, theme::ACCENT(), false) {
+                g.choisir(ui.ctx(), But::Profil);
             }
             retirer = photo.is_some() && theme::bouton(ui, "Retirer", Role::Normal, theme::ACCENT(), false);
         });
@@ -237,6 +235,7 @@ impl Comptes {
                         .desired_width(320.0)
                         .margin(egui::vec2(10.0, 8.0)),
                 );
+                clavier::suivre(&rep, &self.numero, clavier::Genre::Numero);
                 if rep.changed() {
                     self.refus = "";
                 }
@@ -279,9 +278,10 @@ impl Comptes {
         ui.add_space(12.0);
         ui.label(RichText::new("Son ticket").font(theme::bold(15.0)));
         note(ui, "Collez ici le ticket que la personne vous a donné.");
-        ui.add(
+        let rep = ui.add(
             egui::TextEdit::singleline(&mut self.ticket_recu).hint_text("lazarus1:…").desired_width(320.0).margin(egui::vec2(10.0, 8.0)),
         );
+        clavier::suivre(&rep, &self.ticket_recu, clavier::Genre::Ligne);
         // Vérifié pendant la saisie : le bouton ne s'active que sur un ticket plausible.
         let ok = self.ticket_recu.trim().starts_with("lazarus1:");
         if !ok && !self.ticket_recu.trim().is_empty() {
