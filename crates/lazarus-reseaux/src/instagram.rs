@@ -227,8 +227,13 @@ impl Instagram {
             let programme = navigateur::trouver();
             #[cfg(target_os = "android")]
             let programme: Option<PathBuf> = None;
-            let d =
-                Demande { titre: "Cookie de session".into(), aide: COLLER.into(), secret: true, navigateur: programme.is_some(), souci };
+            let d = Demande {
+                titre: "Connexion à Instagram".into(),
+                aide: COLLER.into(),
+                secret: true,
+                navigateur: programme.is_some(),
+                souci,
+            };
             let acces = match (questionner(ordres, e, d).await, programme) {
                 (None, _) => return Ok(Err(Fin::Deconnecte)),
                 (Some(Reponse::Texte(t)), _) => {
