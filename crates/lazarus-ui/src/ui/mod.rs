@@ -5,6 +5,7 @@ pub mod galerie;
 pub mod icone;
 pub mod liste;
 pub mod motion;
+pub mod parametres;
 pub mod qr;
 pub mod theme;
 

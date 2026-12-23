@@ -1,7 +1,7 @@
-//! Téléchargement d'images depuis les serveurs de médias : jamais le cookie, jamais un autre hôte, jamais trop gros.
-use super::NAVIGATEUR;
+//! Téléchargement d'images et de vidéos depuis les serveurs de médias : jamais le cookie, jamais un autre hôte, jamais trop gros.
+use crate::web::NAVIGATEUR;
 use lazarus_core::medias::MAX;
-use reqwest::{Url, redirect};
+use reqwest::{Url, header, redirect};
 use std::time::Duration;
 
 const HOTES: [&str; 3] = ["cdninstagram.com", "fbcdn.net", "giphy.com"];
@@ -33,7 +33,7 @@ impl Telechargeur {
     pub fn new(permis: fn(&Url) -> bool) -> Result<Self, String> {
         let http = lazarus_core::net::client_builder()
             .user_agent(NAVIGATEUR)
-            // Refusées : elles pourraient mener à un hôte interdit, et ces serveurs n'en ont pas besoin.
+            // Suivies à la main, et seulement pour les vidéos : elles pourraient mener à un hôte interdit.
             .redirect(redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(90))
@@ -44,8 +44,26 @@ impl Telechargeur {
 
     /// Les erreurs ne disent rien de l'adresse, pour qu'elle ne finisse pas dans un journal.
     pub async fn lire(&self, adresse: &str) -> Result<Vec<u8>, Rate> {
-        let u = Url::parse(adresse).ok().filter(self.permis).ok_or(Rate::Autre)?;
-        let mut r = self.http.get(u).send().await.map_err(|_| Rate::Autre)?;
+        self.octets(adresse, 0).await.and_then(|b| if est_image(&b) { Ok(b) } else { Err(Rate::Autre) })
+    }
+
+    /// Les serveurs renvoient une vidéo vers un autre des leurs.
+    pub async fn film(&self, adresse: &str) -> Result<Vec<u8>, Rate> {
+        self.octets(adresse, 3).await.and_then(|b| if b.get(4..8) == Some(b"ftyp") { Ok(b) } else { Err(Rate::Autre) })
+    }
+
+    async fn octets(&self, adresse: &str, redirections: u8) -> Result<Vec<u8>, Rate> {
+        let mut u = Url::parse(adresse).ok().filter(self.permis).ok_or(Rate::Autre)?;
+        let mut restantes = redirections;
+        let mut r = loop {
+            let r = self.http.get(u.clone()).send().await.map_err(|_| Rate::Autre)?;
+            if !r.status().is_redirection() {
+                break r;
+            }
+            restantes = restantes.checked_sub(1).ok_or(Rate::Autre)?;
+            let ou = r.headers().get(header::LOCATION).and_then(|l| l.to_str().ok()).ok_or(Rate::Autre)?;
+            u = u.join(ou).ok().filter(self.permis).ok_or(Rate::Autre)?;
+        };
         match r.status().as_u16() {
             200 => {}
             403 | 404 | 410 => return Err(Rate::Expiree),
@@ -62,12 +80,12 @@ impl Telechargeur {
             }
             b.extend_from_slice(&c);
         }
-        if est_image(&b) { Ok(b) } else { Err(Rate::Autre) }
+        Ok(b)
     }
 }
 
 /// JPEG, PNG, GIF ou WebP : rien d'autre n'atteint le disque.
-fn est_image(b: &[u8]) -> bool {
+pub fn est_image(b: &[u8]) -> bool {
     b.starts_with(b"\xff\xd8\xff")
         || b.starts_with(b"\x89PNG\r\n")
         || b.starts_with(b"GIF8")
@@ -126,6 +144,9 @@ mod tests {
                 let gros = format!("GIF8{}", "x".repeat(2000));
                 let rep = match req.split(' ').nth(1).unwrap() {
                     "/ok" => "HTTP/1.1 200 X\r\ncontent-length: 6\r\n\r\nGIF89a".into(),
+                    "/film" => format!("HTTP/1.1 302 X\r\nlocation: {ici}/vrai\r\ncontent-length: 0\r\n\r\n"),
+                    "/vrai" => "HTTP/1.1 200 X\r\ncontent-length: 8\r\n\r\n\0\0\0\x18ftyp".into(),
+                    "/pirate" => "HTTP/1.1 302 X\r\nlocation: http://localhost/x\r\ncontent-length: 0\r\n\r\n".into(),
                     "/html" => "HTTP/1.1 200 X\r\ncontent-length: 6\r\n\r\n<html>".into(),
                     "/annonce" => format!("HTTP/1.1 200 X\r\ncontent-length: 2004\r\n\r\n{gros}"),
                     // Sans taille annoncée : seule la lecture peut s'en apercevoir.
@@ -152,6 +173,11 @@ mod tests {
         }
         let n = vues.lock().unwrap().len();
         assert_eq!(n, 6, "redirection suivie");
+        assert!(t.film(&format!("{site}/film")).await.is_ok());
+        for p in ["pirate", "ok"] {
+            assert_eq!(t.film(&format!("{site}/{p}")).await, Err(Rate::Autre), "{p}");
+        }
+        let n = vues.lock().unwrap().len();
         // Avec la règle de production, le serveur local n'est même pas contacté.
         assert_eq!(Telechargeur::new(permis).unwrap().lire(&format!("{site}/ok")).await, Err(Rate::Autre));
         assert_eq!(vues.lock().unwrap().len(), n);

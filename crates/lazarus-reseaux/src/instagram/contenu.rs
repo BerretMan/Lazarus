@@ -1,6 +1,8 @@
 //! Traduit un message d'Instagram en texte et média. Tout vient du réseau : un champ absent ou bizarre donne l'étiquette.
 use super::texte;
+use lazarus_core::liens;
 use lazarus_core::modele::{Genre, Media};
+use reqwest::Url;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -41,10 +43,44 @@ fn vignette(m: &Value) -> Option<Media> {
     image(m, Genre::Image).or_else(|| image(&m["carousel_media"][0], Genre::Image))
 }
 
+/// Où trouver une vidéo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Film {
+    Adresse(String),
+    /// Code d'une publication, dont la page donne l'adresse.
+    Publication(String),
+}
+
+/// La référence d'une vidéo dit d'abord où est son image fixe, puis où est la vidéo.
+const SEPARE: char = '\n';
+const CODE: &str = "code:";
+
+pub fn fixe(reference: &str) -> &str {
+    reference.split(SEPARE).next().unwrap_or_default()
+}
+
+pub fn film(reference: &str) -> Option<Film> {
+    let f = reference.split_once(SEPARE)?.1;
+    Some(f.strip_prefix(CODE).map_or_else(|| Film::Adresse(f.into()), |c| Film::Publication(c.into())))
+}
+
+/// Fait d'une image fixe une vidéo à lire.
+fn avec_film(m: Media, f: Option<Film>) -> Media {
+    let suite = match f {
+        Some(Film::Adresse(a)) => a,
+        Some(Film::Publication(c)) => format!("{CODE}{c}"),
+        None => return m,
+    };
+    Media { genre: Genre::Video, reference: format!("{}{SEPARE}{suite}", fixe(&m.reference)), ..m }
+}
+
+fn versions(m: &Value) -> Option<Film> {
+    crate::web::video(&m["video_versions"]).map(Film::Adresse)
+}
+
 fn photo_ou_video(m: &Value) -> Option<Media> {
     let video = texte(&m["media_type"]) == "2" || m["video_versions"].as_array().is_some_and(|v| !v.is_empty());
-    // Pour une vidéo, la référence est celle de son image fixe : Lazarus ne lit pas les vidéos.
-    image(m, if video { Genre::Video } else { Genre::Image })
+    Some(avec_film(image(m, if video { Genre::Video } else { Genre::Image })?, versions(m)))
 }
 
 /// Une photo éphémère gardée sur le disque serait visible sans limite. Seules celles que l'expéditeur a laissées
@@ -70,11 +106,17 @@ fn partage(i: &Value, genre: &str) -> Option<(&'static str, Option<Media>, Strin
         _ => return None,
     };
     if !genre.contains("xma") {
-        return Some((nom, vignette(m), net(&m["user"]["username"]), net(&m["caption"]["text"])));
+        let code = || liens::instagram(&Url::parse(&format!("https://www.instagram.com/reel/{}/", net(&m["code"]))).ok()?);
+        let f = versions(m).or_else(|| (genre == "clip").then(code)?.map(|c| Film::Publication(c.0)));
+        let v = vignette(m).map(|v| avec_film(v, f));
+        return Some((nom, v, net(&m["user"]["username"]), net(&m["caption"]["text"])));
     }
     let p = &m["preview_url_info"];
     let v = media(Genre::Image, &p["url"], &p["width"], &p["height"])
         .or_else(|| media(Genre::Image, &m["preview_url"], &m["preview_width"], &m["preview_height"]));
+    // Une publication « /p/ » peut n'être qu'une photo : seul un reel est une vidéo à coup sûr.
+    let reel = Url::parse(&net(&m["target_url"])).ok().and_then(|u| liens::instagram(&u)).filter(|x| x.1);
+    let v = v.map(|v| avec_film(v, reel.map(|x| Film::Publication(x.0))));
     let legende = [&m["caption_body_text"], &m["title_text"]].map(net).into_iter().find(|t| !t.is_empty());
     Some((nom, v, net(&m["header_title_text"]), legende.unwrap_or_default()))
 }
@@ -126,6 +168,8 @@ pub fn contenu(i: &Value) -> Option<(String, Option<Media>)> {
     Some((if mot.is_empty() { etiquette.into() } else { format!("{etiquette} {mot}") }, None))
 }
 
+pub const COEUR: &str = "❤\u{fe0f}";
+
 /// Totaux par emoji : (emoji, nombre, la mienne en est). Une personne n'a qu'une réaction par message.
 pub fn reactions(i: &Value, moi: &str) -> Vec<(String, u32, bool)> {
     let mut gens = HashSet::new();
@@ -135,6 +179,8 @@ pub fn reactions(i: &Value, moi: &str) -> Vec<(String, u32, bool)> {
         for r in i["reactions"][liste].as_array().into_iter().flatten() {
             let qui = texte(&r["sender_id"]);
             let emoji = Some(net(&r["emoji"])).filter(|e| !e.is_empty()).unwrap_or(defaut.into());
+            // Instagram écrit le cœur sans sélecteur de variante ; partout ailleurs dans Lazarus, il est complet.
+            let emoji = if emoji == "❤" { COEUR.into() } else { emoji };
             let sur = !emoji.is_empty() && emoji.len() <= 64 && !emoji.chars().any(char::is_control);
             if sur && !qui.is_empty() && gens.insert(qui.clone()) {
                 let e = l.entry(emoji).or_default();
@@ -183,7 +229,11 @@ mod tests {
         assert_eq!((t.as_str(), m.genre, m.largeur, m.hauteur), ("", Genre::Image, 1080, 1440));
         assert_eq!(m.reference, "https://a.fbcdn.net/bonne");
         let v = c(json!({"item_type": "media", "media": {"media_type": 2, "image_versions2": versions()}})).1.unwrap();
-        assert_eq!((v.genre, v.reference), (Genre::Video, m.reference));
+        assert_eq!((v.genre, fixe(&v.reference), film(&v.reference)), (Genre::Video, m.reference.as_str(), None));
+        let v = json!({"media_type": 2, "image_versions2": versions(), "video_versions": [{"url": "https://a.fbcdn.net/v.mp4"}]});
+        let v = c(json!({"item_type": "media", "media": v})).1.unwrap();
+        assert_eq!((fixe(&v.reference), v.genre), (m.reference.as_str(), Genre::Video));
+        assert_eq!(film(&v.reference), Some(Film::Adresse("https://a.fbcdn.net/v.mp4".into())));
         let g = json!({"item_type": "animated_media", "animated_media": {"images": {"fixed_height":
             {"url": "https://media1.giphy.com/a.gif", "webp": "https://media1.giphy.com/a.webp", "width": "356", "height": "200"}}}});
         let g = c(g).1.unwrap();
@@ -207,9 +257,12 @@ mod tests {
             json!({"user": {"username": "zoe"}, "caption": {"text": "à la mer"}, "carousel_media": [{"image_versions2": versions()}]});
         let (t, m) = c(json!({"item_type": "media_share", "media_share": post}));
         assert_eq!((t.as_str(), m.unwrap().genre), ("Publication de zoe\nà la mer", Genre::Image));
-        let x = json!([{"preview_url_info": {"url": "https://a.cdninstagram.com/x", "width": 640, "height": 1136}, "header_title_text": "zoe"}]);
+        let x = json!([{"preview_url_info": {"url": "https://a.cdninstagram.com/x", "width": 640, "height": 1136}, "header_title_text": "zoe",
+            "target_url": "https://www.instagram.com/reel/CDUMkliABpa/?id=1"}]);
         let (t, m) = c(json!({"item_type": "xma_clip", "xma_clip": x}));
-        assert_eq!((t.as_str(), m.unwrap().hauteur), ("Reel de zoe", 1136));
+        let m = m.unwrap();
+        assert_eq!((t.as_str(), m.hauteur, m.genre), ("Reel de zoe", 1136, Genre::Video));
+        assert_eq!(film(&m.reference), Some(Film::Publication("CDUMkliABpa".into())));
         let story = json!({"item_type": "reel_share", "reel_share": {"text": "joli", "media": {"id": "1", "image_versions2": versions()}}});
         assert_eq!(c(story).0, "Story\njoli");
     }
@@ -218,7 +271,7 @@ mod tests {
     fn reactions_comptees_une_fois_par_personne() {
         let r = json!({"reactions": {"likes": [{"sender_id": 1}, {"sender_id": 3}],
             "emojis": [{"sender_id": 1, "emoji": "❤"}, {"sender_id": "2", "emoji": "😂"}, {"sender_id": 4, "emoji": "a\nb"}, {"emoji": "😂"}]}});
-        assert_eq!(reactions(&r, "2"), [("❤".to_string(), 2, false), ("😂".to_string(), 1, true)]);
+        assert_eq!(reactions(&r, "2"), [(COEUR.to_string(), 2, false), ("😂".to_string(), 1, true)]);
         assert!(reactions(&json!({"reactions": null}), "2").is_empty());
     }
 }

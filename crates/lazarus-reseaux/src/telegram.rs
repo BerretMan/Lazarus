@@ -497,13 +497,15 @@ impl Vie {
                             let _ = envoyer.send(Envoi { conv, local, pair, texte, media, filet });
                         }
                     }
-                    Some(Commande::ChargerMedia { conv, id, media }) => {
+                    Some(c @ (Commande::ChargerMedia { .. } | Commande::ChargerFilm { .. })) => {
+                        let film = matches!(c, Commande::ChargerFilm { .. });
+                        let (Commande::ChargerMedia { conv, id, media } | Commande::ChargerFilm { conv, id, media }) = c else { continue };
                         let filet = Filet::new(&self.e, Evenement::MediaEchec { conv: conv.clone(), id: id.clone() });
                         let pair = self.pair(&conv).await;
                         let (c, e, places) = (self.client.clone(), self.e.clone(), places.clone());
                         taches.spawn(async move {
                             let Ok(_place) = places.acquire().await else { return };
-                            match medias::telecharger(&c, pair, &id, &media.reference).await {
+                            match medias::telecharger(&c, pair, &id, &media.reference, film).await {
                                 Ok(o) => {
                                     filet.fini();
                                     e.media_pret(conv, id, &o);

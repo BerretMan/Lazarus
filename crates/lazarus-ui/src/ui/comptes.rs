@@ -1,5 +1,7 @@
 //! Comptes reliés : connexion, QR, codes, déconnexion.
-use super::galerie::{But, Galerie};
+#[cfg(not(target_os = "android"))]
+use super::galerie::But;
+use super::galerie::Galerie;
 use super::theme::{self, Role};
 use super::{icone, qr};
 use eframe::egui::{self, Margin, RichText};
@@ -17,6 +19,11 @@ pub struct Comptes {
     /// Dernière question affichée.
     question: Option<(Reseau, String)>,
     ticket_recu: String,
+    /// Numéro de la personne à inviter, et pourquoi il a été refusé.
+    numero: String,
+    refus: &'static str,
+    /// Mon nom et mon numéro, d'après WhatsApp.
+    identite: Option<(String, String)>,
     photo: Option<String>,
     /// Moment de la dernière copie, pour le confirmer sur le bouton.
     copie: Option<f64>,
@@ -28,6 +35,7 @@ pub enum Action {
     Commander(Reseau, Commande),
     Deconnecter(Reseau),
     RetirerPhoto,
+    Inviter(String),
 }
 
 fn risque(r: Reseau) -> Option<&'static str> {
@@ -44,6 +52,7 @@ impl Comptes {
     pub fn afficher(&mut self, ui: &mut egui::Ui, hub: &Hub, g: &mut Galerie) -> Option<Action> {
         let mut action = None;
         self.photo = hub.base().reglage(MA_PHOTO).ok().flatten().filter(|f| !f.is_empty());
+        self.identite = hub.identite().map(|(n, t)| (n.to_string(), t.to_string()));
         for r in hub.reseaux() {
             theme::card(ui, Margin::same(16), |ui| {
                 ui.set_width(ui.available_width());
@@ -65,6 +74,7 @@ impl Comptes {
             ui.label(RichText::new(r.nom()).font(theme::bold(17.0)).color(if r.chiffre() { theme::SCEAU() } else { theme::TEXT() }));
         });
         match &etat {
+            EtatConnexion::Absent if r.chiffre() => note(ui, "Messages chiffrés de bout en bout. Il suffit d'un nom."),
             EtatConnexion::Absent => note(ui, "Aucun compte relié."),
             EtatConnexion::EnCours => {
                 ui.horizontal(|ui| {
@@ -100,6 +110,10 @@ impl Comptes {
                 // Une nouvelle question prend le clavier, une seule fois.
                 if self.question.as_ref() != Some(&(r, d.titre.clone())) {
                     self.question = Some((r, d.titre.clone()));
+                    // Lazarus ne demande qu'un nom : celui de WhatsApp convient, reste à valider.
+                    if let Some((nom, _)) = self.identite.as_ref().filter(|_| r.chiffre() && s.is_empty() && d.titre == "Votre nom") {
+                        s.clone_from(nom);
+                    }
                     if !d.navigateur {
                         rep.request_focus();
                     }
@@ -154,7 +168,9 @@ impl Comptes {
                 .inner;
         }
         ui.horizontal(|ui| {
-            if matches!(etat, EtatConnexion::Absent | EtatConnexion::Erreur(_)) && theme::bouton(ui, "Relier", Role::Normal, k, false) {
+            if matches!(etat, EtatConnexion::Absent | EtatConnexion::Erreur(_))
+                && theme::bouton(ui, if r.chiffre() { "Créer mon compte" } else { "Relier" }, Role::Normal, k, false)
+            {
                 if risque(r).is_none() {
                     return Some(Action::Commander(r, Commande::Connecter));
                 }
@@ -203,13 +219,53 @@ fn ma_photo(ui: &mut egui::Ui, photo: Option<&str>, g: &mut Galerie) -> bool {
 }
 
 impl Comptes {
-    /// Échange de tickets : le mien à montrer, celui de l'autre à coller.
+    /// Ajouter quelqu'un : par son numéro, ou en échangeant des tickets.
     fn contacts(&mut self, ui: &mut egui::Ui, ticket: &str, g: &mut Galerie) -> Option<Action> {
         if ma_photo(ui, self.photo.as_deref(), g) {
             return Some(Action::RetirerPhoto);
         }
         let k = theme::ACCENT();
         ui.add_space(8.0);
+        ui.label(RichText::new("Ajouter un contact").font(theme::bold(15.0)));
+        match &self.identite {
+            None => note(ui, "Reliez WhatsApp ci-dessous : votre numéro sera reconnu, et vous pourrez ajouter quelqu'un avec le sien."),
+            Some((_, mien)) => {
+                note(ui, &format!("Votre numéro, repris de WhatsApp : +{mien}"));
+                let rep = ui.add(
+                    egui::TextEdit::singleline(&mut self.numero)
+                        .hint_text("Numéro de téléphone")
+                        .desired_width(320.0)
+                        .margin(egui::vec2(10.0, 8.0)),
+                );
+                if rep.changed() {
+                    self.refus = "";
+                }
+                let entree = rep.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                note(ui, "La personne recevra une invitation dans WhatsApp. Elle s'ajoute ici dès qu'elle accepte depuis son Lazarus.");
+                if !self.refus.is_empty() {
+                    ui.label(RichText::new(self.refus).color(theme::WARN()));
+                }
+                let ok = !self.numero.trim().is_empty();
+                if (theme::bouton_ex(ui, "Inviter", Role::Primary, k, false, ok) || entree) && ok {
+                    return Some(Action::Inviter(self.numero.trim().to_string()));
+                }
+            }
+        }
+        ui.add_space(12.0);
+        let titre = RichText::new("Sans WhatsApp : échanger un ticket").font(theme::regular(14.0));
+        egui::CollapsingHeader::new(titre).show(ui, |ui| self.tickets(ui, ticket)).body_returned.flatten()
+    }
+
+    /// Réponse à `Action::Inviter`.
+    pub fn invite(&mut self, r: Result<(), &'static str>) {
+        match r {
+            Ok(()) => self.numero.clear(),
+            Err(t) => self.refus = t,
+        }
+    }
+
+    fn tickets(&mut self, ui: &mut egui::Ui, ticket: &str) -> Option<Action> {
+        let k = theme::ACCENT();
         ui.label(RichText::new("Mon ticket").font(theme::bold(15.0)));
         note(ui, "Qui le possède peut vous écrire. Montrez-le, ou envoyez-le à la personne par un moyen sûr.");
         qr::dessiner(ui, ticket, ui.available_width().min(240.0));
@@ -221,7 +277,7 @@ impl Comptes {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
         }
         ui.add_space(12.0);
-        ui.label(RichText::new("Ajouter un contact").font(theme::bold(15.0)));
+        ui.label(RichText::new("Son ticket").font(theme::bold(15.0)));
         note(ui, "Collez ici le ticket que la personne vous a donné.");
         ui.add(
             egui::TextEdit::singleline(&mut self.ticket_recu).hint_text("lazarus1:…").desired_width(320.0).margin(egui::vec2(10.0, 8.0)),
@@ -233,7 +289,7 @@ impl Comptes {
         }
         let ajoute = theme::bouton_ex(ui, "Ajouter le contact", Role::Primary, k, false, ok) && ok;
         ui.add_space(8.0);
-        ajoute.then(|| Action::Commander(Reseau::Lazarus, Commande::AjouterContact(std::mem::take(&mut self.ticket_recu))))
+        ajoute.then(|| Action::Commander(Reseau::Lazarus, Commande::AjouterContact(std::mem::take(&mut self.ticket_recu), None)))
     }
 }
 

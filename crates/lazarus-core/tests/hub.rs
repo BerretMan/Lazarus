@@ -292,3 +292,42 @@ fn photos_gardees_sans_media_redemandees() {
     assert_eq!(h.base().message(&c, "photo").unwrap().unwrap().media, Some(k));
     assert_eq!(demande(&h), None);
 }
+
+/// Un aperçu suit son message, et disparaît avec lui, fichiers compris.
+#[test]
+fn apercus_ranges_et_effaces() {
+    use lazarus_core::liens::Apercu;
+    let mut h = Hub::new(Base::memoire().unwrap(), Arc::new(|| {})).unwrap();
+    let e = h.emetteur(Reseau::WhatsApp);
+    let c = IdConv::new(Reseau::WhatsApp, "a");
+    let fichier = || h.medias().ranger(Reseau::WhatsApp, b"GIF89a").unwrap();
+    let (image, film, orpheline) = (fichier(), fichier(), fichier());
+    let msg = Message {
+        conv: c.clone(),
+        id: "local:1".into(),
+        auteur: String::new(),
+        moi: true,
+        texte: "https://youtu.be/x".into(),
+        date: 1,
+        etat: Etat::EnCours,
+        media: None,
+    };
+    let a = Apercu { url: "https://youtu.be/x".into(), titre: "T".into(), image: Some(image.clone()), ..Default::default() };
+    e.emettre(Evenement::Message { msg, nouveau: false });
+    e.emettre(Evenement::Apercu { conv: "a".into(), id: "local:1".into(), apercu: Some(a.clone()) });
+    e.emettre(Evenement::Accuse { conv: "a".into(), local: "local:1".into(), distant: Some("9".into()), etat: Etat::Envoye });
+    e.emettre(Evenement::Film { conv: "a".into(), id: "9".into(), fichier: Some(film.clone()) });
+    // Message inconnu : rien n'est gardé.
+    let perdu = Apercu { image: Some(orpheline.clone()), ..a.clone() };
+    e.emettre(Evenement::Apercu { conv: "a".into(), id: "absent".into(), apercu: Some(perdu) });
+    e.emettre(Evenement::Apercu { conv: "a".into(), id: "9".into(), apercu: None });
+    let r = h.relever();
+    assert_eq!(r.medias_echec, [(c.clone(), "9".to_string())]);
+    let l = h.base().apercus(&c).unwrap();
+    assert_eq!((l.len(), &l["9"]), (1, &Apercu { film: Some(film.clone()), ..a }));
+    assert!(h.medias().lire(&film).is_ok() && h.medias().lire(&orpheline).is_err());
+    e.emettre(Evenement::Supprime { conv: Some("a".into()), id: "9".into() });
+    h.relever();
+    assert!(h.base().apercus(&c).unwrap().is_empty());
+    assert!(h.medias().lire(&film).is_err() && h.medias().lire(&image).is_err());
+}

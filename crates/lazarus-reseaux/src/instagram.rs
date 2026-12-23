@@ -4,16 +4,17 @@
 mod acces;
 mod contenu;
 mod graphql;
-mod medias;
+pub(crate) mod medias;
 #[cfg(not(target_os = "android"))]
 mod navigateur;
 
+use crate::web::{self, NAVIGATEUR, Toile};
 use acces::Acces;
-use contenu::{contenu, reactions};
+use contenu::{Film, contenu, reactions};
 use graphql::{Jetons, Operation};
 use lazarus_core::connecteur::{Commande, Demande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::ecrire_prive;
-use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Message, Reseau};
+use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau};
 use lazarus_core::pilote::{Fin, Ordres, Reponse, Session, echec, questionner};
 use medias::{Rate, Telechargeur, identifiant};
 use reqwest::{Url, header, redirect};
@@ -27,15 +28,18 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-const SITE: &str = "https://www.instagram.com";
+use crate::web::INSTAGRAM as SITE;
+/// Où le site dépose les images à envoyer.
+const DEPOT: &str = "https://rupload.instagram.com";
 /// Identifiant public de l'application web, le même pour tous.
 const APP: &str = "936619743392459";
-const NAVIGATEUR: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
 const MAX_REPONSE: usize = 8 * 1024 * 1024;
 /// Une conversation relue sert à toutes ses images expirées pendant ce temps.
 const FRAICHEUR: Duration = Duration::from_secs(600);
 /// Pages relues au plus pour retrouver une image ancienne.
 const MAX_PAGES: u8 = 3;
+/// Relèves ratées de suite avant de se dire hors ligne.
+const MAX_RATEES: u8 = 3;
 /// Codes par lesquels le site refuse ses propres jetons, à reprendre dans une page fraîche.
 const JETONS_PERIMES: [i64; 3] = [1357004, 1357005, 1357032];
 
@@ -63,6 +67,17 @@ fn hasard<const N: usize>() -> [u8; N] {
     let mut b = [0; N];
     let _ = getrandom::fill(&mut b);
     b
+}
+
+fn uuid() -> String {
+    let h: String = hasard::<16>().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-4{}-a{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..])
+}
+
+/// Numéro d'un envoi, comme le site : l'heure, puis 22 bits au hasard.
+fn contexte() -> String {
+    let heure = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    ((heure << 22 | u64::from_ne_bytes(hasard()) & 0x3f_ffff) & (u64::MAX >> 1)).to_string()
 }
 
 fn compte(cookie: &str) -> String {
@@ -180,8 +195,7 @@ impl Api {
             .build()
             .map_err(|e| Panne::Passagere(e.to_string()))?;
         let jetons = Self::page(&http, site, acces).await?;
-        let h: String = hasard::<16>().iter().map(|b| format!("{b:02x}")).collect();
-        let appareil = format!("{}-{}-4{}-a{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..]);
+        let appareil = uuid();
         let mut api = Self { http, site: site.into(), acces: acces.clone(), jetons, appareil };
         let b = api.boite().await?;
         Ok((api, b))
@@ -226,14 +240,73 @@ impl Api {
     }
 
     /// Rend le champ attendu de la réponse. Des jetons périmés sont renouvelés une fois.
+    /// Une seule requête refusée ne prouve pas que la session est fermée : la page de la messagerie tranche,
+    /// sans quoi le cookie serait effacé à tort et le compte à relier.
     async fn appel(&mut self, o: &Operation, variables: &Value) -> Result<Value, Panne> {
-        match self.essai(o, variables).await {
-            Err(Panne::Jetons) => {
-                self.jetons = Self::page(&self.http, &self.site, &self.acces).await?;
-                self.essai(o, variables).await
-            }
+        let mut r = self.essai(o, variables).await;
+        if r == Err(Panne::Jetons) {
+            self.jetons = Self::page(&self.http, &self.site, &self.acces).await?;
+            r = self.essai(o, variables).await;
+        }
+        self.confirmer(o.nom, r).await
+    }
+
+    async fn confirmer<T>(&mut self, quoi: &str, r: Result<T, Panne>) -> Result<T, Panne> {
+        match r {
+            Err(Panne::Arret { raison, efface: true }) => match Self::page(&self.http, &self.site, &self.acces).await {
+                Ok(j) if !j.nom.is_empty() => {
+                    log::warn!("instagram : {quoi} refusée, session toujours ouverte");
+                    self.jetons = j;
+                    Err(Panne::Passagere("Instagram a refusé une demande, sans fermer la session.".into()))
+                }
+                Err(Panne::Passagere(t)) if t != INATTENDU => Err(Panne::Passagere(t)),
+                Err(p @ Panne::Arret { .. }) => Err(p),
+                _ => Err(Panne::Arret { raison, efface: true }),
+            },
             r => r,
         }
+    }
+
+    /// Dépose une image, comme le site avant de l'envoyer, et rend son numéro. Personne ne la voit encore.
+    async fn deposer(&mut self, octets: Vec<u8>, genre: Genre) -> Result<String, Panne> {
+        let mut r = self.depot(&octets, genre).await;
+        if r == Err(Panne::Jetons) {
+            self.jetons = Self::page(&self.http, &self.site, &self.acces).await?;
+            r = self.depot(&octets, genre).await;
+        }
+        self.confirmer("dépôt d'image", r).await
+    }
+
+    async fn depot(&self, octets: &[u8], genre: Genre) -> Result<String, Panne> {
+        let (ou, nom, mime) = match genre {
+            Genre::Gif => ("messenger_gif", "image.gif", "image/gif"),
+            _ if octets.starts_with(b"\x89PNG") => ("messenger_image", "image.png", "image/png"),
+            _ => ("messenger_image", "image.jpg", "image/jpeg"),
+        };
+        let hote = if self.site == SITE { DEPOT } else { &self.site };
+        let mut u = Url::parse(&format!("{hote}/{ou}/{}", uuid())).map_err(|_| Panne::Passagere(INATTENDU.into()))?;
+        u.query_pairs_mut().extend_pairs(self.jetons.base());
+        let r = self
+            .http
+            .post(u)
+            .timeout(Duration::from_secs(120))
+            .header(header::COOKIE, Self::cookies(&self.acces)?)
+            .header(header::ORIGIN, SITE)
+            .header(header::REFERER, format!("{SITE}/"))
+            .header("x-entity-name", nom)
+            .header("x-entity-type", mime)
+            .header("x-entity-length", octets.len())
+            .header("offset", "0")
+            .header("ig-u-ds-user-id", self.acces.compte())
+            .header("image_type", "FILE_ATTACHMENT")
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "same-site")
+            .body(octets.to_vec());
+        let (status, lieu, b) = Self::lire(r).await?;
+        let v = juger(status, &lieu, &b)?;
+        let id = [&v["media_id_str"], &v["media_id"]].map(texte).into_iter().find(|i| chiffres(i));
+        id.ok_or_else(|| Panne::Passagere(INATTENDU.into()))
     }
 
     async fn essai(&self, o: &Operation, variables: &Value) -> Result<Value, Panne> {
@@ -260,6 +333,14 @@ impl Api {
             }
             x => Ok(x),
         }
+    }
+
+    /// Adresse de la vidéo d'une publication, avec les droits du compte.
+    async fn publication(&mut self, code: &str) -> Result<Option<String>, Panne> {
+        let v = self.appel(&graphql::PUBLICATION, &graphql::publication(code)).await?;
+        let m = &v["items"][0];
+        let l = m["carousel_media"].as_array().into_iter().flatten();
+        Ok([m].into_iter().chain(l).find_map(|m| web::video(&m["video_versions"])))
     }
 
     async fn boite(&mut self) -> Result<Value, Panne> {
@@ -380,7 +461,7 @@ impl Session for Instagram {
         };
         let b = serde_json::to_vec(&api.acces).map_err(|x| x.to_string())?;
         ecrire_prive(&self.fichier, &b).map_err(|x| x.to_string())?;
-        let mut v = Vie::new(api, e, self.rythme, Telechargeur::new(self.permis)?, self.photos());
+        let mut v = Vie::new(api, e, self.rythme, Telechargeur::new(self.permis)?, Toile::new(&self.site)?, self.photos());
         v.appliquer(&boite, true);
         let nom = v.api.jetons.nom.clone();
         v.e.etat(EtatConnexion::Connecte { compte: if nom.is_empty() { "Instagram".into() } else { nom } });
@@ -395,8 +476,18 @@ impl Session for Instagram {
 
 /// À qui revient un téléchargement terminé.
 enum Pour {
-    Message { conv: String, id: String, adresse: String, relu: bool },
-    Avatar { conv: String, image: String },
+    /// `film` : la vidéo, et non l'image.
+    Message {
+        conv: String,
+        id: String,
+        reference: String,
+        relu: bool,
+        film: bool,
+    },
+    Avatar {
+        conv: String,
+        image: String,
+    },
 }
 
 /// Message vu pendant cette session, tel qu'Instagram le montrait la dernière fois.
@@ -430,6 +521,7 @@ struct Vie {
     /// Envois partis sans que la réponse donne leur identifiant : contexte → identifiant local.
     partis: HashMap<String, String>,
     tel: Telechargeur,
+    toile: Toile,
     taches: JoinSet<(Pour, Result<Vec<u8>, Rate>)>,
     /// Peu de téléchargements à la fois ; les photos de profil passent une par une.
     places: Arc<Semaphore>,
@@ -455,6 +547,8 @@ struct Vie {
     /// Conversations dont la boîte de réception ne dit pas tout (image, réaction, message absent ou modifié) : à relire.
     /// Vrai : ce qu'on y trouvera date d'avant la connexion.
     douteuses: HashMap<String, bool>,
+    /// Relectures ratées de chaque conversation : au bout de quelques-unes, on n'insiste plus.
+    ratees: HashMap<String, u8>,
     /// Second identifiant des conversations, que demande l'accusé de lecture.
     igids: HashMap<String, String>,
     /// Date du plus récent message à la connexion : rien d'antérieur n'est une nouveauté.
@@ -462,7 +556,7 @@ struct Vie {
 }
 
 impl Vie {
-    fn new(api: Api, e: Emetteur, rythme: Duration, tel: Telechargeur, fichier_rangees: PathBuf) -> Self {
+    fn new(api: Api, e: Emetteur, rythme: Duration, tel: Telechargeur, toile: Toile, fichier_rangees: PathBuf) -> Self {
         let rangees = std::fs::read(&fichier_rangees).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Self {
             api,
@@ -473,6 +567,7 @@ impl Vie {
             derniers: HashMap::new(),
             partis: HashMap::new(),
             tel,
+            toile,
             taches: JoinSet::new(),
             places: Arc::new(Semaphore::new(3)),
             place_avatar: Arc::new(Semaphore::new(1)),
@@ -487,6 +582,7 @@ impl Vie {
             retires: HashSet::new(),
             verifies: HashSet::new(),
             douteuses: HashMap::new(),
+            ratees: HashMap::new(),
             igids: HashMap::new(),
             depart: 0,
         }
@@ -500,18 +596,26 @@ impl Vie {
     async fn boucle(&mut self, ordres: &mut Ordres) -> Result<Fin, String> {
         let mut prochaine = self.prochaine();
         let mut relecture = Instant::now();
+        let mut ratees = 0;
         loop {
             let r = tokio::select! {
                 // Une conversation à la fois, sans rafale : 5 s en temps normal.
                 _ = tokio::time::sleep_until(relecture), if !self.douteuses.is_empty() => {
                     let r = self.verifier().await;
-                    relecture = Instant::now() + self.rythme / 9;
+                    relecture = Instant::now() + if r.is_ok() { self.rythme / 9 } else { self.rythme };
                     r
                 }
                 _ = tokio::time::sleep_until(prochaine) => {
                     prochaine = self.prochaine();
                     match self.api.boite().await {
-                        Ok(b) => { self.appliquer(&b, false); Ok(()) }
+                        Ok(b) => { ratees = 0; self.appliquer(&b, false); Ok(()) }
+                        Err(Panne::Passagere(t)) => {
+                            ratees += 1;
+                            if ratees >= MAX_RATEES {
+                                return Err(t);
+                            }
+                            Err(Panne::Passagere(t))
+                        }
                         Err(p) => Err(p),
                     }
                 }
@@ -522,11 +626,17 @@ impl Vie {
                 c = ordres.recv() => match c {
                     None => return Err("appli fermée".into()),
                     Some(Commande::Deconnecter) => return Ok(Fin::Deconnecte),
-                    Some(Commande::Envoyer { conv, local, media: Some(m), .. }) => { self.refuser_image(conv, local, m.genre); Ok(()) }
+                    Some(Commande::Envoyer { conv, local, media: Some(m), .. }) => self.envoyer_image(conv, local, m).await,
                     Some(Commande::Envoyer { conv, texte, local, media: None }) => self.envoyer(conv, texte, local).await,
                     Some(Commande::ChargerMedia { conv, id, media }) => {
                         if self.en_cours.insert((conv.clone(), id.clone())) {
-                            self.telecharger(Pour::Message { conv, id, adresse: media.reference.clone(), relu: false }, media.reference);
+                            self.telecharger(Pour::Message { conv, id, reference: media.reference.clone(), relu: false, film: false }, media.reference);
+                        }
+                        Ok(())
+                    }
+                    Some(Commande::ChargerFilm { conv, id, media }) => {
+                        if self.en_cours.insert((conv.clone(), id.clone())) {
+                            self.telecharger(Pour::Message { conv, id, reference: media.reference.clone(), relu: false, film: true }, media.reference);
                         }
                         Ok(())
                     }
@@ -540,7 +650,7 @@ impl Vie {
                         self.e.emettre(Evenement::Avis("Lazarus ne sait plus supprimer un message sur Instagram. Rien n'a changé.".into()));
                         Ok(())
                     }
-                    Some(Commande::Reagir { conv, id, .. }) => { self.refuser_reaction(conv, id); Ok(()) }
+                    Some(Commande::Reagir { conv, id, emoji }) => self.reagir(conv, id, emoji).await,
                     Some(Commande::Modifier { .. }) => {
                         self.e.emettre(Evenement::Avis("Lazarus ne sait pas encore modifier un message Instagram. Rien n'a changé.".into()));
                         Ok(())
@@ -548,8 +658,11 @@ impl Vie {
                     Some(_) => Ok(()),
                 }
             };
-            if let Err(p) = r {
-                return p.into();
+            match r {
+                Ok(()) => {}
+                // Une demande ratée ne coupe pas la session : seules des relèves ratées de suite disent qu'on est hors ligne.
+                Err(Panne::Passagere(t)) => log::warn!("instagram : {t}"),
+                Err(p) => return p.into(),
             }
         }
     }
@@ -564,7 +677,17 @@ impl Vie {
     /// Relit une conversation dont la boîte de réception ne dit pas tout.
     async fn verifier(&mut self) -> Result<(), Panne> {
         let Some((conv, histoire)) = self.douteuses.iter().next().map(|(c, h)| (c.clone(), *h)) else { return Ok(()) };
-        self.lire_fil(&conv, histoire).await
+        let r = self.lire_fil(&conv, histoire).await;
+        if r.is_ok() {
+            self.ratees.remove(&conv);
+        } else {
+            let n = self.ratees.entry(conv.clone()).or_default();
+            *n += 1;
+            if *n < MAX_RATEES {
+                self.douteuses.insert(conv, histoire);
+            }
+        }
+        r
     }
 
     fn retirer(&mut self, conv: &str, id: String) {
@@ -575,14 +698,49 @@ impl Vie {
         self.e.emettre(Evenement::Supprime { conv: Some(conv.into()), id });
     }
 
-    /// La seule route décrite pour un cookie de navigateur demande les jetons internes d'une page du site ; l'autre est
-    /// celle de l'appli mobile. L'interface a déjà affiché la réaction : on remet ce qu'Instagram montre.
-    fn refuser_reaction(&self, conv: String, id: String) {
-        self.e.emettre(Evenement::Avis("Lazarus ne sait pas encore réagir sur Instagram. Rien n'est parti.".into()));
-        self.e.emettre(Evenement::Reaction { conv: conv.clone(), id: id.clone(), auteur: String::new(), emoji: String::new() });
-        if let Some(c) = self.connus.get(&conv).and_then(|l| l.get(&id)).and_then(|c| c.reactions.clone()) {
-            self.e.emettre(Evenement::Reactions { conv, id, liste: c });
+    /// L'interface a déjà affiché la réaction : en cas d'échec, on remet ce qu'Instagram montre.
+    async fn reagir(&mut self, conv: String, id: String, emoji: String) -> Result<(), Panne> {
+        let connues = self.connus.get(&conv).and_then(|l| l.get(&id)).and_then(|c| c.reactions.clone());
+        let mienne = connues.iter().flatten().find(|r| r.2).map(|r| r.0.clone());
+        let r = if !chiffres(&conv) || id.starts_with("local:") {
+            Err(Panne::Passagere("Ce message n'a pas encore d'identifiant chez Instagram.".into()))
+        } else if emoji.is_empty() {
+            // Retirer demande de nommer l'emoji posé.
+            match &mienne {
+                Some(m) => self.api.appel(&graphql::REACTION, &graphql::reaction(&conv, &id, m, true)).await,
+                None => Err(Panne::Passagere("Rouvrez la conversation, puis réessayez.".into())),
+            }
+        } else {
+            self.api.appel(&graphql::REACTION, &graphql::reaction(&conv, &id, &emoji, false)).await
+        };
+        let r = match r {
+            Ok(v) if v["success"] == true => Ok(()),
+            Ok(_) => Err(Panne::Passagere("Instagram l'a refusée.".into())),
+            Err(p) => Err(p),
+        };
+        let Err(p) = r else {
+            // Une personne n'a qu'une réaction par message : la nouvelle remplace la mienne.
+            if let Some(l) = self.connus.get_mut(&conv).and_then(|l| l.get_mut(&id)).and_then(|c| c.reactions.as_mut()) {
+                if let Some(x) = l.iter_mut().find(|x| x.2) {
+                    (x.1, x.2) = (x.1.saturating_sub(1), false);
+                }
+                l.retain(|x| x.1 > 0);
+                match l.iter_mut().find(|x| x.0 == emoji) {
+                    _ if emoji.is_empty() => {}
+                    Some(x) => (x.1, x.2) = (x.1 + 1, true),
+                    None => l.push((emoji, 1, true)),
+                }
+            }
+            return Ok(());
+        };
+        if let Panne::Passagere(t) = &p {
+            self.e.emettre(Evenement::Avis(format!("Réaction non envoyée. {t}")));
         }
+        self.e.emettre(Evenement::Reaction { conv: conv.clone(), id: id.clone(), auteur: String::new(), emoji: String::new() });
+        if let Some(liste) = connues {
+            self.e.emettre(Evenement::Reactions { conv, id, liste });
+        }
+        Err(p)
     }
 
     /// Réactions et modifications : n'annonce que ce qui a changé depuis la dernière fois.
@@ -637,12 +795,24 @@ impl Vie {
         }
     }
 
-    fn telecharger(&mut self, pour: Pour, adresse: String) {
+    /// `reference` : adresse d'une image, ou référence d'un média.
+    fn telecharger(&mut self, pour: Pour, reference: String) {
+        let (film, toile) = (matches!(pour, Pour::Message { film: true, .. }), self.toile.clone());
         let (tel, avatar) = (self.tel.clone(), matches!(pour, Pour::Avatar { .. }));
         let places = if avatar { self.place_avatar.clone() } else { self.places.clone() };
         self.taches.spawn(async move {
             let _place = places.acquire_owned().await;
-            let res = tel.lire(&adresse).await;
+            let res = match contenu::film(&reference).filter(|_| film) {
+                None if !film => tel.lire(contenu::fixe(&reference)).await,
+                Some(Film::Adresse(a)) => tel.film(&a).await,
+                // Sans le compte d'abord : la page d'une publication publique suffit.
+                Some(Film::Publication(c)) => match toile.publication(&c).await {
+                    Some(a) => tel.film(&a).await,
+                    None => Err(Rate::Expiree),
+                },
+                // Message enregistré avant que Lazarus sache lire les vidéos : le relire dira où elle est.
+                None => Err(Rate::Expiree),
+            };
             if avatar {
                 // Place gardée un instant : une longue liste ne part pas en rafale.
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -657,13 +827,34 @@ impl Vie {
                 self.en_cours.remove(&(conv.clone(), id.clone()));
                 self.e.media_pret(conv, id, &b);
             }
-            (Pour::Message { conv, id, adresse, relu: false }, Err(Rate::Expiree)) => {
-                // Une panne ici arrête la session, qui rend alors toutes les images en cours.
-                match self.relire(&conv, &id).await?.filter(|n| *n != adresse) {
-                    Some(n) => self.telecharger(Pour::Message { conv, id, adresse: n.clone(), relu: true }, n),
-                    None => self.media_echec(conv, id),
+            (Pour::Message { conv, id, reference, relu: false, film }, Err(Rate::Expiree)) => match self.relire(&conv, &id).await {
+                // Publication privée : seule la session y a accès.
+                Ok(Some(n))
+                    if film
+                        && n == reference
+                        && let Some(Film::Publication(c)) = contenu::film(&n) =>
+                {
+                    match self.api.publication(&c).await {
+                        Ok(Some(a)) => {
+                            let n = format!("{}\n{a}", contenu::fixe(&n));
+                            self.telecharger(Pour::Message { conv, id, reference: n.clone(), relu: true, film }, n);
+                        }
+                        r => {
+                            self.media_echec(conv, id);
+                            r?;
+                        }
+                    }
                 }
-            }
+                Ok(Some(n)) if n != reference => {
+                    // Par sa page publique d'abord, là encore.
+                    let relu = !matches!(contenu::film(&n), Some(Film::Publication(_)) if film);
+                    self.telecharger(Pour::Message { conv, id, reference: n.clone(), relu, film }, n);
+                }
+                r => {
+                    self.media_echec(conv, id);
+                    r?;
+                }
+            },
             (Pour::Message { conv, id, .. }, Err(_)) => self.media_echec(conv, id),
             (Pour::Avatar { conv, image }, Ok(b)) => {
                 self.e.avatar(conv.clone(), &b);
@@ -697,7 +888,14 @@ impl Vie {
                 return Ok(Some(a.clone()));
             }
             let Some(c) = r.suite.take().filter(|_| r.pages < MAX_PAGES) else { return Ok(None) };
-            let f = self.api.fil(conv, &c).await?;
+            let f = match self.api.fil(conv, &c).await {
+                Ok(f) => f,
+                Err(p) => {
+                    // Page à reprendre au prochain essai.
+                    r.suite = Some(c);
+                    return Err(p);
+                }
+            };
             for i in f["items"].as_array().into_iter().flatten() {
                 if let Some((_, Some(m))) = contenu(i) {
                     r.adresses.insert(texte(&i["item_id"]), m.reference);
@@ -747,13 +945,25 @@ impl Vie {
         }
     }
 
-    /// L'ancienne route web (`configure_photo`) est fermée. Les deux qui la remplacent demandent de se faire passer pour
-    /// l'appli mobile, ou les jetons internes d'une page du site : on refuse donc avant tout appel, légende comprise.
-    fn refuser_image(&self, conv: String, local: String, g: Genre) {
-        echec(&self.e, conv, local);
-        let quoi = if g == Genre::Gif { "de GIF" } else { "d'images" };
-        let avis = format!("Lazarus ne sait pas encore envoyer {quoi} sur Instagram. Rien n'est parti, légende comprise.");
-        self.e.emettre(Evenement::Avis(avis));
+    /// Le site dépose d'abord l'image, puis l'envoie par son numéro. Il n'y a pas de légende : `Hub` l'envoie à part.
+    async fn envoyer_image(&mut self, conv: String, local: String, m: Media) -> Result<(), Panne> {
+        let octets = m.fichier.as_deref().and_then(|f| self.e.medias().lire(f).ok());
+        // Une animation WebP passerait pour une vidéo.
+        let Some(octets) = octets.filter(|o| m.genre != Genre::Gif || o.starts_with(b"GIF8")) else {
+            echec(&self.e, conv, local);
+            self.e.emettre(Evenement::Avis("Image non envoyée : Instagram n'accepte que les photos et les vrais GIF.".into()));
+            return Ok(());
+        };
+        if !chiffres(&conv) {
+            echec(&self.e, conv, local);
+            return Ok(());
+        }
+        let contexte = contexte();
+        let r = match self.api.deposer(octets, m.genre).await {
+            Ok(fichier) => self.api.appel(&graphql::IMAGE, &graphql::envoi_image(&conv, &fichier, &contexte)).await,
+            Err(p) => Err(p),
+        };
+        self.conclure(conv, local, contexte, r)
     }
 
     async fn envoyer(&mut self, conv: String, t: String, local: String) -> Result<(), Panne> {
@@ -761,10 +971,14 @@ impl Vie {
             echec(&self.e, conv, local);
             return Ok(());
         }
-        // Comme le site : l'heure, puis 22 bits au hasard.
-        let heure = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let contexte = ((heure << 22 | u64::from_ne_bytes(hasard()) & 0x3f_ffff) & (u64::MAX >> 1)).to_string();
-        match self.api.appel(&graphql::ENVOI, &graphql::envoi(&conv, &t, &contexte)).await {
+        let contexte = contexte();
+        let r = self.api.appel(&graphql::ENVOI, &graphql::envoi(&conv, &t, &contexte)).await;
+        self.conclure(conv, local, contexte, r)
+    }
+
+    /// Annonce le sort d'un envoi.
+    fn conclure(&mut self, conv: String, local: String, contexte: String, r: Result<Value, Panne>) -> Result<(), Panne> {
+        match r {
             Ok(v) => {
                 let id = texte(&v["message_id"]);
                 let distant = (!id.is_empty()).then_some(id);
@@ -777,6 +991,9 @@ impl Vie {
             }
             Err(p) => {
                 echec(&self.e, conv, local);
+                if let Panne::Passagere(t) = &p {
+                    self.e.emettre(Evenement::Avis(format!("Message non envoyé. {t}")));
+                }
                 Err(p)
             }
         }
@@ -910,7 +1127,6 @@ mod tests {
     use super::*;
     use lazarus_core::base::Base;
     use lazarus_core::hub::{Hub, Releve};
-    use lazarus_core::modele::Media;
     use lazarus_core::pilote::Pilote;
     use serde_json::json;
     use std::sync::Mutex;
@@ -943,6 +1159,11 @@ mod tests {
     struct Site {
         items: Vec<Value>,
         bloque: bool,
+        /// Requêtes que le site renvoie vers la page de connexion, et requêtes sans réponse utile.
+        renvoyees: Vec<&'static str>,
+        vides: Vec<&'static str>,
+        /// La page de la messagerie renvoie elle aussi à la connexion.
+        fermee: bool,
         /// Nom du fichier de la photo de profil ; vide : la personne n'en a pas.
         photo: String,
         /// Images servies ; toute autre adresse a « expiré ».
@@ -976,7 +1197,18 @@ mod tests {
                 let (code, v) = {
                     let mut e = etat.lock().unwrap();
                     let adresse = req.split(' ').nth(1).unwrap().to_string();
-                    if let Some(nom) = adresse.strip_prefix("/img/") {
+                    if adresse.starts_with("/reel/") || adresse.starts_with("/film/") {
+                        assert!(!req.to_lowercase().contains("cookie") && !req.contains(COOKIE), "{req}");
+                        e.vues.push(adresse.clone());
+                        match adresse.as_str() {
+                            "/reel/PUBLIC01/" => {
+                                let v = json!([{"url": format!("{ici}/film/public")}]);
+                                (200, format!(r#"<html>{{"code":"PUBLIC01","video_versions":{v}}}"#))
+                            }
+                            "/film/perdu" | "/reel/PRIVE001/" => (403, String::new()),
+                            _ => (200, format!("\0\0\0\u{18}ftyp {adresse}")),
+                        }
+                    } else if let Some(nom) = adresse.strip_prefix("/img/") {
                         let bas = req.to_lowercase();
                         assert!(
                             !bas.contains("cookie") && !bas.contains("sessionid") && !bas.contains("x-ig-") && !req.contains(COOKIE),
@@ -1007,12 +1239,27 @@ mod tests {
         }
         if adresse == "/direct/inbox/" {
             e.vues.push(adresse.into());
+            if e.fermee {
+                return (401, String::new());
+            }
             e.jeton += 1;
             let j = e.jeton;
             let page = format!(
                 r#"<html>["DTSGInitialData",[],{{"token":"jeton{j}"}},258],["LSD",[],{{"token":"lsd"}},323],["PolarisViewer",[],{{"data":{{"username":"moi"}}}}]"#
             );
             return (200, page);
+        }
+        if let Some((ou, suite)) = adresse[1..].split_once('/').filter(|x| x.0.starts_with("messenger_")) {
+            let bas = req.to_lowercase();
+            for h in ["offset: 0", "x-entity-length: 6", "x-entity-type: image/", "ig-u-ds-user-id: 1000", "image_type: file_attachment"] {
+                assert!(bas.contains(h), "{h}");
+            }
+            assert!(suite.contains("fb_dtsg=jeton") && suite.find('?') == Some(36) && req.ends_with("GIF89a"));
+            e.vues.push(ou.into());
+            if e.renvoyees.contains(&"dépôt") {
+                return (412, json!({"debug_info": {"type": "AuthorizationFailedError"}}).to_string());
+            }
+            return (200, r#"{"media_id":17900000000000001}"#.into());
         }
         if adresse != "/api/graphql" {
             return (404, "<html>Page Not Found".into());
@@ -1025,6 +1272,12 @@ mod tests {
         e.vues.push(format!("{nom} {v}"));
         if forme["fb_dtsg"] != format!("jeton{}", e.jeton) {
             return (200, r#"for (;;);{"error":1357004,"errorSummary":"x"}"#.into());
+        }
+        if e.renvoyees.contains(&nom) {
+            return (401, String::new());
+        }
+        if e.vides.contains(&nom) {
+            return (200, r#"{"data":{}}"#.into());
         }
         let page = |l: Vec<Value>, suite: bool| {
             json!({"edges": l.into_iter().map(|n| json!({"node": n})).collect::<Vec<_>>(),
@@ -1061,10 +1314,35 @@ mod tests {
                 let l = page(vec![photo("0", 500, &format!("{ici}/img/ancienne"))], false);
                 ("fetch__SlideThread", json!({"as_ig_direct_thread": {"id": "77", "slide_messages": l}}))
             }
+            "PolarisPostRootQuery" => {
+                assert_eq!(v["shortcode"], "PRIVE001");
+                let v = json!([{"url": format!("{ici}/film/prive")}]);
+                ("xdt_api__v1__media__shortcode__web_info", json!({"items": [{"video_versions": v}]}))
+            }
             "IGDirectTextSendMutation" => {
-                assert_eq!((&v["text"]["sensitive_string_value"], &v["ig_thread_igid"]), (&json!("salut & à toi"), &json!("77")));
-                e.items.insert(0, dit("3", "91", 3000, "salut & à toi"));
-                ("xig_direct_text_send_with_slide_messaging_response", json!({"message_id": "3", "timestamp_ms": "3000"}))
+                assert_eq!(v["ig_thread_igid"], "77");
+                let t = v["text"]["sensitive_string_value"].as_str().unwrap();
+                let id = if t == "salut & à toi" { "3" } else { "10" };
+                e.items.insert(0, dit(id, "91", id.parse::<i64>().unwrap() * 1000, t));
+                ("xig_direct_text_send_with_slide_messaging_response", json!({"message_id": id}))
+            }
+            "IGDirectMediaSendMutation" => {
+                assert_eq!((&v["attachment_fbid"], &v["thread_id"]), (&json!("17900000000000001"), &json!("77")));
+                let mut i = photo("9", 9000, &format!("{ici}/img/envoyee"));
+                i["sender_fbid"] = json!("91");
+                e.items.insert(0, i);
+                ("xig_direct_media_send_with_slide_messaging_response", json!({"message_id": "9", "timestamp_ms": "9000"}))
+            }
+            "IGDirectReactionSendMutation" => {
+                let r = &v["input"];
+                let i = e.items.iter_mut().find(|i| i["id"] == r["message_id"]).unwrap();
+                let mut l = i["reactions"].as_array().cloned().unwrap_or_default();
+                l.retain(|x| x["sender_fbid"] != "91");
+                if r["reaction_status"] == "created" {
+                    l.push(json!({"sender_fbid": "91", "reaction": r["emoji"]}));
+                }
+                i["reactions"] = json!(l);
+                ("xig_direct_reaction_send_with_slide_messaging_response", json!({"success": true}))
             }
             "useIGDMarkThreadAsReadMutation" => {
                 assert_eq!((&v["data"]["message_id"], &v["metadata"]["ig_thread_igid"]), (&json!("2"), &json!("3402")));
@@ -1198,7 +1476,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn images_recues_et_envoi_refuse() {
+    async fn images_recues_et_envoyees() {
         let etat = Arc::new(Mutex::new(Site { images: ["neuve", "ancienne"].map(String::from).into(), ..Default::default() }));
         let url = site(etat.clone()).await;
         etat.lock().unwrap().items = vec![photo("2", 2000, &format!("{url}/img/neuve")), photo("1", 1000, &format!("{url}/img/perdue"))];
@@ -1226,15 +1504,118 @@ mod tests {
         // Une lecture à la connexion, une pour les trois images.
         assert_eq!((vue("/img/perdue"), vue("IGDThreadDetailQuery"), vue("IGDMessageListOffMsysQuery")), (1, 2, 1));
 
-        // Envoi d'image : refusé sans aucun appel, légende comprise.
-        let fichier = Some(hub.medias().ranger(Reseau::Instagram, b"GIF89a").unwrap());
-        let m = Media { genre: Genre::Image, largeur: 1, hauteur: 1, reference: String::new(), fichier };
-        hub.envoyer_media(&c, "regarde", Some(m)).unwrap();
-        attendre(&mut hub, "refus", |h, r| {
-            r.avis.len() == 1 && h.base().messages(&c, 9).unwrap().iter().any(|m| m.texte == "regarde" && m.etat == Etat::Echec)
-        })
-        .await;
-        assert_eq!(vue("Mutation"), 0);
+        // Dépôt refusé : rien n'est envoyé, on peut renvoyer.
+        let piece = |h: &Hub, o: &[u8]| {
+            let fichier = Some(h.medias().ranger(Reseau::Instagram, o).unwrap());
+            Some(Media { genre: Genre::Gif, largeur: 1, hauteur: 1, reference: String::new(), fichier })
+        };
+        etat.lock().unwrap().renvoyees = vec!["dépôt"];
+        hub.envoyer_media(&c, "", piece(&hub, b"GIF89a")).unwrap();
+        let miens = |h: &Hub| h.base().messages(&c, 20).unwrap().into_iter().filter(|m| m.moi).collect::<Vec<_>>();
+        attendre(&mut hub, "échec du dépôt", |h, r| r.avis.len() == 1 && miens(h)[0].etat == Etat::Echec).await;
+        assert_eq!((vue("messenger_gif"), vue("Mutation")), (1, 0));
+        etat.lock().unwrap().renvoyees.clear();
+        let id = miens(&hub)[0].id.clone();
+        hub.renvoyer(&c, &id).unwrap();
+        attendre(&mut hub, "image envoyée", |h, _| miens(h).iter().any(|m| m.id == "9" && m.etat == Etat::Envoye)).await;
+        // Une animation WebP est refusée ici même ; le texte joint à une image part à part.
+        hub.envoyer_media(&c, "regarde", piece(&hub, b"RIFF0000WEBP")).unwrap();
+        attendre(&mut hub, "texte à part", |h, _| miens(h).iter().any(|m| m.id == "10" && m.texte == "regarde" && m.media.is_none())).await;
+        tokio::time::sleep(Duration::from_millis(500)).await; // plusieurs relèves : aucun doublon
+        hub.relever();
+        assert_eq!((miens(&hub).len(), vue("messenger_"), vue("Mutation")), (3, 2, 2));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// L'image fixe d'abord, la vidéo à la demande ; un reel par sa page publique, et avec le compte seulement s'il le faut.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn videos_et_reels() {
+        let etat = Arc::new(Mutex::new(Site { images: vec!["fixe".into()], ..Default::default() }));
+        let url = site(etat.clone()).await;
+        let video = |id: &str, film: &str| {
+            json!({"id": id, "sender_fbid": "92", "timestamp_ms": "1000", "content_type": "VIDEOS", "text_body": "",
+                "content": {"__typename": "SlideMessageVideosContent", "videos": [{"attachment_cdn_url": format!("{url}/film/{film}"),
+                    "preview_cdn_url": format!("{url}/img/fixe"), "preview_width": 360, "preview_height": 640}]}})
+        };
+        let reel = |id: &str, code: &str| {
+            json!({"id": id, "sender_fbid": "92", "timestamp_ms": "2000", "content_type": "MESSAGE_INLINE_SHARE", "text_body": "",
+                "content": {"__typename": "SlideMessageXMAContent", "xma": {"target_url": format!("https://www.instagram.com/reel/{code}/?id=1"),
+                    "preview_image": {"url": format!("{url}/img/fixe"), "width": 360, "height": 640}, "header_title_text": "zoe"}}})
+        };
+        etat.lock().unwrap().items = vec![reel("4", "PRIVE001"), reel("3", "PUBLIC01"), video("2", "directe"), video("1", "perdu")];
+        let (mut hub, d) = relier(&url).await;
+        let c = IdConv::new(Reseau::Instagram, "77");
+        let media = |h: &Hub, id: &str| h.base().message(&c, id).unwrap().and_then(|m| m.media);
+        attendre(&mut hub, "messages", |h, _| ["1", "2", "3", "4"].iter().all(|i| media(h, i).is_some())).await;
+        let contenu = |h: &Hub, id: &str| media(h, id).unwrap().fichier.map(|f| String::from_utf8(h.medias().lire(&f).unwrap()).unwrap());
+        let demander = |h: &Hub, id: &str, film: bool| {
+            let (conv, id, media) = ("77".to_string(), id.to_string(), media(h, id).unwrap());
+            assert_eq!(media.genre, Genre::Video);
+            h.commander(
+                Reseau::Instagram,
+                if film { Commande::ChargerFilm { conv, id, media } } else { Commande::ChargerMedia { conv, id, media } },
+            );
+        };
+        for id in ["2", "3", "4"] {
+            demander(&hub, id, false);
+            attendre(&mut hub, "image fixe", |h, _| contenu(h, id).is_some_and(|t| t == "GIF89a fixe")).await;
+        }
+        let compte = || etat.lock().unwrap().vues.iter().filter(|v| v.contains("PolarisPostRootQuery")).count();
+        let fixe = media(&hub, "2").unwrap().fichier.unwrap();
+        for (id, film, avec_le_compte) in [("2", "directe", 0), ("3", "public", 0), ("4", "prive", 1)] {
+            demander(&hub, id, true);
+            attendre(&mut hub, "vidéo", |h, _| contenu(h, id).is_some_and(|t| t.ends_with(&format!("ftyp /film/{film}")))).await;
+            assert_eq!(compte(), avec_le_compte, "{id}");
+        }
+        assert!(hub.medias().lire(&fixe).is_err(), "l'image fixe remplacée est effacée");
+        demander(&hub, "1", true);
+        attendre(&mut hub, "échec", |_, r| r.medias_echec == [(c.clone(), "1".to_string())]).await;
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Une demande ratée laisse la session ouverte ; seules la boîte muette ou une vraie fermeture la coupent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn une_demande_ratee_ne_coupe_pas() {
+        let etat = Arc::new(Mutex::new(Site { images: vec!["neuve".into()], ..Default::default() }));
+        let url = site(etat.clone()).await;
+        etat.lock().unwrap().items = vec![photo("2", 2000, &format!("{url}/img/neuve"))];
+        let (mut hub, d) = relier(&url).await;
+        let c = IdConv::new(Reseau::Instagram, "77");
+        attendre(&mut hub, "image annoncée", |h, _| h.base().message(&c, "2").unwrap().is_some()).await;
+        let pages = || etat.lock().unwrap().vues.iter().filter(|v| *v == "/direct/inbox/").count();
+        let relie = |h: &Hub| matches!(h.etat(Reseau::Instagram), EtatConnexion::Connecte { .. });
+        let media = hub.base().message(&c, "2").unwrap().unwrap().media.unwrap();
+        let charger = |h: &Hub| {
+            let media = Media { reference: format!("{url}/img/expiree"), ..media.clone() };
+            h.commander(Reseau::Instagram, Commande::ChargerMedia { conv: "77".into(), id: "2".into(), media });
+        };
+
+        // Conversation illisible : l'image échoue, la session reste.
+        etat.lock().unwrap().vides = vec!["IGDThreadDetailQuery"];
+        charger(&hub);
+        attendre(&mut hub, "échec", |_, r| r.medias_echec.len() == 1).await;
+        assert!(relie(&hub) && pages() == 1);
+        // Refus isolé qui ressemble à une session fermée : vérifié, et le cookie est gardé.
+        {
+            let mut e = etat.lock().unwrap();
+            e.vides.clear();
+            e.renvoyees = vec!["IGDThreadDetailQuery"];
+        }
+        charger(&hub);
+        attendre(&mut hub, "second échec", |_, r| r.medias_echec.len() == 1).await;
+        assert!(relie(&hub) && pages() == 2 && d.join("instagram.json").exists());
+        // Le site répond de nouveau : « Réessayer » aboutit dans la même session.
+        etat.lock().unwrap().renvoyees.clear();
+        charger(&hub);
+        attendre(&mut hub, "image", |h, _| h.base().message(&c, "2").unwrap().unwrap().media.unwrap().fichier.is_some()).await;
+        assert_eq!(pages(), 2);
+
+        // Boîte durablement muette : hors ligne. Session vraiment fermée : cookie effacé.
+        etat.lock().unwrap().vides = vec!["PolarisDirectInboxQuery"];
+        attendre(&mut hub, "hors ligne", |h, _| matches!(h.etat(Reseau::Instagram), EtatConnexion::HorsLigne(_))).await;
+        etat.lock().unwrap().fermee = true;
+        attendre(&mut hub, "fermée", |h, _| matches!(h.etat(Reseau::Instagram), EtatConnexion::Erreur(_))).await;
+        assert!(!d.join("instagram.json").exists());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -1281,7 +1662,7 @@ mod tests {
         let ids = |h: &Hub| h.base().messages(&c, 9).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
         let notes = |h: &Hub, id: &str| h.base().notes(&c).unwrap().remove(id).unwrap_or_default();
         let vues = |n: &str| etat.lock().unwrap().vues.iter().filter(|v| v.contains(n)).count();
-        let coeur = vec![("❤".to_string(), 1, false)];
+        let coeur = vec![(contenu::COEUR.to_string(), 1, false)];
         assert_eq!(ids(&hub), ["1", "2", "3", "4", "5"]);
 
         // Le journal d'une réaction signale qu'il faut relire ; un texte différent aussi.
@@ -1304,11 +1685,25 @@ mod tests {
         hub.relever();
         assert_eq!(notes(&hub, "5").reactions.len(), 1);
 
-        // Ma réaction et ma modification sont refusées sans appel, et l'état d'Instagram revient.
-        hub.reagir(&c, "4", "😂").unwrap();
+        // Modifier est refusé sans appel.
         hub.commander(Reseau::Instagram, Commande::Modifier { conv: "77".into(), id: "2".into(), texte: "z".into() });
-        attendre(&mut hub, "refus", |h, r| r.avis.len() == 2 && notes(h, "4").reactions == coeur).await;
+        attendre(&mut hub, "refus", |_, r| r.avis.len() == 1).await;
         assert_eq!(vues("Mutation"), 0);
+        // Je réagis, je change d'avis, je retire : les autres réactions restent.
+        let chez_eux = |m: &str| etat.lock().unwrap().items.iter().find(|i| i["id"] == "4").unwrap()["reactions"].to_string().contains(m);
+        hub.reagir(&c, "4", contenu::COEUR).unwrap();
+        attendre(&mut hub, "cœur posé", |_, _| chez_eux(r#""91""#)).await;
+        assert!(!chez_eux("\u{fe0f}"));
+        hub.reagir(&c, "4", "😂").unwrap();
+        attendre(&mut hub, "réaction changée", |_, _| chez_eux("😂")).await;
+        hub.reagir(&c, "4", "").unwrap();
+        attendre(&mut hub, "réaction ôtée", |_, _| !chez_eux(r#""91""#)).await;
+        assert_eq!(vues("IGDirectReactionSendMutation"), 3);
+        // Refusée : l'état d'Instagram revient.
+        etat.lock().unwrap().vides = vec!["IGDirectReactionSendMutation"];
+        hub.reagir(&c, "4", "👍").unwrap();
+        attendre(&mut hub, "réaction refusée", |h, r| r.avis.len() == 1 && notes(h, "4").reactions == coeur).await;
+        let mutations = vues("Mutation");
         {
             let mut e = etat.lock().unwrap();
             e.items[2]["reactions"] = json!(null);
@@ -1339,7 +1734,7 @@ mod tests {
         // Suppression : le dire, sans rien envoyer ni retirer.
         hub.commander(Reseau::Instagram, Commande::Supprimer { conv: "77".into(), id: "2".into() });
         attendre(&mut hub, "suppression refusée", |_, r| r.avis.len() == 1).await;
-        assert!(ids(&hub).contains(&"2".to_string()) && vues("Mutation") == 0);
+        assert!(ids(&hub).contains(&"2".to_string()) && vues("Mutation") == mutations);
         std::fs::remove_dir_all(d).unwrap();
     }
 }

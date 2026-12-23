@@ -2,11 +2,11 @@
 use crate::coffre::{Action, Coffre, Compte, Depot, Erreur, MAX_PHOTO, Quoi, Recu};
 use crate::piece::{MORCEAU, Piece};
 use crate::relais::{Panne, RELAIS_PUBLIC, Relais};
-use crate::ticket::relais_valide;
 use futures_util::{SinkExt, StreamExt};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::modele::{Etat, Media};
 use lazarus_core::pilote::{Fin, Ordres, Session, demander, echec};
+use lazarus_core::ticket::relais_valide;
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::Entry;
@@ -124,6 +124,16 @@ impl Session for Lazarus {
                 self.ma_photo(nom.clone(), e);
                 return None;
             }
+            // Rien à demander au relais : la réponse à une invitation peut arriver par l'autre réseau avant lui.
+            // La personne n'a pas à être prévenue : elle a déjà mon ticket.
+            Commande::AjouterContact(t, Some(origine)) if self.enregistree() => {
+                let r = self.c().ajouter(t);
+                e.emettre(match r {
+                    Ok((conv, _)) => Evenement::Relie { conv, origine: origine.clone() },
+                    Err(x) => Evenement::Avis(x.to_string()),
+                });
+                return None;
+            }
             Commande::Reagir { conv, id, emoji } => (conv, id, Action::Reagir(emoji)),
             Commande::Supprimer { conv, id } => (conv, id, Action::Supprimer),
             Commande::Modifier { conv, id, texte } => (conv, id, Action::Modifier(texte)),
@@ -214,7 +224,7 @@ impl Vie {
                 }
             }
         };
-        let Some(nom) = demander(o, &self.e, "Votre nom", "Seuls vos contacts le verront. Ni numéro ni e-mail.", false).await else {
+        let Some(nom) = demander(o, &self.e, "Votre nom", "Seuls vos contacts le verront.", false).await else {
             return Ok(None);
         };
         let corps = self.l.c().creer(&nom, &relais)?;
@@ -360,11 +370,14 @@ impl Vie {
                 self.accuser(&conv).await?;
                 self.vider(moi).await?;
             }
-            Commande::AjouterContact(t) => {
+            Commande::AjouterContact(t, origine) => {
                 let r = self.l.c().ajouter(&t);
                 match r {
                     Ok((id, prevenir)) => {
-                        self.e.emettre(Evenement::Ouvrir { conv: id.clone() });
+                        self.e.emettre(match origine {
+                            Some(origine) => Evenement::Relie { conv: id.clone(), origine },
+                            None => Evenement::Ouvrir { conv: id.clone() },
+                        });
                         if prevenir {
                             self.saluer(moi, &id).await?;
                         }

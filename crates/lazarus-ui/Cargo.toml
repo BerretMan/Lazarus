@@ -21,6 +21,8 @@ qrcode = { version = "0.15", default-features = false }
 # Dessin des emojis : police vectorielle COLRv1 lue par skrifa (celui d'egui), peinte par tiny-skia.
 skrifa = "0.42"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+cpal = { version = "0.18", default-features = false }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # Sélecteur de fichiers du bureau (portail XDG).

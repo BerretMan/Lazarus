@@ -2,11 +2,11 @@
 //! et le message sont écrits ensemble, avant tout envoi réseau et avant tout accusé au relais.
 use crate::magasin::{self, DERNIER, EC, KYBER, Magasin, SIGNEE, adresse, empreinte};
 use crate::piece::Piece;
-use crate::ticket::{Ticket, nettoyer_nom};
 use crate::{hasard, hex};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use lazarus_core::base::{self, Base, EtatContact};
 use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau, maintenant};
+use lazarus_core::ticket::{Ticket, nettoyer_nom};
 use libsignal_protocol::*;
 use rand::{Rng, TryRngCore, rngs::OsRng};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -466,7 +466,8 @@ impl Coffre {
         }
         let mut fichiers = textes(
             &tx,
-            "SELECT m_fichier FROM messages WHERE reseau=?1 AND conv=?2 UNION SELECT avatar FROM conversations WHERE reseau=?1 AND id=?2",
+            "SELECT m_fichier FROM messages WHERE reseau=?1 AND conv=?2 UNION SELECT avatar FROM conversations WHERE reseau=?1 AND id=?2
+             UNION SELECT image FROM apercus WHERE reseau=?1 AND conv=?2 UNION SELECT film FROM apercus WHERE reseau=?1 AND conv=?2",
             [lz, id],
         )?;
         for sql in [

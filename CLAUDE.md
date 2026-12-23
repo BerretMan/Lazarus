@@ -5,13 +5,14 @@ Rust 2024, egui/eframe, tokio ; PC (Linux) et Android (`NativeActivity`). Code, 
 
 ## Carte
 - `crates/lazarus-core` : modèle, base SQLite, `Hub`, contrat `Commande` / `Evenement`, `pilote` (reprise, saisie, déconnexion).
-- `crates/lazarus-reseaux` : `telegram.rs` (grammers), `whatsapp.rs` (whatsapp-rust), `instagram.rs` (site web, cookie `sessionid`, faux site dans les tests) ; `brancher()` les ajoute au hub.
+- `crates/lazarus-reseaux` : `telegram.rs` (grammers), `whatsapp.rs` (whatsapp-rust), `instagram.rs` (site web, cookie `sessionid`, faux site dans les tests), `web.rs` (aperçus de liens et reels publics, sans compte) ; `brancher()` les ajoute au hub.
 - `crates/lazarus-chiffre` : `coffre.rs` (libsignal, une transaction par opération), `magasin.rs` (stockage des clés), `relais.rs` (HTTP), `service.rs` (connecteur), `ticket.rs`.
-- `crates/lazarus-ui` : interface partagée. `apps/desktop`, `apps/android` : points d'entrée.
+- `crates/lazarus-ui` : interface partagée ; `lecteur.rs` lit les vidéos. `apps/desktop`, `apps/android` : points d'entrée.
+- `.github/workflows/ci.yml` : un envoi sur `main` publie une version que les applications installent (`lazarus-core/src/maj.rs`, `lazarus-ui/src/maj.rs`).
 - `server/` : relais Cloudflare Worker + D1.
 
 ## Commandes
-- `protoc` est requis (libsignal) : `sudo apt install protobuf-compiler`, ou `PROTOC=/chemin/protoc`.
+- `protoc` est requis (libsignal) : `sudo apt install protobuf-compiler`, ou `PROTOC=/chemin/protoc`. Le son des vidéos demande `libasound2-dev`.
 - `cargo test --workspace --exclude lazarus-android` ; `cargo clippy --workspace --exclude lazarus-android --all-targets -- -D warnings` ; `cargo fmt --all`.
 - `cd server && npm test` ; `npm run dev -- 8788` lance un relais local.
 - `cargo run -- --demo` : interface avec conversations factices. `--dump` : liste sans interface.

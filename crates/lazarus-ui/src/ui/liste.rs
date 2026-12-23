@@ -1,9 +1,10 @@
-//! Liste unique des conversations, tous réseaux confondus.
+//! Liste unique des conversations, tous réseaux confondus : une ligne par personne.
 use super::galerie::Galerie;
-use super::{theme, tronque};
+use super::{icone, theme, tronque};
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Align2, Sense, Stroke, pos2, vec2};
 use lazarus_core::modele::{Conversation, IdConv, Reseau};
+use lazarus_core::personnes::Personne;
 
 #[derive(Default)]
 pub struct Filtre {
@@ -45,7 +46,7 @@ pub fn afficher(
     ui: &mut egui::Ui,
     f: &mut Filtre,
     reseaux: &[Reseau],
-    l: &[Conversation],
+    l: &[Personne],
     active: Option<&IdConv>,
     g: &mut Galerie,
 ) -> Option<IdConv> {
@@ -70,7 +71,7 @@ pub fn afficher(
         });
     }
     ui.add_space(4.0);
-    let vus: Vec<&Conversation> = l.iter().filter(|c| f.garde(c)).collect();
+    let vus: Vec<&Personne> = l.iter().filter(|p| p.comptes.iter().any(|c| f.garde(c))).collect();
     if vus.is_empty() {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
@@ -87,24 +88,26 @@ pub fn afficher(
     let h = 68.0;
     ui.spacing_mut().item_spacing.y = 2.0;
     egui::ScrollArea::vertical().id_salt("conversations").auto_shrink([false, false]).show_rows(ui, h, vus.len(), |ui, plage| {
-        for c in &vus[plage] {
-            if ligne(ui, c, h, active == Some(&c.cle), g) {
-                choix = Some(c.cle.clone());
+        for p in &vus[plage] {
+            if ligne(ui, p, h, active.is_some_and(|a| p.a(a)), g) {
+                choix = Some(p.a_ouvrir(f.reseau, active).cle.clone());
             }
         }
     });
     choix
 }
 
-fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool, g: &mut Galerie) -> bool {
+fn ligne(ui: &mut egui::Ui, qui: &Personne, h: f32, active: bool, g: &mut Galerie) -> bool {
     let (r, rep) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let (c, non_lus, plusieurs) = (qui.recente(), qui.non_lus(), qui.comptes.len() > 1);
     rep.widget_info(|| {
-        let nl = if c.non_lus > 0 { format!(", {} non lus", c.non_lus) } else { String::new() };
+        let nl = if non_lus > 0 { format!(", {non_lus} non lus") } else { String::new() };
+        let ou: Vec<_> = qui.comptes.iter().map(|c| c.cle.reseau.nom()).collect();
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
             true,
             active,
-            format!("{} sur {}{nl}, {}", c.titre, c.cle.reseau.nom(), c.apercu),
+            format!("{} sur {}{nl}, {}", qui.nom(), ou.join(" et "), c.apercu),
         )
     });
     let p = ui.painter_at(r);
@@ -116,16 +119,23 @@ fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool, g: &mut Gale
     }
     let v = egui::Rect::from_min_size(r.min + vec2(10.0, 14.0), vec2(40.0, 40.0));
     let fond = if active { theme::accent_wash() } else { theme::PANEL() };
-    g.avatar(ui, v.center(), v.width(), c, fond);
+    g.avatar_personne(ui, v.center(), v.width(), qui, fond);
     let (x, droite) = (v.right() + 12.0, r.right() - 10.0);
-    let nouveau = c.non_lus > 0;
+    let nouveau = non_lus > 0;
     let teinte = if nouveau { theme::ACCENT() } else { theme::MUTED() };
     let heure = p.text(pos2(droite, r.top() + 14.0), Align2::RIGHT_TOP, quand(c.dernier), theme::regular(12.0), teinte);
-    let titre = tronque(&p, &c.titre, theme::bold(15.5), theme::TEXT(), heure.left() - 8.0 - x);
+    // Une personne regroupée montre tous ses réseaux après son nom, et celui du dernier message devant l'aperçu.
+    let mut reseaux: Vec<Reseau> = if plusieurs { qui.comptes.iter().map(|c| c.cle.reseau).collect() } else { vec![] };
+    reseaux.dedup();
+    let place = heure.left() - 8.0 - x - 18.0 * reseaux.len() as f32;
+    let titre = tronque(&p, qui.nom(), theme::bold(15.5), theme::TEXT(), place);
     titre.peindre(&p, pos2(x, r.top() + 12.0));
+    for (i, n) in reseaux.iter().enumerate() {
+        icone::dessiner(&p, pos2(x + titre.galley.size().x + 14.0 + 18.0 * i as f32, r.top() + 21.5), 15.0, *n);
+    }
     let mut fin = droite;
     if nouveau {
-        let g = p.layout_no_wrap(c.non_lus.min(999).to_string(), theme::bold(12.0), theme::ON_FILL());
+        let g = p.layout_no_wrap(non_lus.min(999).to_string(), theme::bold(12.0), theme::ON_FILL());
         let b = egui::Rect::from_min_size(
             pos2(droite - (g.size().x + 12.0).max(20.0), r.top() + 36.0),
             vec2((g.size().x + 12.0).max(20.0), 20.0),
@@ -136,6 +146,11 @@ fn ligne(ui: &mut egui::Ui, c: &Conversation, h: f32, active: bool, g: &mut Gale
     }
     let apercu = if c.apercu.is_empty() { "Aucun message" } else { &c.apercu };
     let ton = if nouveau { theme::TEXT() } else { theme::MUTED() };
+    let mut x = x;
+    if plusieurs {
+        icone::dessiner(&p, pos2(x + 7.0, r.top() + 46.0), 14.0, c.cle.reseau);
+        x += 19.0;
+    }
     tronque(&p, apercu, theme::regular(13.5), ton, fin - x).peindre(&p, pos2(x, r.top() + 37.0));
     rep.clicked()
 }

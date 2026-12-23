@@ -1,9 +1,13 @@
 //! Fil d'une conversation et saisie.
-use super::galerie::{But, Galerie};
+#[cfg(not(target_os = "android"))]
+use super::galerie::But;
+use super::galerie::Galerie;
 use super::{couleur, emoji, icone, liste, theme, tronque};
 use eframe::egui::{self, Key, Modifiers, RichText};
 use lazarus_core::base::Contact;
-use lazarus_core::modele::{Conversation, Etat, Genre, Media, Message, Notes, Reseau};
+use lazarus_core::liens::{self, Apercu};
+use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Notes, Reseau};
+use lazarus_core::personnes::{Personne, ressemblance};
 use std::collections::HashMap;
 
 /// Secondes avant qu'un doigt posé ouvre le menu ; `app.rs` fixe la même durée pour qu'egui n'y voie plus un clic.
@@ -25,6 +29,13 @@ pub struct Actions {
     pub accepter: bool,
     pub bloquer: bool,
     pub verifie: Option<bool>,
+    /// Montrer un autre compte de la même personne.
+    pub aller: Option<IdConv>,
+    /// Ce compte est aussi celui de la personne affichée.
+    pub joindre: Option<IdConv>,
+    pub separer: Option<IdConv>,
+    /// Ticket d'une invitation Lazarus acceptée.
+    pub inviter: Option<String>,
 }
 
 /// Bouton retour 44 x 44, chevron dessiné.
@@ -51,7 +62,8 @@ pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, fi
         }
         ui.vertical(|ui| {
             ui.spacing_mut().interact_size.y = 0.0;
-            tronque(ui.painter(), &c.titre, theme::bold(18.0), theme::TEXT(), ui.available_width()).afficher(ui, false);
+            let large = ui.available_width() - if c.groupe { 0.0 } else { 90.0 };
+            tronque(ui.painter(), &c.titre, theme::bold(18.0), theme::TEXT(), large).afficher(ui, false);
             ui.horizontal(|ui| {
                 // Le médaillon de la photo donne déjà le réseau.
                 if c.avatar.is_none() {
@@ -66,12 +78,105 @@ pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, fi
                 ui.label(RichText::new(t).font(theme::regular(13.0)).color(couleur(c.cle.reseau)));
             });
         });
-        if c.cle.reseau.chiffre() {
+        if !c.groupe {
+            let aide = if c.cle.reseau.chiffre() { "Numéro de sécurité, blocage et autres comptes" } else { "Regrouper ses comptes" };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                a.details |= ui.button(if fiche { "Fermer" } else { "Contact" }).on_hover_text("Numéro de sécurité et blocage").clicked();
+                a.details |= ui.button(if fiche { "Fermer" } else { "Contact" }).on_hover_text(aide).clicked();
             });
         }
     });
+}
+
+/// Un onglet par compte de la personne. Chacun garde son fil : on voit toujours par où part un message.
+pub fn onglets(ui: &mut egui::Ui, c: &Conversation, p: &Personne, a: &mut Actions) {
+    if p.comptes.len() < 2 {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for x in &p.comptes {
+            let r = x.cle.reseau;
+            let mut t = r.nom().to_string();
+            if p.comptes.iter().filter(|y| y.cle.reseau == r).count() > 1 {
+                t = format!("{t}, {}", x.titre.chars().take(24).collect::<String>());
+            }
+            if x.non_lus > 0 {
+                t = format!("{t} ({})", x.non_lus);
+            }
+            let ici = x.cle == c.cle;
+            if ui.selectable_label(ici, t).clicked() && !ici {
+                a.aller = Some(x.cle.clone());
+            }
+        }
+    });
+}
+
+/// Comptes proposés d'un coup : au-delà, chercher va plus vite que parcourir.
+const MAX_PROPOSES: usize = 8;
+
+/// Comptes déjà regroupés, et de quoi en ajouter un.
+fn comptes(ui: &mut egui::Ui, p: &Personne, tous: &[Personne], recherche: &mut String, a: &mut Actions) {
+    let ligne = |ui: &mut egui::Ui, l: &[Conversation], nom: &str, detail: &str, bouton: Option<&str>| {
+        ui.horizontal(|ui| {
+            let mut reseaux: Vec<Reseau> = l.iter().map(|c| c.cle.reseau).collect();
+            reseaux.dedup();
+            for r in reseaux {
+                let (z, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
+                icone::dessiner(ui.painter(), z.center(), 22.0, r);
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.spacing_mut().interact_size.y = 0.0;
+                let large = ui.available_width() - 110.0;
+                tronque(ui.painter(), nom, theme::bold(15.0), theme::TEXT(), large).afficher(ui, false);
+                tronque(ui.painter(), detail, theme::regular(13.0), theme::MUTED(), large).afficher(ui, false);
+            });
+            let droite = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(droite, |ui| bouton.is_some_and(|b| ui.button(b).clicked())).inner
+        })
+        .inner
+    };
+    ui.label(RichText::new("Comptes de cette personne").font(theme::bold(17.0)));
+    ui.add_space(4.0);
+    for c in &p.comptes {
+        let bouton = (p.comptes.len() > 1).then_some("Séparer");
+        if ligne(ui, std::slice::from_ref(c), &c.titre, c.cle.reseau.nom(), bouton) {
+            a.separer = Some(c.cle.clone());
+        }
+        ui.add_space(4.0);
+    }
+    ui.add_space(12.0);
+    ui.label(RichText::new("Ajouter un autre compte").font(theme::bold(15.0)));
+    ui.label(
+        RichText::new("Vérifiez que c'est bien la même personne : chacun choisit son nom. Rien n'est envoyé, et vous pourrez séparer.")
+            .color(theme::MUTED()),
+    );
+    ui.add_space(4.0);
+    let champ = egui::TextEdit::singleline(recherche).id(egui::Id::new("recherche-compte")).hint_text("Chercher un nom");
+    ui.add(champ.desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)));
+    ui.add_space(6.0);
+    let t = recherche.trim().to_lowercase();
+    let garde = |x: &&Personne| {
+        !x.comptes[0].groupe && !x.a(&p.comptes[0].cle) && (t.is_empty() || x.comptes.iter().any(|c| c.titre.to_lowercase().contains(&t)))
+    };
+    let mut l: Vec<(usize, &Personne)> = tous.iter().filter(garde).map(|x| (ressemblance(p, x), x)).collect();
+    // Tri stable : à ressemblance égale, les plus récents restent devant.
+    l.sort_by_key(|x| std::cmp::Reverse(x.0));
+    if l.is_empty() {
+        ui.label(RichText::new("Aucune autre conversation à regrouper.").color(theme::MUTED()));
+    }
+    for (proche, x) in l.iter().take(MAX_PROPOSES) {
+        let mut noms: Vec<_> = x.comptes.iter().map(|c| c.cle.reseau.nom()).collect();
+        noms.dedup();
+        let detail = format!("{}{}", noms.join(", "), if *proche > 0 { ", nom proche" } else { "" });
+        if ligne(ui, &x.comptes, x.nom(), &detail, Some("Regrouper")) {
+            a.joindre = Some(x.comptes[0].cle.clone());
+        }
+        ui.add_space(4.0);
+    }
+    if l.len() > MAX_PROPOSES {
+        ui.label(RichText::new(format!("Et {} autres : cherchez un nom.", l.len() - MAX_PROPOSES)).color(theme::MUTED()));
+    }
 }
 
 /// Remplace la saisie tant que l'inconnu n'est pas accepté.
@@ -88,11 +193,18 @@ pub fn demande(ui: &mut egui::Ui, nom: &str, a: &mut Actions) {
     });
 }
 
-/// Page du contact : numéro de sécurité à comparer, et blocage.
-pub fn fiche(ui: &mut egui::Ui, nom: &str, k: Option<&Contact>, bloquer: &mut bool, a: &mut Actions) {
+/// Page du contact : ses comptes et, sur Lazarus, numéro de sécurité à comparer et blocage.
+pub fn fiche(ui: &mut egui::Ui, f: Fiche, a: &mut Actions) {
+    let Fiche { c, contact: k, qui, tous, recherche, bloquer } = f;
+    let nom = &c.titre;
     egui::ScrollArea::vertical().id_salt("fiche").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_max_width(ui.available_width().min(560.0));
         ui.add_space(8.0);
+        comptes(ui, qui, tous, recherche, a);
+        ui.add_space(20.0);
+        if !c.cle.reseau.chiffre() {
+            return;
+        }
         ui.label(RichText::new("Numéro de sécurité").font(theme::bold(17.0)));
         match k.filter(|k| !k.securite.is_empty()) {
             None => {
@@ -135,6 +247,15 @@ pub fn fiche(ui: &mut egui::Ui, nom: &str, k: Option<&Contact>, bloquer: &mut bo
     });
 }
 
+pub struct Fiche<'a> {
+    pub c: &'a Conversation,
+    pub contact: Option<&'a Contact>,
+    pub qui: &'a Personne,
+    pub tous: &'a [Personne],
+    pub recherche: &'a mut String,
+    pub bloquer: &'a mut bool,
+}
+
 pub struct Saisie<'a> {
     pub brouillon: &'a mut String,
     pub piece: Option<&'a Media>,
@@ -148,7 +269,7 @@ pub struct Saisie<'a> {
 pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) -> egui::Response {
     let Saisie { piece, modifie, reseau, mobile, .. } = s;
     // On ne change que le texte d'un message déjà parti.
-    let images = reseau.envoie_images() && !modifie;
+    let images = !modifie;
     if modifie {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Modifier le message").font(theme::bold(14.0)).color(theme::ACCENT()));
@@ -233,8 +354,25 @@ fn joindre(ui: &mut egui::Ui, r: egui::Rect) -> bool {
 pub struct Vue<'a> {
     pub c: &'a Conversation,
     pub notes: &'a HashMap<String, Notes>,
+    pub invitations: &'a HashMap<String, Invitation>,
+    pub apercus: &'a HashMap<String, Apercu>,
     pub mobile: bool,
 }
+
+/// Message qui porte un ticket Lazarus.
+pub struct Invitation {
+    pub ticket: String,
+    /// Nom que la personne se donne sur Lazarus.
+    pub nom: String,
+    /// Le message sans le ticket, illisible pour un humain.
+    pub texte: String,
+    /// Déjà dans mes contacts.
+    pub connu: bool,
+}
+
+/// Rond de l'auteur, à gauche des messages reçus, et la place qu'il prend.
+const ROND: f32 = 28.0;
+const MARGE: f32 = ROND + 8.0;
 
 pub fn messages(ui: &mut egui::Ui, v: &Vue, l: &[Message], a: &mut Actions, g: &mut Galerie) {
     let c = v.c;
@@ -256,10 +394,37 @@ pub fn messages(ui: &mut egui::Ui, v: &Vue, l: &[Message], a: &mut Actions, g: &
             let sens = if m.moi { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
             ui.with_layout(sens, |ui| {
                 ui.set_max_width(large);
+                let mut large = large;
+                if !m.moi {
+                    let r = marge(ui, ROND);
+                    if ui.is_rect_visible(r) {
+                        g.auteur(ui, r.left_center() + egui::vec2(ROND / 2.0, 0.0), ROND, c, m);
+                    }
+                    large -= MARGE;
+                }
                 bulle(ui, v, m, large, !meme && c.groupe && !m.moi, a, g);
             });
+            if let Some(i) = v.invitations.get(&m.id).filter(|_| !m.moi) {
+                ui.with_layout(sens, |ui| {
+                    marge(ui, 0.0);
+                    ui.vertical(|ui| {
+                        let t = format!("Son nom sur Lazarus : {}", i.nom);
+                        ui.label(RichText::new(t).font(theme::regular(13.0)).color(theme::MUTED()));
+                        if i.connu {
+                            ui.label(RichText::new("Dans vos contacts Lazarus").font(theme::regular(13.0)).color(theme::MUTED()));
+                        } else if theme::bouton(ui, "Accepter", theme::Role::Primary, theme::ACCENT(), false) {
+                            a.inviter = Some(i.ticket.clone());
+                        }
+                    });
+                });
+            }
             if let Some(n) = v.notes.get(&m.id).filter(|n| !n.reactions.is_empty()) {
-                ui.with_layout(sens, |ui| reactions(ui, v, m, &n.reactions, a));
+                ui.with_layout(sens, |ui| {
+                    if !m.moi {
+                        marge(ui, 0.0);
+                    }
+                    reactions(ui, v, m, &n.reactions, a);
+                });
                 ui.add_space(3.0);
             }
             avant = Some(m);
@@ -267,6 +432,14 @@ pub fn messages(ui: &mut egui::Ui, v: &Vue, l: &[Message], a: &mut Actions, g: &
         ui.add_space(8.0);
     });
     menu(ui.ctx(), v, l, a);
+}
+
+/// Décale ce qui suit, sur la même ligne, à droite du rond de l'auteur.
+fn marge(ui: &mut egui::Ui, haut: f32) -> egui::Rect {
+    let x = std::mem::take(&mut ui.spacing_mut().item_spacing.x);
+    let r = ui.allocate_exact_size(egui::vec2(MARGE, haut), egui::Sense::hover()).0;
+    ui.spacing_mut().item_spacing.x = x;
+    r
 }
 
 fn etat(e: Etat) -> (&'static str, egui::Color32) {
@@ -295,12 +468,16 @@ fn bulle(ui: &mut egui::Ui, v: &Vue, m: &Message, large: f32, auteur: bool, a: &
     // La bulle épouse son contenu : on mesure d'abord, sinon un placement à droite l'étirerait.
     let max = (large * 0.78).clamp(120.0, 560.0);
     let mesure = |t: &str, f: egui::FontId, c| emoji::texte(ui.ctx(), t, f, c, egui::text::TextWrapping::wrap_at_width(max));
-    let corps = mesure(&m.texte, emoji::corps(&m.texte, egui::TextStyle::Body.resolve(ui.style())), theme::TEXT());
+    let invitation = v.invitations.get(&m.id);
+    let texte = invitation.map_or(&m.texte, |i| &i.texte);
+    let corps = mesure(texte, emoji::corps(texte, egui::TextStyle::Body.resolve(ui.style())), theme::TEXT());
+    let lien = liens::premier(&m.texte).filter(|_| invitation.is_none());
     let nom = if auteur { m.auteur.as_str() } else { "" };
     let place = m.media.as_ref().map(|k| g.place(k, max));
     let nom = mesure(nom, theme::bold(13.0), theme::ACCENT());
     let pied = mesure(&pied, theme::regular(12.0), if m.moi { etat(m.etat).1 } else { theme::MUTED() });
     let l = [&corps, &nom, &pied].map(|t| t.galley.size().x).into_iter().fold(place.map_or(0.0, |p| p.x), f32::max).ceil() + 1.0;
+    let l = if lien.is_some() { l.max(max.min(340.0)) } else { l };
     let cadre = egui::Frame::new().fill(fond).stroke(egui::Stroke::new(1.0, bord)).corner_radius(14);
     let rep = cadre.inner_margin(egui::Margin::symmetric(13, 8)).show(ui, |ui| {
         ui.allocate_ui_with_layout(egui::vec2(l, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -315,6 +492,9 @@ fn bulle(ui: &mut egui::Ui, v: &Vue, m: &Message, large: f32, auteur: bool, a: &
             // Texte brut : rien de ce qui vient du réseau n'est interprété.
             if !m.texte.is_empty() || m.media.is_none() {
                 corps.afficher(ui, true);
+            }
+            if let Some(x) = &lien {
+                g.carte(ui, m, x, v.apercus.get(&m.id), l);
             }
             pied.afficher(ui, false);
         });
@@ -433,7 +613,7 @@ fn menu(ctx: &egui::Context, v: &Vue, l: &[Message], a: &mut Actions) {
                 }
                 ui.set_width(7.0 * 44.0);
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-                if parti && reseau.reagit_et_modifie() && !k.sur {
+                if parti && !k.sur {
                     ui.horizontal(|ui| {
                         for e in RAPIDES {
                             let choisie = mienne == Some(e);
@@ -484,7 +664,7 @@ fn menu(ctx: &egui::Context, v: &Vue, l: &[Message], a: &mut Actions) {
                 }
                 if m.moi
                     && parti
-                    && reseau.reagit_et_modifie()
+                    && reseau.modifie()
                     && !m.texte.is_empty()
                     && reseau.delai_modifier().is_none_or(|d| age < d)
                     && ligne(ui, "Modifier", theme::TEXT())
@@ -525,7 +705,6 @@ fn pastille(ui: &mut egui::Ui, t: &str, cote: egui::Vec2, corps: f32, choisie: b
 /// Réactions sous la bulle ; toucher la mienne la retire, toucher une autre l'ajoute.
 fn reactions(ui: &mut egui::Ui, v: &Vue, m: &Message, l: &[(String, u32, bool)], a: &mut Actions) {
     ui.spacing_mut().item_spacing.x = 4.0;
-    let active = v.c.cle.reseau.reagit_et_modifie();
     let h = if v.mobile { 32.0 } else { 26.0 };
     let vues = l.iter().take(MAX_PASTILLES);
     // Placées de droite à gauche sous mes messages : on inverse pour garder les plus nombreuses à gauche.
@@ -534,7 +713,7 @@ fn reactions(ui: &mut egui::Ui, v: &Vue, m: &Message, l: &[(String, u32, bool)],
         let t = if *n > 1 { format!("{e} {n}") } else { e.clone() };
         let nom = format!("{e}, {n}{}", if *moi { ", dont vous" } else { "" });
         let rep =
-            pastille(ui, &t, egui::vec2(if *n > 1 { 30.0 + 9.0 * n.to_string().len() as f32 } else { 34.0 }, h), 14.0, *moi, active, &nom);
+            pastille(ui, &t, egui::vec2(if *n > 1 { 30.0 + 9.0 * n.to_string().len() as f32 } else { 34.0 }, h), 14.0, *moi, true, &nom);
         if rep.clicked() {
             a.reagir = Some((m.id.clone(), if *moi { String::new() } else { e.clone() }));
         }

@@ -25,6 +25,20 @@ pub const LU: Operation = Operation {
     champ: "xig_direct_item_seen_mutation_with_slide_messaging_response",
 };
 
+pub const IMAGE: Operation = Operation {
+    nom: "IGDirectMediaSendMutation",
+    numero: "28887524104237595",
+    champ: "xig_direct_media_send_with_slide_messaging_response",
+};
+pub const REACTION: Operation = Operation {
+    nom: "IGDirectReactionSendMutation",
+    numero: "28788023287533800",
+    champ: "xig_direct_reaction_send_with_slide_messaging_response",
+};
+
+pub const PUBLICATION: Operation =
+    Operation { nom: "PolarisPostRootQuery", numero: "29641731862165017", champ: "xdt_api__v1__media__shortcode__web_info" };
+
 /// Réglages que le site joint à ses requêtes.
 fn reglages(mut v: Value, l: &[(&str, Value)]) -> Value {
     for (n, x) in l {
@@ -54,6 +68,22 @@ pub fn fil(conv: &str) -> Value {
     reglages(json!({"min_uq_seq_id": null, "thread_fbid": conv}), &r)
 }
 
+pub fn publication(code: &str) -> Value {
+    let non = |n: &'static str| (n, json!(false));
+    let r = [
+        "PolarisLegalReportEnabled",
+        "PolarisAdDebugToolEnabled",
+        "PolarisShortDramaEnabled",
+        "PolarisProductTagIndicatorEnabled",
+        "PolarisLinksInMediaEnabled",
+        "PolarisFeaturesViewCountEnabled",
+        "PolarisThreadsStyleCommentsEnabled",
+        "PolarisMultiCaptionCarouselEnabled",
+    ]
+    .map(non);
+    reglages(json!({"shortcode": code}), &r)
+}
+
 /// Page plus ancienne d'une conversation.
 pub fn suite(conv: &str, curseur: &str) -> Value {
     let v = json!({"id": conv, "after": curseur, "first": 20, "before": null, "last": null,
@@ -65,6 +95,19 @@ pub fn envoi(conv: &str, t: &str, contexte: &str) -> Value {
     json!({"commands": null, "forwarded_from_thread_id": null, "ig_thread_igid": conv, "is_forwarded_from_own_message": null,
         "mentioned_user_ids": null, "mentions": null, "offline_threading_id": contexte, "recipient_igids": null,
         "replied_to_item_id": null, "reply_to_message_id": null, "send_attribution": null, "text": {"sensitive_string_value": t}})
+}
+
+/// `fichier` : numéro rendu par le dépôt de l'image.
+pub fn envoi_image(conv: &str, fichier: &str, contexte: &str) -> Value {
+    json!({"attachment_fbid": fichier, "forwarded_from_thread_id": null, "is_forwarded_from_own_message": null,
+        "offline_threading_id": contexte, "reply_to_message_id": null, "thread_id": conv})
+}
+
+/// Pose `emoji`, ou retire celui que j'avais mis.
+pub fn reaction(conv: &str, message: &str, emoji: &str, retire: bool) -> Value {
+    let emoji = if emoji == super::contenu::COEUR { "❤" } else { emoji };
+    json!({"input": {"emoji": emoji, "item_id": "", "message_id": message,
+        "reaction_status": if retire { "deleted" } else { "created" }, "thread_id": conv}})
 }
 
 /// `igid` : l'autre identifiant de la conversation, le seul que cette requête accepte.
@@ -100,22 +143,30 @@ impl Jetons {
         &self.lsd
     }
 
-    pub fn forme(&self, o: &Operation, variables: &Value) -> Vec<(&'static str, String)> {
+    /// Ce que porte toute requête du site.
+    pub fn base(&self) -> Vec<(&'static str, String)> {
         let somme: u32 = self.dtsg.bytes().map(u32::from).sum();
         vec![
-            ("av", self.acteur.clone()),
             ("__user", "0".into()),
             ("__a", "1".into()),
             ("__comet_req", "7".into()),
             ("fb_dtsg", self.dtsg.clone()),
             ("jazoest", format!("2{somme}")),
             ("lsd", self.lsd.clone()),
+        ]
+    }
+
+    pub fn forme(&self, o: &Operation, variables: &Value) -> Vec<(&'static str, String)> {
+        let mut l = self.base();
+        l.extend([
+            ("av", self.acteur.clone()),
             ("fb_api_caller_class", "RelayModern".into()),
             ("fb_api_req_friendly_name", o.nom.into()),
             ("server_timestamps", "true".into()),
             ("variables", variables.to_string()),
             ("doc_id", o.numero.into()),
-        ]
+        ]);
+        l
     }
 }
 
@@ -178,11 +229,14 @@ fn image(adresse: &Value, l: &Value, h: &Value) -> Value {
     json!({"image_versions2": {"candidates": [{"url": adresse, "width": l, "height": h}]}})
 }
 
-/// Pièce jointe : pour une vidéo, son image fixe.
+/// Pièce jointe : pour une vidéo, son image fixe et la vidéo elle-même.
 fn piece(p: &Value, video: bool) -> Value {
     let adresse = if video || p["attachment_cdn_url"].is_null() { &p["preview_cdn_url"] } else { &p["attachment_cdn_url"] };
     let mut m = image(adresse, &p["preview_width"], &p["preview_height"]);
     m["media_type"] = json!(if video { 2 } else { 1 });
+    if video && p["attachment_cdn_url"].is_string() {
+        m["video_versions"] = json!([{"url": p["attachment_cdn_url"]}]);
+    }
     m
 }
 
@@ -240,7 +294,7 @@ fn message(n: &Value, qui: &impl Fn(&Value) -> String) -> Value {
                 () if lien.contains("/p/") => "xma_media_share",
                 () => "generic_xma",
             };
-            m[genre] = json!([{"preview_url_info": x["preview_image"], "header_title_text": x["header_title_text"], "title_text": x["title_text"]}]);
+            m[genre] = json!([{"preview_url_info": x["preview_image"], "header_title_text": x["header_title_text"], "title_text": x["title_text"], "target_url": x["target_url"]}]);
             // Souvent le lien partagé lui-même : illisible, et déjà représenté par la vignette.
             if texte(&m["text"]).starts_with("https://") {
                 m["text"] = Value::Null;
@@ -300,7 +354,7 @@ mod tests {
                 json!({"__typename": "SlideMessageVideosContent", "videos": [image("XFBSlideVideoAttachment")]}),
                 "",
                 Genre::Video,
-                "https://a.fbcdn.net/petite",
+                "https://a.fbcdn.net/petite\nhttps://a.fbcdn.net/grande",
             ),
             (
                 json!({"__typename": "SlideMessageMultiMediaContent", "ordered_photo_video_attachments": [photo, photo, photo]}),
@@ -315,6 +369,12 @@ mod tests {
                 "https://a.fbcdn.net/g",
             ),
             (xma("https://www.instagram.com/reel/a/"), "Reel de zoe\nà la mer", Genre::Image, "https://a.cdninstagram.com/x"),
+            (
+                xma("https://www.instagram.com/reel/CDUMkliABpa/"),
+                "Reel de zoe\nà la mer",
+                Genre::Video,
+                "https://a.cdninstagram.com/x\ncode:CDUMkliABpa",
+            ),
             (xma("https://www.instagram.com/p/a/"), "Publication de zoe\nà la mer", Genre::Image, "https://a.cdninstagram.com/x"),
         ] {
             let f = fil_de(json!([{"id": "mid.1", "sender_fbid": "92", "timestamp_ms": "6", "text_body": "", "content": c}]));
@@ -341,7 +401,7 @@ mod tests {
         };
         let f = fil_de(json!([texte("92", "6")]));
         assert_eq!((f["items"][0]["user_id"].as_str(), f["read_state"].as_i64()), (Some("2000"), Some(1)));
-        assert_eq!(reactions(&f["items"][0], "1000"), [("❤".to_string(), 1, true)]);
+        assert_eq!(reactions(&f["items"][0], "1000"), [(super::super::contenu::COEUR.to_string(), 1, true)]);
         assert_eq!((f["last_seen_at"]["2000"]["timestamp"].as_i64(), f["igid"].as_str()), (Some(7000), Some("3402")));
         // Lu, ou dernier message de moi : rien à signaler.
         assert_eq!(fil_de(json!([texte("92", "5")]))["read_state"], 0);

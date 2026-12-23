@@ -114,13 +114,15 @@ async fn piloter<S: Session>(s: Arc<S>, rx: Arc<Mutex<mpsc::UnboundedReceiver<Co
                     e.etat(EtatConnexion::Absent);
                     (actif, attente) = (false, None);
                 }
-                Commande::ChargerMedia { conv, id, .. } => e.emettre(Evenement::MediaEchec { conv, id }),
+                Commande::ChargerMedia { conv, id, .. } | Commande::ChargerFilm { conv, id, .. } => {
+                    e.emettre(Evenement::MediaEchec { conv, id })
+                }
                 Commande::Reagir { conv, id, .. } => {
                     e.emettre(Evenement::Reaction { conv, id, auteur: String::new(), emoji: String::new() });
                     e.emettre(Evenement::Avis("Hors ligne. Réessayez une fois la connexion revenue.".into()));
                 }
                 // Un clic sans effet et sans explication serait pire qu'un refus.
-                Commande::AjouterContact(_)
+                Commande::AjouterContact(..)
                 | Commande::AccepterContact { .. }
                 | Commande::BloquerContact { .. }
                 | Commande::Supprimer { .. }

@@ -347,6 +347,19 @@ impl Vie {
                     Some(Commande::RetrouverMedias { conv, avant }) => {
                         self.taches.spawn(retrouver::demander(self.medias.clone(), self.demandes.clone(), conv, avant));
                     }
+                    Some(Commande::ChercherNumero(n)) => {
+                        let (client, e) = (self.client.clone(), self.e.clone());
+                        self.taches.spawn(async move {
+                            let j = Jid::pn(&*n);
+                            let r = tokio::time::timeout(DELAI, client.contacts().is_on_whatsapp(std::slice::from_ref(&j))).await;
+                            let r = match r {
+                                // WhatsApp peut corriger le numéro (neuvième chiffre au Brésil).
+                                Ok(Ok(l)) => Ok(l.iter().find(|x| x.is_registered).map(|x| if x.jid.is_pn() { &x.jid } else { &j }.to_non_ad_string())),
+                                _ => Err(()),
+                            };
+                            e.emettre(Evenement::Numero(r));
+                        });
+                    }
                     // L'historique arrive de lui-même après l'appairage.
                     Some(_) => {}
                 }
@@ -391,6 +404,9 @@ impl Vie {
             Event::Connected(_) => {
                 self.noms_modifies = true; // crée le témoin « compte relié »
                 self.sauver_noms();
+                if let Some(j) = self.client.pn() {
+                    self.e.emettre(Evenement::Identite { nom: self.client.push_name(), numero: j.user_base().to_string() });
+                }
                 let compte = match (self.client.push_name(), self.client.pn()) {
                     (n, _) if !n.is_empty() => n,
                     (_, Some(j)) => format!("+{}", j.user_base()),

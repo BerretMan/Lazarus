@@ -1,28 +1,43 @@
 //! État de l'application et boucle d'affichage.
-use crate::ui::galerie::{But, Galerie};
-use crate::ui::{comptes, emoji, fil, liste, theme};
+use crate::maj::Maj;
+use crate::ui::galerie::{But, Galerie, Ordre};
+use crate::ui::{comptes, emoji, fil, liste, parametres, theme};
 use crate::{clipboard, insets, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
 use lazarus_core::base::{Contact, EtatContact};
 use lazarus_core::connecteur::Commande;
-use lazarus_core::connecteur::EtatConnexion;
 use lazarus_core::hub::Hub;
-use lazarus_core::modele::{Conversation, IdConv, Media, Message, Notes, Reseau};
+use lazarus_core::invitation;
+use lazarus_core::liens::Apercu;
+use lazarus_core::modele::{IdConv, Media, Message, Notes, Reseau};
+use lazarus_core::personnes::Personne;
 use std::collections::HashMap;
 use std::time::Duration;
 
 const MOBILE: f32 = 768.0;
 const MAX_MESSAGES: u32 = 400;
 
+/// Ce qu'affiche le grand panneau.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Fil,
+    Comptes,
+    Parametres,
+}
+
 pub struct App {
     hub: Hub,
-    conversations: Vec<Conversation>,
+    personnes: Vec<Personne>,
     active: Option<IdConv>,
     messages: Vec<Message>,
     notes: HashMap<String, Notes>,
+    invitations: HashMap<String, fil::Invitation>,
+    apercus: HashMap<String, Apercu>,
     /// Contact Lazarus de la conversation ouverte.
     contact: Option<Contact>,
     fiche: bool,
+    /// Compte cherché dans la fiche, pour le regrouper.
+    recherche: String,
     bloquer: bool,
     brouillon: String,
     /// Image prête à partir avec le prochain message.
@@ -32,7 +47,9 @@ pub struct App {
     galerie: Galerie,
     filtre: liste::Filtre,
     comptes: comptes::Comptes,
-    voir_comptes: bool,
+    parametres: parametres::Parametres,
+    page: Page,
+    maj: Maj,
     avis: Option<(String, f64)>,
     focus_saisie: bool,
     // Suivi du système
@@ -46,23 +63,29 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(hub: Hub) -> Self {
+    /// `rt` : pour les mises à jour ; le reste du réseau appartient aux connecteurs.
+    pub fn new(hub: Hub, rt: tokio::runtime::Handle) -> Self {
         let mut a = Self {
             galerie: Galerie::new(hub.medias().clone()),
             piece: None,
             hub,
-            conversations: vec![],
+            personnes: vec![],
             active: None,
             messages: vec![],
             notes: HashMap::new(),
+            invitations: HashMap::new(),
+            apercus: HashMap::new(),
             modifie: None,
             contact: None,
             fiche: false,
+            recherche: String::new(),
             bloquer: false,
             brouillon: String::new(),
             filtre: Default::default(),
             comptes: Default::default(),
-            voir_comptes: false,
+            parametres: Default::default(),
+            page: Page::Fil,
+            maj: Maj::new(rt),
             avis: None,
             focus_saisie: false,
             marges: ([0.0; 4], -10.0),
@@ -78,7 +101,9 @@ impl App {
         let r = a.hub.base().reglage("emojis");
         emoji::charger(a.signaler(r));
         a.recharger();
-        a.voir_comptes = a.conversations.is_empty();
+        if a.personnes.is_empty() {
+            a.page = Page::Comptes;
+        }
         a
     }
 
@@ -91,13 +116,16 @@ impl App {
     }
 
     fn recharger(&mut self) {
-        let l = self.hub.conversations();
-        self.conversations = self.signaler(l);
+        let l = self.hub.base().personnes();
+        self.personnes = self.signaler(l);
         if let Some(c) = &self.active {
             let m = self.hub.base().messages(c, MAX_MESSAGES);
             let n = self.hub.base().notes(c);
+            let p = self.hub.base().apercus(c);
             self.messages = self.signaler(m);
             self.notes = self.signaler(n);
+            self.apercus = self.signaler(p);
+            self.invitations = self.lire_invitations();
             if let Some(c) = self.active.clone().filter(|c| c.reseau.chiffre()) {
                 let k = self.hub.base().contact(&c.id);
                 self.contact = self.signaler(k);
@@ -105,9 +133,24 @@ impl App {
         }
     }
 
+    /// Seulement dans une conversation à deux : dans un groupe, on ne saurait pas à qui répondre.
+    fn lire_invitations(&mut self) -> HashMap<String, fil::Invitation> {
+        let groupe = |c: &IdConv| self.personnes.iter().any(|p| p.a(c) && p.comptes[0].groupe);
+        if self.active.as_ref().is_none_or(|c| c.reseau.chiffre() || groupe(c)) {
+            return HashMap::new();
+        }
+        let mut l = HashMap::new();
+        for m in &self.messages {
+            let Some((t, texte)) = invitation::extraire(&m.texte) else { continue };
+            let connu = self.hub.base().contact(&t.contact()).ok().flatten().is_some_and(|k| k.etat == EtatContact::Accepte);
+            l.insert(m.id.clone(), fil::Invitation { ticket: t.ecrire(), nom: t.nom, texte, connu });
+        }
+        l
+    }
+
     fn suivre_liaisons(&mut self, l: &[Reseau]) {
         for r in l {
-            self.galerie.liaison(*r, matches!(self.hub.etat(*r), EtatConnexion::Connecte { .. }));
+            self.galerie.liaison(*r, &self.hub.etat(*r));
         }
     }
 
@@ -123,10 +166,6 @@ impl App {
         for (but, p) in self.galerie.pieces() {
             let reseau = match (but, &self.active) {
                 (But::Profil, _) => Reseau::Lazarus,
-                (But::Message, Some(c)) if !c.reseau.envoie_images() => {
-                    self.avis = Some((format!("Lazarus ne sait pas encore envoyer d'images sur {}.", c.reseau.nom()), 0.0));
-                    continue;
-                }
                 (But::Message, Some(c)) => c.reseau,
                 (But::Message, None) => continue,
             };
@@ -149,7 +188,7 @@ impl App {
             }
         }
         for f in ctx.input(|i| i.raw.dropped_files.clone()).into_iter().filter_map(|f| f.path) {
-            if self.active.is_some() && !self.voir_comptes {
+            if self.active.is_some() && self.page == Page::Fil {
                 self.galerie.deposer(ctx, But::Message, f);
             }
         }
@@ -161,15 +200,18 @@ impl App {
                 egui::Event::Paste(_) | egui::Event::Key { key: egui::Key::V, pressed: true, .. } => self.v_connu = true,
                 egui::Event::Key { key: egui::Key::V, pressed: false, .. } => {
                     let connu = std::mem::take(&mut self.v_connu);
-                    if !connu && self.active.is_some() && !self.voir_comptes {
+                    if !connu && self.active.is_some() && self.page == Page::Fil {
                         self.galerie.coller(ctx);
                     }
                 }
                 _ => {}
             }
         }
-        for (r, c) in std::mem::take(&mut self.galerie.ordres) {
-            self.hub.commander(r, c);
+        for o in std::mem::take(&mut self.galerie.ordres) {
+            match o {
+                Ordre::Connecteur(r, c) => self.hub.commander(r, c),
+                Ordre::Lien { conv, id, url, film } => self.hub.demander_lien(&conv, &id, &url, film),
+            }
         }
         if let Some(t) = self.galerie.avis.take() {
             self.avis = Some((t, 0.0));
@@ -208,10 +250,12 @@ impl App {
         self.modifie = None;
         self.retirer_piece();
         self.avis = None;
-        self.voir_comptes = false;
+        self.page = Page::Fil;
         self.messages.clear();
         self.brouillon.clear();
+        self.recherche.clear();
         (self.contact, self.fiche, self.bloquer) = (None, false, false);
+        self.galerie.quitter();
         self.active = c;
         if let Some(c) = self.active.clone() {
             let (o, b) = (self.hub.ouvrir(&c), self.hub.base().brouillon(&c));
@@ -230,7 +274,7 @@ impl App {
         }
         let devant = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         for m in &r.nouveaux {
-            if devant && self.active.as_ref() == Some(&m.conv) && !self.voir_comptes {
+            if devant && self.active.as_ref() == Some(&m.conv) && self.page == Page::Fil {
                 let l = self.hub.lire(&m.conv);
                 self.signaler(l);
             } else {
@@ -238,14 +282,15 @@ impl App {
                 notify::notifier(if m.auteur.is_empty() { m.conv.reseau.nom() } else { &m.auteur }, texte);
             }
         }
+        // Avant l'avis : changer de conversation efface celui qui est affiché.
+        if r.ouvrir.is_some() {
+            self.choisir(r.ouvrir);
+        }
         if let Some((res, t)) = r.avis.last() {
             self.avis = Some((format!("{} : {t}", res.nom()), 0.0));
         }
         if r.change {
             self.recharger();
-        }
-        if r.ouvrir.is_some() {
-            self.choisir(r.ouvrir);
         }
     }
 
@@ -310,24 +355,69 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Lazarus").font(theme::bold(20.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.selectable_label(self.voir_comptes, "Comptes").clicked() {
-                    self.voir_comptes = !self.voir_comptes;
+                for (p, nom) in [(Page::Parametres, "Paramètres"), (Page::Comptes, "Comptes")] {
+                    if ui.selectable_label(self.page == p, nom).clicked() {
+                        self.basculer(p);
+                    }
                 }
             });
         });
+        if let Some(a) = parametres::bandeau(ui, &self.maj) {
+            self.agir_maj(ui.ctx(), a);
+        }
         // Un filtre sans conversation ne mènerait à rien.
         let mut reseaux = self.hub.reseaux();
-        reseaux.retain(|r| self.conversations.iter().any(|c| c.cle.reseau == *r));
-        let choix = liste::afficher(ui, &mut self.filtre, &reseaux, &self.conversations, self.active.as_ref(), &mut self.galerie);
+        reseaux.retain(|r| self.personnes.iter().flat_map(|p| &p.comptes).any(|c| c.cle.reseau == *r));
+        let choix = liste::afficher(ui, &mut self.filtre, &reseaux, &self.personnes, self.active.as_ref(), &mut self.galerie);
         if choix.is_some() {
             self.choisir(choix);
+        }
+    }
+
+    fn basculer(&mut self, p: Page) {
+        self.page = if self.page == p { Page::Fil } else { p };
+    }
+
+    fn agir_maj(&mut self, ctx: &egui::Context, a: parametres::Action) {
+        match a {
+            parametres::Action::Verifier => self.maj.verifier(ctx, true),
+            parametres::Action::Installer => self.maj.installer(ctx),
+            parametres::Action::Redemarrer => self.maj.redemarrer(ctx),
+            parametres::Action::Auto(oui) => {
+                let r = self.hub.base().regler(parametres::MAJ_AUTO, if oui { "" } else { "non" });
+                self.signaler(r);
+            }
+        }
+    }
+
+    fn maj_auto(&self) -> bool {
+        self.hub.base().reglage(parametres::MAJ_AUTO).ok().flatten().as_deref() != Some("non")
+    }
+
+    fn panneau_page(&mut self, ui: &mut egui::Ui, mobile: bool) {
+        match self.page {
+            Page::Fil => self.panneau_fil(ui, mobile),
+            Page::Comptes => self.panneau_comptes(ui, mobile),
+            Page::Parametres => {
+                ui.horizontal(|ui| {
+                    if mobile && fil::retour(ui) {
+                        self.page = Page::Fil;
+                    }
+                    ui.label(RichText::new("Paramètres").font(theme::bold(20.0)));
+                });
+                ui.add_space(6.0);
+                let auto = self.maj_auto();
+                if let Some(a) = self.parametres.afficher(ui, &self.maj, auto) {
+                    self.agir_maj(ui.ctx(), a);
+                }
+            }
         }
     }
 
     fn panneau_comptes(&mut self, ui: &mut egui::Ui, mobile: bool) {
         ui.horizontal(|ui| {
             if mobile && fil::retour(ui) {
-                self.voir_comptes = false;
+                self.page = Page::Fil;
             }
             ui.label(RichText::new("Comptes").font(theme::bold(20.0)));
         });
@@ -358,21 +448,38 @@ impl App {
                 }
                 self.recharger();
             }
+            Some(comptes::Action::Inviter(n)) => {
+                let r = self.hub.inviter_numero(&n);
+                self.comptes.invite(r);
+            }
             Some(comptes::Action::RetirerPhoto) => self.changer_photo(None),
             None => {}
         }
     }
 
     fn panneau_fil(&mut self, ui: &mut egui::Ui, mobile: bool) {
-        let Some(c) = self.active.as_ref().and_then(|a| self.conversations.iter().find(|c| c.cle == *a)).cloned() else {
+        let ouverte = self.active.as_ref().and_then(|a| {
+            let p = self.personnes.iter().find(|p| p.a(a))?;
+            Some((p.comptes.iter().find(|c| c.cle == *a)?.clone(), p.clone()))
+        });
+        let Some((c, qui)) = ouverte else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Choisissez une conversation.").color(theme::MUTED())));
             return;
         };
         let mut a = fil::Actions::default();
         fil::entete(ui, &c, self.contact.as_ref(), self.fiche, mobile, &mut a, &mut self.galerie);
+        fil::onglets(ui, &c, &qui, &mut a);
         ui.separator();
         if self.fiche {
-            fil::fiche(ui, &c.titre, self.contact.as_ref(), &mut self.bloquer, &mut a);
+            let f = fil::Fiche {
+                c: &c,
+                contact: self.contact.as_ref(),
+                qui: &qui,
+                tous: &self.personnes,
+                recherche: &mut self.recherche,
+                bloquer: &mut self.bloquer,
+            };
+            fil::fiche(ui, f, &mut a);
         } else {
             let demande = self.contact.as_ref().is_some_and(|k| k.etat == EtatContact::Demande);
             egui::Panel::bottom("saisie").frame(egui::Frame::new().inner_margin(Margin::symmetric(0, 8))).show_separator_line(false).show(
@@ -405,12 +512,35 @@ impl App {
                     }
                 },
             );
-            let v = fil::Vue { c: &c, notes: &self.notes, mobile };
+            let v = fil::Vue { c: &c, notes: &self.notes, invitations: &self.invitations, apercus: &self.apercus, mobile };
             fil::messages(ui, &v, &self.messages, &mut a, &mut self.galerie);
         }
 
         if a.details {
             (self.fiche, self.bloquer) = (!self.fiche, false);
+        }
+        if let Some(x) = a.aller {
+            self.choisir(Some(x));
+            return;
+        }
+        if let Some(x) = a.joindre {
+            let r = self.hub.base().regrouper(&c.cle, &x);
+            self.signaler(r);
+            self.recherche.clear();
+            self.recharger();
+        }
+        if let Some(t) = a.inviter {
+            let r = self.hub.accepter_invitation(&c.cle, &t);
+            if !self.signaler(r) {
+                self.page = Page::Comptes;
+                self.avis = Some(("Créez votre compte Lazarus, puis revenez accepter l'invitation.".into(), 0.0));
+            }
+            self.recharger();
+        }
+        if let Some(x) = a.separer {
+            let r = self.hub.base().separer(&x);
+            self.signaler(r);
+            self.recharger();
         }
         if let Some(v) = a.verifie {
             let r = self.hub.base().verifier_contact(&c.cle.id, v);
@@ -536,6 +666,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.relever(&ctx);
         self.suivre_images(&ctx);
+        if self.maj.a_verifier() && self.maj_auto() {
+            self.maj.verifier(&ctx, false);
+        }
         let t = ctx.input(|i| i.time);
         if t - self.marges.1 < 0.6 {
             ctx.request_repaint(); // clavier en mouvement
@@ -550,10 +683,10 @@ impl eframe::App for App {
         {
             if self.galerie.agrandie() {
                 self.galerie.fermer();
-            } else if self.modifie.is_some() && !self.voir_comptes {
+            } else if self.modifie.is_some() && self.page == Page::Fil {
                 self.finir_modification();
-            } else if self.voir_comptes {
-                self.voir_comptes = false;
+            } else if self.page != Page::Fil {
+                self.page = Page::Fil;
             } else if self.fiche {
                 self.fiche = false;
             } else if mobile && self.active.is_some() {
@@ -565,7 +698,7 @@ impl eframe::App for App {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("recherche")));
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-            self.voir_comptes = !self.voir_comptes;
+            self.basculer(Page::Comptes);
         }
         // Marges système (encoche, barre de navigation, clavier).
         let vue = ctx.viewport_rect();
@@ -582,14 +715,9 @@ impl eframe::App for App {
         }
         let cadre = egui::Frame::new().fill(theme::CARBON()).inner_margin(marge);
         if mobile {
-            egui::CentralPanel::default().frame(cadre).show(ui, |ui| {
-                if self.voir_comptes {
-                    self.panneau_comptes(ui, true);
-                } else if self.active.is_some() {
-                    self.panneau_fil(ui, true);
-                } else {
-                    self.panneau_liste(ui);
-                }
+            egui::CentralPanel::default().frame(cadre).show(ui, |ui| match self.page {
+                Page::Fil if self.active.is_none() => self.panneau_liste(ui),
+                _ => self.panneau_page(ui, true),
             });
         } else {
             egui::Panel::left("liste")
@@ -597,9 +725,7 @@ impl eframe::App for App {
                 .size_range(260.0..=460.0)
                 .frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(marge))
                 .show(ui, |ui| self.panneau_liste(ui));
-            egui::CentralPanel::default()
-                .frame(cadre)
-                .show(ui, |ui| if self.voir_comptes { self.panneau_comptes(ui, false) } else { self.panneau_fil(ui, false) });
+            egui::CentralPanel::default().frame(cadre).show(ui, |ui| self.panneau_page(ui, false));
         }
         self.galerie.agrandissement(&ctx, mobile);
         self.bandeau(&ctx);

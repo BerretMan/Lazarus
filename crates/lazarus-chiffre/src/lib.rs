@@ -6,7 +6,6 @@ pub mod piece;
 mod relais;
 pub use relais::RELAIS_PUBLIC;
 pub mod service;
-pub mod ticket;
 
 pub(crate) fn hex(b: &[u8]) -> String {
     use std::fmt::Write;

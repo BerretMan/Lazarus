@@ -24,6 +24,22 @@ CREATE TABLE IF NOT EXISTS contacts(
 CREATE TABLE IF NOT EXISTS reactions(
   reseau TEXT NOT NULL, conv TEXT NOT NULL, message TEXT NOT NULL, auteur TEXT NOT NULL, emoji TEXT NOT NULL,
   nombre INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(reseau, conv, message, auteur, emoji)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS personnes(
+  reseau TEXT NOT NULL, conv TEXT NOT NULL, personne INTEGER NOT NULL, PRIMARY KEY(reseau, conv)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS personnes_oubli AFTER DELETE ON conversations
+  BEGIN DELETE FROM personnes WHERE reseau=OLD.reseau AND conv=OLD.id; END;
+CREATE TABLE IF NOT EXISTS invitations(
+  reseau TEXT NOT NULL, conv TEXT NOT NULL, date INTEGER NOT NULL, PRIMARY KEY(reseau, conv)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS invitations_oubli AFTER DELETE ON conversations
+  BEGIN DELETE FROM invitations WHERE reseau=OLD.reseau AND conv=OLD.id; END;
+CREATE TABLE IF NOT EXISTS apercus(
+  reseau TEXT NOT NULL, conv TEXT NOT NULL, message TEXT NOT NULL, url TEXT NOT NULL, site TEXT NOT NULL, titre TEXT NOT NULL,
+  description TEXT NOT NULL, image TEXT NOT NULL, film TEXT NOT NULL, large INTEGER NOT NULL, haut INTEGER NOT NULL,
+  lisible INTEGER NOT NULL, PRIMARY KEY(reseau, conv, message)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS apercus_oubli AFTER DELETE ON messages
+  BEGIN DELETE FROM apercus WHERE reseau=OLD.reseau AND conv=OLD.conv AND message=OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS apercus_suivi AFTER UPDATE OF id ON messages
+  BEGIN UPDATE OR REPLACE apercus SET message=NEW.id WHERE reseau=OLD.reseau AND conv=OLD.conv AND message=OLD.id; END;
 CREATE TABLE IF NOT EXISTS reglages(cle TEXT PRIMARY KEY, valeur TEXT NOT NULL) WITHOUT ROWID;
 ";
 
@@ -246,7 +262,9 @@ impl Base {
             self.cx.prepare_cached(sql)?.query_map(params![r, id, conv], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Res<_>>()?;
         for (conv, fichier) in l {
             self.cx.execute("DELETE FROM reactions WHERE reseau=?1 AND conv=?2 AND message=?3", params![r, conv, id])?;
-            self.supprimer_message(&IdConv::new(reseau, conv), id)?;
+            let c = IdConv::new(reseau, conv);
+            self.oublier_apercu(&c, id)?;
+            self.supprimer_message(&c, id)?;
             self.medias.supprimer(&fichier);
         }
         Ok(())
@@ -306,8 +324,19 @@ impl Base {
     }
 
     pub fn media_pret(&self, c: &IdConv, id: &str, fichier: &str) -> Res<()> {
+        let cle = params![c.reseau.cle(), c.id, id];
+        // La vidéo prend la place de son image fixe.
+        let sql = "SELECT m_fichier FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_fichier<>''";
+        let ancien: Option<String> = self.cx.query_row(sql, cle, |r| r.get(0)).optional()?;
         let sql = "UPDATE messages SET m_fichier=?4 WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_genre<>0";
-        self.cx.execute(sql, params![c.reseau.cle(), c.id, id, fichier]).map(drop)
+        self.cx.execute(sql, params![c.reseau.cle(), c.id, id, fichier])?;
+        if let Some(a) = ancien.filter(|a| a != fichier) {
+            let sql = "SELECT EXISTS(SELECT 1 FROM messages WHERE m_fichier=?1)";
+            if !self.cx.query_row(sql, [&a], |r| r.get::<_, bool>(0))? {
+                self.medias.supprimer(&a);
+            }
+        }
+        Ok(())
     }
 
     /// Remplace la photo de profil ; renvoie l'ancien fichier, devenu inutile.
@@ -424,6 +453,13 @@ pub fn enregistrer_message(cx: &Connection, m: &Message, compter: bool) -> Res<b
              WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_fichier='' AND ?8<>''",
             params![r, m.conv.id, m.id, m.texte, genre, large, haut, reference],
         )?;
+        // Son image est déjà là, mais c'était une vidéo : de quoi la charger.
+        if k.is_some_and(|k| k.genre == Genre::Video) {
+            cx.execute(
+                "UPDATE messages SET m_genre=?4,m_ref=?5 WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_fichier<>'' AND m_genre<>0 AND ?5<>''",
+                params![r, m.conv.id, m.id, genre, reference],
+            )?;
+        }
     }
     if nouveau {
         cx.execute(

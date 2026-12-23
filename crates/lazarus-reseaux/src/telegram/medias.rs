@@ -32,9 +32,17 @@ pub struct Reference {
     vignette: String,
     taille: u64,
     dc: i32,
+    /// Taille du document entier quand `vignette` n'en montre que l'image fixe.
+    #[serde(default)]
+    entier: u64,
 }
 
 impl Reference {
+    /// La vidéo elle-même, et non son image fixe.
+    fn film(self) -> Self {
+        Self { vignette: String::new(), taille: self.entier.max(if self.vignette.is_empty() { self.taille } else { 0 }), ..self }
+    }
+
     pub fn lire(s: &str) -> Option<Self> {
         serde_json::from_str(s).ok()
     }
@@ -152,6 +160,7 @@ fn photo(p: &tl::types::Photo) -> Option<Media> {
         vignette: t.nom,
         taille: t.octets,
         dc: p.dc_id,
+        entier: 0,
     };
     Some(Media { genre: Genre::Image, largeur: t.l, hauteur: t.h, reference: r.ecrire(), fichier: None })
 }
@@ -181,7 +190,7 @@ fn document(d: Option<&tl::enums::Document>) -> Jointe {
         // Autocollants animés (TGS, WebM) : l'appli ne sait pas les jouer, leur vignette fixe suffit.
         Some(_) => (Genre::Image, if mime == "image/webp" { entier() } else { vignette() }),
         None if mime == "image/gif" || (anime && mime == "video/mp4") => (Genre::Gif, entier()),
-        // L'appli ne lit pas les vidéos : télécharger l'aperçu, pas des mégaoctets inutiles.
+        // L'image fixe d'abord : la vidéo ne vient qu'à la demande.
         None if video || mime.starts_with("video/") => (Genre::Video, vignette().or_else(entier)),
         None if image && taille <= MAX as u64 => (Genre::Image, entier()),
         None if mime.starts_with("image/") => (Genre::Image, vignette()),
@@ -207,6 +216,7 @@ fn document(d: Option<&tl::enums::Document>) -> Jointe {
         vignette: choisie,
         taille: octets,
         dc: d.dc_id,
+        entier: taille,
     };
     Jointe::Media(Media { genre, largeur, hauteur, reference: r.ecrire(), fichier: None })
 }
@@ -281,8 +291,9 @@ pub async fn simple(c: &Client, f: &Fichier, max: usize) -> Result<Vec<u8>, Stri
 }
 
 /// Média d'un message ; si sa preuve a expiré, relit le message une fois.
-pub async fn telecharger(c: &Client, pair: Option<PeerRef>, id: &str, reference: &str) -> Result<Vec<u8>, String> {
-    let mut r = Reference::lire(reference).ok_or("référence illisible")?;
+pub async fn telecharger(c: &Client, pair: Option<PeerRef>, id: &str, reference: &str, film: bool) -> Result<Vec<u8>, String> {
+    let choisir = |r: Reference| if film { r.film() } else { r };
+    let mut r = choisir(Reference::lire(reference).ok_or("référence illisible")?);
     let (mut o, mut n, mut relu) = (vec![], 0, false);
     loop {
         if r.taille > MAX as u64 {
@@ -294,7 +305,7 @@ pub async fn telecharger(c: &Client, pair: Option<PeerRef>, id: &str, reference:
             Err(Rate::Perimee) => {}
         }
         relu = true;
-        let neuve = relire(c, pair.ok_or("conversation inconnue")?, id).await?;
+        let neuve = choisir(relire(c, pair.ok_or("conversation inconnue")?, id).await?);
         if !neuve.meme_fichier(&r) {
             (o, n) = (vec![], 0);
         }
@@ -576,7 +587,7 @@ pub(super) mod tests {
     async fn media_trop_gros_refuse() {
         // Avant : la taille annoncée suffit, sans aucune requête.
         let (m, _) = media(&msg_doc("video/mp4", MAX as i64 + 1, vec![video(1, 1), Attribut::Animated], None));
-        assert_eq!(telecharger(&hors_ligne(), None, "1", &m.reference).await, Err("trop gros".into()));
+        assert_eq!(telecharger(&hors_ligne(), None, "1", &m.reference, false).await, Err("trop gros".into()));
         // Pendant : la taille annoncée mentait.
         let mut o = vec![];
         assert!(ajouter(&mut o, &[0; 6], 10));

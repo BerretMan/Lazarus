@@ -7,10 +7,20 @@ Une seule application, sur Linux et Android, pour :
 
 > Projet en développement. Voir « Limites » avant de lui confier quoi que ce soit d'important.
 
+## Installer
+
+Dans la [dernière version](https://github.com/BerretMan/Lazarus/releases/latest) :
+
+- **Android** : ouvrir `lazarus.apk` sur le téléphone et accepter l'installation.
+- **Linux** : télécharger `lazarus-linux-x86_64.tar.gz`, puis `tar xzf lazarus-linux-x86_64.tar.gz && ./lazarus-linux-x86_64/install.sh`.
+
+Lazarus cherche ensuite les nouvelles versions tout seul. Sur Linux il les installe pour le prochain lancement ; sur Android il propose, et le système demande votre accord. Cela se coupe dans « Paramètres ».
+
 ## Messagerie chiffrée
 
 Lazarus utilise [libsignal](https://github.com/signalapp/libsignal), la bibliothèque de Signal : PQXDH, Double Ratchet et SPQR (résistance aux ordinateurs quantiques).
-Il n'y a ni numéro ni e-mail. On ajoute un contact avec son **ticket** (QR code ou texte), qui contient l'empreinte de sa clé.
+On crée son compte avec un simple nom. On ajoute quelqu'un avec son **numéro de téléphone**, si WhatsApp est relié des deux côtés : Lazarus lui envoie une invitation par WhatsApp, et la personne n'a qu'à l'accepter dans son Lazarus.
+L'invitation porte un **ticket**, qui contient l'empreinte de la clé. Sans WhatsApp, on peut échanger les tickets soi-même (QR code ou texte). Le relais ne voit jamais de numéro.
 
 Les messages passent par un petit **relais** (`server/`), qui les garde jusqu'à leur réception, 30 jours au plus.
 
@@ -30,12 +40,15 @@ Qui exploite le relais peut toutefois rapprocher les adresses IP et les horaires
 - Lazarus n'ajoute aucun chiffrement à WhatsApp, Telegram ou Instagram.
 - Un compte Lazarus vit sur un seul appareil. Le perdre, c'est perdre le compte. PC et téléphone sont deux contacts distincts.
 - Instagram passe par l'interface non documentée de son site : relève toutes les 45 s environ, et elle peut cesser de marcher sans prévenir. La connexion se fait dans une fenêtre Chrome ou Chromium séparée, sur le site d'Instagram, ou en collant le cookie `sessionid`.
-- Images, GIF et photos de profil sont reçus partout ; l'envoi d'images marche partout sauf sur Instagram. Réactions et modifications : WhatsApp et Telegram pour l'instant.
-- Pas encore de groupes chiffrés, d'envoi de médias, d'appels, ni de réception Android quand l'appli est fermée.
+- Les comptes d'une même personne se regroupent à la main, depuis le bouton « Contact » d'une conversation. Chaque réseau garde son propre fil, en onglets ; ce regroupement reste sur l'appareil.
+- Les vidéos MP4 (H.264, son AAC) se lisent dans l'application : un clic les télécharge puis les lance, 25 Mo au plus. Les reels publics aussi, y compris depuis un lien reçu sur un autre réseau, sans passer par votre compte.
+- Le premier lien d'un message a son aperçu. Il est chargé d'office pour les grands sites connus ; pour les autres, il faut cliquer sur « Afficher l'aperçu », car aller voir un site lui révèle votre adresse IP.
+- Images, GIF, photos de profil et réactions marchent partout. Sur Instagram, le texte joint à une image part dans un second message, et modifier ou supprimer un message n'est pas encore possible.
+- Pas encore de groupes chiffrés, d'appels, ni de réception Android quand l'appli est fermée.
 
 ## Compiler
 
-Il faut Rust 1.96 ou plus récent et `protoc` (`sudo apt install protobuf-compiler`).
+Il faut Rust 1.96 ou plus récent et `protoc` (`sudo apt install protobuf-compiler`), ainsi que les en-têtes ALSA pour le son (`sudo apt install libasound2-dev`).
 
 ```sh
 cargo run -- --demo        # essayer l'interface sans compte
@@ -44,6 +57,10 @@ apps/android/build-apk.sh  # APK debug (SDK, NDK et cargo-ndk requis)
 ```
 
 Telegram exige des identifiants gratuits, à créer sur <https://my.telegram.org> : variables `TELEGRAM_API_ID` et `TELEGRAM_API_HASH`, lues au lancement ou à la compilation (voir `.env.example`).
+
+## Publier
+
+Chaque envoi sur `main` publie une version si les tests passent (`.github/workflows/ci.yml`) : le numéro augmente seul. « [skip ci] » dans le message du commit l'évite. Secrets de l'environnement `release` : `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASS`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`.
 
 ## Relais
 

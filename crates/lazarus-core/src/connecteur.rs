@@ -1,6 +1,7 @@
 //! Contrat entre l'appli et un réseau. L'interface ne connaît que ces types.
+use crate::liens::Apercu;
 use crate::medias::Medias;
-use crate::modele::{Conversation, Etat, Media, Message, Repere, Reseau};
+use crate::modele::{Conversation, Etat, IdConv, Media, Message, Repere, Reseau};
 use std::sync::{Arc, mpsc};
 
 /// Ordre donné à un connecteur. Jamais bloquant : la réponse arrive sous forme d'`Evenement`.
@@ -22,6 +23,12 @@ pub enum Commande {
     },
     /// Télécharge le média d'un message ; réponse : `MediaPret` ou `MediaEchec`.
     ChargerMedia {
+        conv: String,
+        id: String,
+        media: Media,
+    },
+    /// Le réseau n'a donné que l'image fixe d'une vidéo : télécharge la vidéo elle-même. Mêmes réponses que `ChargerMedia`.
+    ChargerFilm {
         conv: String,
         id: String,
         media: Media,
@@ -61,8 +68,11 @@ pub enum Commande {
         conv: String,
         avant: Vec<Repere>,
     },
-    /// Lazarus : ajoute un contact à partir de son ticket.
-    AjouterContact(String),
+    /// Lazarus : ajoute un contact à partir de son ticket. Avec la conversation d'où il vient, réponse : `Relie` ;
+    /// sinon : `Ouvrir`.
+    AjouterContact(String, Option<IdConv>),
+    /// WhatsApp : qui a ce numéro (chiffres, indicatif compris) ? Réponse : `Numero`.
+    ChercherNumero(String),
     AccepterContact {
         conv: String,
     },
@@ -81,6 +91,7 @@ impl std::fmt::Debug for Commande {
             Commande::Repondre(_) => "Repondre(…)",
             Commande::Envoyer { .. } => "Envoyer(…)",
             Commande::ChargerMedia { .. } => "ChargerMedia(…)",
+            Commande::ChargerFilm { .. } => "ChargerFilm(…)",
             Commande::ChargerAvatar { .. } => "ChargerAvatar",
             Commande::MaPhoto(_) => "MaPhoto",
             Commande::Reagir { .. } => "Reagir(…)",
@@ -89,7 +100,8 @@ impl std::fmt::Debug for Commande {
             Commande::MarquerLu { .. } => "MarquerLu",
             Commande::ChargerHistorique { .. } => "ChargerHistorique",
             Commande::RetrouverMedias { .. } => "RetrouverMedias",
-            Commande::AjouterContact(_) => "AjouterContact(…)",
+            Commande::AjouterContact(..) => "AjouterContact(…)",
+            Commande::ChercherNumero(_) => "ChercherNumero(…)",
             Commande::AccepterContact { .. } => "AccepterContact",
             Commande::BloquerContact { .. } => "BloquerContact",
             Commande::ParNavigateur => "ParNavigateur",
@@ -162,6 +174,18 @@ pub enum Evenement {
     DejaEnregistre(Message),
     /// Mon ticket de contact Lazarus, à montrer ou à copier.
     Ticket(String),
+    /// Mon nom et mon numéro (chiffres, indicatif compris) sur ce réseau.
+    Identite {
+        nom: String,
+        numero: String,
+    },
+    /// Réponse à `ChercherNumero` ; `Ok(None)` : personne n'a ce numéro.
+    Numero(Result<Option<String>, ()>),
+    /// Contact Lazarus ajouté depuis une conversation d'un autre réseau : c'est la même personne.
+    Relie {
+        conv: String,
+        origine: IdConv,
+    },
     /// La base a changé sans autre détail.
     Rafraichir,
     /// Montrer cette conversation (contact ajouté).
@@ -209,6 +233,18 @@ pub enum Evenement {
     MediaEchec {
         conv: String,
         id: String,
+    },
+    /// Aperçu du lien d'un message ; `None` : le site n'en donne pas.
+    Apercu {
+        conv: String,
+        id: String,
+        apercu: Option<Apercu>,
+    },
+    /// Vidéo d'un aperçu, rangée ; `None` : introuvable.
+    Film {
+        conv: String,
+        id: String,
+        fichier: Option<String>,
     },
     /// Photo de profil rangée ; `None` : la personne n'en a pas.
     Avatar {

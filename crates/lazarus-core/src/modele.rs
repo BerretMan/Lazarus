@@ -35,13 +35,18 @@ impl Reseau {
         }
     }
 
-    /// Instagram n'offre aucune voie sûre pour envoyer une image depuis l'extérieur.
-    pub fn envoie_images(self) -> bool {
+    /// Sinon, le texte joint à une image part dans un second message.
+    pub fn legendes(self) -> bool {
         self != Reseau::Instagram
     }
 
-    /// Réactions et modifications : Instagram ne les ouvre qu'à ses propres applis.
-    pub fn reagit_et_modifie(self) -> bool {
+    /// Ne donne d'abord que l'image fixe d'une vidéo, assez légère pour être chargée d'office.
+    pub fn image_fixe(self) -> bool {
+        matches!(self, Reseau::Instagram | Reseau::Telegram)
+    }
+
+    /// Lazarus sait y modifier un message déjà parti.
+    pub fn modifie(self) -> bool {
         self != Reseau::Instagram
     }
 
@@ -111,7 +116,7 @@ pub enum Genre {
     Image = 1,
     /// Animation muette en boucle : vrai GIF, WebP animé, ou petit MP4 (WhatsApp, Telegram).
     Gif = 2,
-    /// Affichée comme une vignette « vidéo », sans lecture.
+    /// `fichier` peut n'être que son image fixe (Telegram, Instagram) : `Commande::ChargerFilm` va chercher la vidéo.
     Video = 3,
 }
 

@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Lazarus : modèle, base locale et contrat des connecteurs, sans interface"
 
 [dependencies]
+base64 = "0.22"
 reqwest.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true
@@ -15,9 +16,14 @@ getrandom.workspace = true
 log.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 dirs.workspace = true
+# Mise à jour sur PC : contrôle et extraction de l'archive.
+sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

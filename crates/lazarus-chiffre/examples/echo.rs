@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{t}");
             pret = true;
             if let Some(t) = reste.first() {
-                hub.commander(L, Commande::AjouterContact(t.clone()));
+                hub.commander(L, Commande::AjouterContact(t.clone(), None));
             }
         }
         for c in hub.conversations()? {

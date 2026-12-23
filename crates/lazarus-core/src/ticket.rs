@@ -1,7 +1,7 @@
 //! Ticket de contact, montré en QR ou copié : où déposer un message, et l'empreinte de la clé attendue.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 
-const PREFIXE: &str = "lazarus1:";
+pub const PREFIXE: &str = "lazarus1:";
 pub const MAX_NOM: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +40,11 @@ pub fn relais_valide(u: &str) -> Option<String> {
 }
 
 impl Ticket {
+    /// Identifiant du contact : celui de sa conversation Lazarus.
+    pub fn contact(&self) -> String {
+        self.empreinte.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     pub fn ecrire(&self) -> String {
         let nom = nettoyer_nom(&self.nom);
         let mut b = Vec::with_capacity(81 + nom.len() + self.relais.len());

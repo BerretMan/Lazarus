@@ -3,7 +3,7 @@ use image::codecs::{gif::GifDecoder, jpeg::JpegEncoder, webp::WebPDecoder};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage, imageops::FilterType};
 use lazarus_core::modele::Genre;
 use openh264::OpenH264API;
-use openh264::decoder::{Decoder, DecoderConfig, Flush};
+use openh264::decoder::{DecodedYUV, Decoder, DecoderConfig, Flush};
 use openh264::formats::YUVSource;
 use std::io::Cursor;
 
@@ -101,65 +101,135 @@ fn animation(o: &[u8], cote: u32) -> Res<Option<Vue>> {
     if images.is_empty() { Err("animation vide".into()) } else { Ok(Some(Vue { images })) }
 }
 
-/// MP4 H.264 seulement. `tout` faux : la première image, comme vignette.
-fn mp4(o: &[u8], cote: u32, tout: bool) -> Res<Vue> {
-    use re_mp4::StsdBoxContent;
-    let m = re_mp4::Mp4::read_bytes(o).map_err(texte)?;
-    let (piste, avcc) = m
-        .tracks()
-        .values()
-        .find_map(|t| match &t.trak(&m).mdia.minf.stbl.stsd.contents {
-            StsdBoxContent::Avc1(a) => Some((t, &a.avcc.contents)),
-            _ => None,
-        })
-        .ok_or("vidéo sans piste H.264")?;
-    if u32::from(piste.width) > 4096 || u32::from(piste.height) > 4096 {
-        return Err("vidéo trop grande".into());
-    }
-    // Le MP4 préfixe chaque bloc de sa taille ; le décodeur veut des marqueurs de début, et les réglages en tête.
-    const DEBUT: [u8; 4] = [0, 0, 0, 1];
-    let mut tete = vec![];
-    for n in avcc.sequence_parameter_sets.iter().chain(&avcc.picture_parameter_sets) {
-        tete.extend_from_slice(&DEBUT);
-        tete.extend_from_slice(&n.bytes);
-    }
-    let taille = usize::from(avcc.length_size_minus_one & 3) + 1;
-    // Sans vidage à chaque image : les images B arrivent dans le désordre, le décodeur doit pouvoir en retenir.
-    let reglage = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
-    let mut d = Decoder::with_api_config(OpenH264API::from_source(), reglage).map_err(texte)?;
-    // Durées dans l'ordre d'affichage, qui est aussi l'ordre de sortie du décodeur.
-    let mut ordre: Vec<_> =
-        piste.samples.iter().map(|s| (s.composition_timestamp, s.duration as f32 / s.timescale.max(1) as f32)).collect();
-    ordre.sort_by_key(|s| s.0);
-    let (mut images, mut pixels) = (vec![], 0);
-    let mut ajouter = |y: &openh264::decoder::DecodedYUV<'_>| -> bool {
-        let (l, h) = y.dimensions();
-        if l == 0 || h == 0 || l > 4096 || h > 4096 {
-            return false;
+/// Piste H.264 d'un MP4.
+pub struct Piste {
+    pub images: Vec<Trame>,
+    /// Réglages du décodeur, à donner avant toute image complète.
+    tete: Vec<u8>,
+    /// Octets de la taille placée devant chaque bloc.
+    prefixe: usize,
+    /// Quarts de tour à droite pour l'afficher d'aplomb (vidéo de téléphone).
+    pub quarts: u8,
+    pub duree: f64,
+}
+
+pub struct Trame {
+    debut: u64,
+    taille: u64,
+    /// Début d'affichage, en secondes. Les images sont rangées dans l'ordre de décodage, qui peut différer.
+    pub instant: f64,
+    pub duree: f64,
+    /// Se décode seule : on peut commencer là.
+    pub complete: bool,
+}
+
+impl Piste {
+    pub fn lire(o: &[u8]) -> Res<Self> {
+        use re_mp4::StsdBoxContent;
+        let m = re_mp4::Mp4::read_bytes(o).map_err(texte)?;
+        let (piste, avcc) = m
+            .tracks()
+            .values()
+            .find_map(|t| match &t.trak(&m).mdia.minf.stbl.stsd.contents {
+                StsdBoxContent::Avc1(a) => Some((t, &a.avcc.contents)),
+                _ => None,
+            })
+            .ok_or("vidéo sans piste H.264")?;
+        if u32::from(piste.width) > 4096 || u32::from(piste.height) > 4096 {
+            return Err("vidéo trop grande".into());
         }
-        let mut b = vec![0; l * h * 4];
-        y.write_rgba8(&mut b);
-        let Some(i) = RgbaImage::from_raw(l as u32, h as u32, b) else { return false };
-        let i = reduire(i, cote);
-        pixels += i.len() / 4;
-        let duree = ordre.get(images.len()).map_or(0.04, |s| s.1).clamp(0.01, 10.0);
-        images.push((i, duree));
-        tout && images.len() < IMAGES_MAX && pixels < PIXELS_ANIMATION
-    };
-    let mut suite = true;
-    for (n, s) in piste.samples.iter().enumerate() {
-        let debut = usize::try_from(s.offset).map_err(texte)?;
-        let Some(mut bloc) = usize::try_from(s.size).ok().and_then(|t| debut.checked_add(t)).and_then(|fin| o.get(debut..fin)) else {
-            break;
+        let mut tete = vec![];
+        for n in avcc.sequence_parameter_sets.iter().chain(&avcc.picture_parameter_sets) {
+            tete.extend_from_slice(&DEBUT);
+            tete.extend_from_slice(&n.bytes);
+        }
+        let t = &piste.trak(&m).tkhd.matrix;
+        let quarts = match (t.a.signum(), t.b.signum(), t.c.signum(), t.d.signum()) {
+            (0, 1, -1, 0) => 1,
+            (-1, 0, 0, -1) => 2,
+            (0, -1, 1, 0) => 3,
+            _ => 0,
         };
-        let mut paquet = if n == 0 { tete.clone() } else { vec![] };
-        while bloc.len() > taille {
-            let l = bloc[..taille].iter().fold(0usize, |a, b| a << 8 | usize::from(*b));
-            let Some(nal) = bloc.get(taille..).and_then(|b| b.get(..l)) else { break };
+        let images: Vec<Trame> = piste
+            .samples
+            .iter()
+            .map(|s| {
+                let e = s.timescale.max(1) as f64;
+                let (instant, duree) = (s.composition_timestamp as f64 / e, s.duration as f64 / e);
+                Trame { debut: s.offset, taille: s.size, instant, duree, complete: s.is_sync }
+            })
+            .collect();
+        let duree = images.iter().map(|i| i.instant + i.duree).fold(0.0, f64::max);
+        Ok(Self { images, tete, prefixe: usize::from(avcc.length_size_minus_one & 3) + 1, quarts, duree })
+    }
+
+    /// Sans vidage à chaque image : les images B arrivent dans le désordre, le décodeur doit pouvoir en retenir.
+    pub fn decodeur() -> Res<Decoder> {
+        let reglage = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+        Decoder::with_api_config(OpenH264API::from_source(), reglage).map_err(texte)
+    }
+
+    /// Image `n` telle que la veut le décodeur : des marqueurs de début au lieu des tailles. `None` : fichier tronqué.
+    pub fn paquet(&self, o: &[u8], n: usize) -> Option<Vec<u8>> {
+        let t = self.images.get(n)?;
+        let debut = usize::try_from(t.debut).ok()?;
+        let mut bloc = o.get(debut..debut.checked_add(usize::try_from(t.taille).ok()?)?)?;
+        let mut paquet = if n == 0 || t.complete { self.tete.clone() } else { vec![] };
+        while bloc.len() > self.prefixe {
+            let l = bloc[..self.prefixe].iter().fold(0usize, |a, b| a << 8 | usize::from(*b));
+            let Some(nal) = bloc.get(self.prefixe..).and_then(|b| b.get(..l)) else { break };
             paquet.extend_from_slice(&DEBUT);
             paquet.extend_from_slice(nal);
-            bloc = &bloc[taille + l..];
+            bloc = &bloc[self.prefixe + l..];
         }
+        Some(paquet)
+    }
+
+    /// Instants d'affichage à partir de l'image `n`, dans l'ordre où le décodeur les rend.
+    pub fn ordre(&self, n: usize) -> Vec<(f64, f64)> {
+        let mut l: Vec<_> = self.images[n..].iter().map(|i| (i.instant, i.duree)).collect();
+        l.sort_by(|a, b| a.0.total_cmp(&b.0));
+        l
+    }
+}
+
+const DEBUT: [u8; 4] = [0, 0, 0, 1];
+
+/// Largeur, hauteur et pixels ; `None` si la taille est absurde.
+pub fn pixels(y: &DecodedYUV<'_>) -> Option<(usize, usize, Vec<u8>)> {
+    let (l, h) = y.dimensions();
+    if l == 0 || h == 0 || l > 4096 || h > 4096 {
+        return None;
+    }
+    let mut b = vec![0; l * h * 4];
+    y.write_rgba8(&mut b);
+    Some((l, h, b))
+}
+
+/// MP4 H.264 seulement. `tout` faux : la première image, comme vignette.
+fn mp4(o: &[u8], cote: u32, tout: bool) -> Res<Vue> {
+    let piste = Piste::lire(o)?;
+    let mut d = Piste::decodeur()?;
+    let ordre = piste.ordre(0);
+    let (mut images, mut total) = (vec![], 0);
+    let mut ajouter = |y: &DecodedYUV<'_>| -> bool {
+        let Some((l, h, b)) = pixels(y) else { return false };
+        let Some(i) = RgbaImage::from_raw(l as u32, h as u32, b) else { return false };
+        let i = reduire(i, cote);
+        let i = match piste.quarts {
+            1 => image::imageops::rotate90(&i),
+            2 => image::imageops::rotate180(&i),
+            3 => image::imageops::rotate270(&i),
+            _ => i,
+        };
+        total += i.len() / 4;
+        let duree = ordre.get(images.len()).map_or(0.04, |s| s.1 as f32).clamp(0.01, 10.0);
+        images.push((i, duree));
+        tout && images.len() < IMAGES_MAX && total < PIXELS_ANIMATION
+    };
+    let mut suite = true;
+    for n in 0..piste.images.len() {
+        let Some(paquet) = piste.paquet(o, n) else { break };
         if let Ok(Some(y)) = d.decode(&paquet) {
             suite = ajouter(&y);
         }

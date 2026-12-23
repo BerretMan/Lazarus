@@ -1,6 +1,9 @@
 //! Connecteur factice : fait vivre l'interface sans aucun compte (`lazarus --demo`).
 use crate::connecteur::{Commande, Connecteur, Emetteur, EtatConnexion, Evenement};
+use crate::invitation;
+use crate::liens::Apercu;
 use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau, id_local, maintenant};
+use crate::ticket::Ticket;
 use std::time::Duration;
 
 pub struct Demo {
@@ -61,6 +64,35 @@ impl Demo {
     }
 }
 
+impl crate::liens::Web for Demo {
+    fn apercu(&self, e: Emetteur, conv: String, id: String, url: String) {
+        let reel = url.contains("instagram");
+        let image = e.medias().ranger(e.reseau, include_bytes!("../demo/photo.jpg")).ok();
+        let (site, titre) = if reel { ("Instagram", "Un reel de démonstration") } else { ("Exemple", "Un article de démonstration") };
+        let description = "Ce que le site dit de sa page, en deux lignes au plus pour ne pas noyer la conversation.".into();
+        let a = Apercu {
+            url,
+            site: site.into(),
+            titre: titre.into(),
+            description,
+            image,
+            film: None,
+            largeur: 480,
+            hauteur: 320,
+            lisible: reel,
+        };
+        e.emettre(Evenement::Apercu { conv, id, apercu: Some(a) });
+    }
+
+    fn film(&self, e: Emetteur, conv: String, id: String, _: String) {
+        let fichier = e.medias().ranger(e.reseau, FILM).ok();
+        e.emettre(Evenement::Film { conv, id, fichier });
+    }
+}
+
+/// Six secondes, verticale, avec le son.
+const FILM: &[u8] = include_bytes!("../demo/film.mp4");
+
 impl Connecteur for Demo {
     fn reseau(&self) -> Reseau {
         self.e.reseau
@@ -74,7 +106,7 @@ impl Connecteur for Demo {
                     Reseau::Lazarus => ("camille", "Camille", false, 1),
                     Reseau::WhatsApp => ("projet", "Projet S2, groupe du mardi après-midi", true, 3),
                     Reseau::Telegram => ("sacha", "Sacha", false, 26),
-                    Reseau::Instagram => ("noor", "Noor", false, 60),
+                    Reseau::Instagram => ("camille.b", "camille.b", false, 60),
                 };
                 let conv = Conversation {
                     cle: IdConv::new(self.e.reseau, id),
@@ -92,9 +124,27 @@ impl Connecteur for Demo {
                 self.image(id, Genre::Image, t + 120_000);
                 self.image(id, Genre::Gif, t + 180_000);
                 self.recu(id, "Camille", "Trop bien 😂🔥 on fête ça ? 🎉👍🏽 ❤️ 🇫🇷 👩‍💻", t + 240_000, true);
+                if self.e.reseau == Reseau::Instagram {
+                    self.image(id, Genre::Video, t + 200_000);
+                }
+                if self.e.reseau == Reseau::Telegram {
+                    self.recu(id, "Sacha", "Regarde ça https://www.instagram.com/reel/DEMO12345/", t + 200_000, true);
+                    self.recu(id, "Sacha", "et aussi https://exemple.fr/article", t + 210_000, true);
+                }
                 self.emoji_demo(id);
                 if self.e.reseau != Reseau::Telegram {
                     self.e.avatar(id.into(), include_bytes!("../demo/profil.png"));
+                }
+                if self.e.reseau == Reseau::WhatsApp {
+                    self.e.emettre(Evenement::Identite { nom: "Alix".into(), numero: "33600000000".into() });
+                    let t = Ticket {
+                        relais: "https://relais.example".into(),
+                        boite: [1; 16],
+                        depot: [2; 32],
+                        empreinte: [3; 32],
+                        nom: "Noé".into(),
+                    };
+                    self.recu("33611111111@s.whatsapp.net", "Noé", &invitation::proposer(&t.ecrire()), maintenant(), true);
                 }
                 if self.e.reseau == Reseau::Lazarus {
                     self.e.emettre(Evenement::Ticket(format!("lazarus1:{}", "demonstration".repeat(12))));
@@ -112,6 +162,20 @@ impl Connecteur for Demo {
                         tokio::time::sleep(Duration::from_millis(700)).await;
                         d.recu(&conv, "Camille", &format!("Reçu : {texte}"), maintenant(), true);
                     }
+                });
+            }
+            Commande::ChercherNumero(n) => self.e.emettre(Evenement::Numero(Ok(Some(format!("{n}@s.whatsapp.net"))))),
+            Commande::AjouterContact(t, Some(origine)) => {
+                let Some(t) = Ticket::lire(&t) else { return };
+                let id = t.contact();
+                self.recu(&id, &t.nom, "Salut, me voilà sur Lazarus !", maintenant(), false);
+                self.e.emettre(Evenement::Relie { conv: id, origine });
+            }
+            Commande::ChargerFilm { conv, id, .. } => {
+                let e = self.e.clone();
+                self.rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    e.media_pret(conv, id, FILM);
                 });
             }
             Commande::Supprimer { conv, id } => self.e.emettre(Evenement::Supprime { conv: Some(conv), id }),

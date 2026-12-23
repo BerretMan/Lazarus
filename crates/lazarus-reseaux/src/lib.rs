@@ -3,6 +3,8 @@
 pub mod instagram;
 #[cfg(feature = "telegram")]
 pub mod telegram;
+#[cfg(feature = "instagram")]
+mod web;
 #[cfg(feature = "whatsapp")]
 pub mod whatsapp;
 
@@ -22,6 +24,8 @@ pub fn brancher(hub: &mut Hub, dossier: &Path, rt: &tokio::runtime::Handle) -> R
     hub.ajouter(Box::new(Pilote::new(telegram::Telegram::new(dossier), hub.emetteur(Reseau::Telegram), rt)));
     #[cfg(feature = "instagram")]
     hub.ajouter(Box::new(Pilote::new(instagram::Instagram::new(dossier), hub.emetteur(Reseau::Instagram), rt)));
+    #[cfg(feature = "instagram")]
+    hub.naviguer(Box::new(web::Service::new(rt)?));
     Ok(())
 }
 
@@ -32,4 +36,5 @@ pub fn demonstration(hub: &mut Hub, rt: &tokio::runtime::Handle) {
         d.commander(Commande::Connecter);
         hub.ajouter(Box::new(d));
     }
+    hub.naviguer(Box::new(lazarus_core::demo::Demo::new(hub.emetteur(Reseau::Telegram), rt.clone())));
 }

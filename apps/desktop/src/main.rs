@@ -48,8 +48,15 @@ fn main() -> Result<(), Erreur> {
             } else {
                 lazarus_reseaux::brancher(&mut hub, &lazarus_core::dossiers::donnees()?, &handle)?;
             }
-            Ok(Box::new(App::new(hub)))
+            Ok(Box::new(App::new(hub, handle)))
         }),
     )?;
+    // Une mise à jour attend : le nouveau programme prend la place de celui-ci. Jamais les deux à la fois,
+    // ils se disputeraient les sessions et les clés.
+    if let Some(exe) = lazarus_ui::maj::a_relancer() {
+        rt.shutdown_timeout(std::time::Duration::from_secs(3));
+        use std::os::unix::process::CommandExt;
+        return Err(std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec().into());
+    }
     Ok(())
 }

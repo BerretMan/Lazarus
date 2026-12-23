@@ -1,0 +1,159 @@
+//! Page « Paramètres » : version, mises à jour, crédits.
+use super::theme::{self, Role};
+use crate::maj::{Etat, Maj};
+use eframe::egui::{self, Color32, Margin, RichText, TextureHandle, vec2};
+use lazarus_core::maj::{DEPOT, VERSION, publiee};
+
+/// Réglage : « non » si l'utilisateur ne veut pas de mise à jour automatique.
+pub const MAJ_AUTO: &str = "maj_auto";
+
+const COTE: usize = 128;
+/// Nom, rôle, adresse, portrait en RGBA.
+const AUTEURS: [(&str, &str, &str, &[u8]); 2] = [
+    ("Lucas", "Idée, conception et tests", "https://github.com/BerretMan", include_bytes!("../../assets/avatar.rgba")),
+    ("Claude", "Assistant IA d'Anthropic : développement", "https://claude.ai", include_bytes!("../../assets/claude.rgba")),
+];
+const BIBLIOTHEQUES: [(&str, &str); 4] = [
+    ("libsignal", "https://github.com/signalapp/libsignal"),
+    ("whatsapp-rust", "https://github.com/oxidezap/whatsapp-rust"),
+    ("grammers", "https://codeberg.org/Lonami/grammers"),
+    ("egui", "https://github.com/emilk/egui"),
+];
+
+pub enum Action {
+    Verifier,
+    Installer,
+    Redemarrer,
+    Auto(bool),
+}
+
+#[derive(Default)]
+pub struct Parametres {
+    portraits: Vec<TextureHandle>,
+}
+
+/// En haut de la liste, seulement quand l'utilisateur a quelque chose à faire.
+pub fn bandeau(ui: &mut egui::Ui, m: &Maj) -> Option<Action> {
+    let (t, b, a) = match m.etat() {
+        Etat::Prete(v, _) => (format!("Lazarus {} est prêt", v.nom), "Redémarrer", Action::Redemarrer),
+        Etat::Dispo(v) => (format!("Lazarus {} est disponible", v.nom), "Installer", Action::Installer),
+        _ => return None,
+    };
+    let clic = theme::card(ui, Margin::same(10), |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(t).font(theme::bold(13.0)));
+        theme::bouton(ui, b, Role::Primary, theme::ACCENT(), false)
+    });
+    ui.add_space(4.0);
+    clic.inner.then_some(a)
+}
+
+fn gris(ui: &mut egui::Ui, t: impl Into<String>) {
+    ui.add(egui::Label::new(RichText::new(t).color(theme::MUTED())).wrap());
+}
+
+impl Parametres {
+    pub fn afficher(&mut self, ui: &mut egui::Ui, m: &Maj, auto: bool) -> Option<Action> {
+        egui::ScrollArea::vertical()
+            .id_salt("parametres")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width().min(640.0));
+                let a = theme::card(ui, Margin::same(16), |ui| {
+                    ui.set_width(ui.available_width());
+                    mise_a_jour(ui, m, auto)
+                });
+                ui.add_space(8.0);
+                theme::card(ui, Margin::same(16), |ui| {
+                    ui.set_width(ui.available_width());
+                    self.credits(ui);
+                });
+                ui.add_space(12.0);
+                a.inner
+            })
+            .inner
+    }
+
+    fn credits(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Crédits").font(theme::bold(16.0)));
+        ui.add_space(6.0);
+        if self.portraits.is_empty() {
+            self.portraits = AUTEURS
+                .iter()
+                .map(|(nom, .., o)| {
+                    let i = egui::ColorImage::from_rgba_unmultiplied([COTE, COTE], o);
+                    ui.ctx().load_texture(*nom, i, egui::TextureOptions::LINEAR)
+                })
+                .collect();
+        }
+        for ((nom, role, url, _), t) in AUTEURS.iter().zip(&self.portraits) {
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new(t).fit_to_exact_size(vec2(48.0, 48.0)).corner_radius(24));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(*nom).font(theme::bold(15.0)));
+                    gris(ui, *role);
+                    ui.hyperlink_to(url.trim_start_matches("https://"), url);
+                });
+            });
+            ui.add_space(8.0);
+        }
+        gris(ui, "Lazarus s'appuie sur ces logiciels libres, et bien d'autres :");
+        ui.horizontal_wrapped(|ui| {
+            for (nom, url) in BIBLIOTHEQUES {
+                ui.hyperlink_to(nom, url);
+            }
+        });
+        ui.add_space(8.0);
+        gris(ui, "Logiciel libre sous licence AGPL-3.0, fourni sans garantie. Sans lien avec WhatsApp, Telegram, Instagram ni Signal.");
+        ui.hyperlink_to("Code source", DEPOT);
+    }
+}
+
+fn mise_a_jour(ui: &mut egui::Ui, m: &Maj, auto: bool) -> Option<Action> {
+    let mut action = None;
+    ui.label(RichText::new(format!("Lazarus {VERSION}")).font(theme::bold(16.0)));
+    ui.add_space(4.0);
+    let etat = m.etat();
+    let ligne = |ui: &mut egui::Ui, t: String, c: Color32| {
+        ui.add(egui::Label::new(RichText::new(t).color(c)).wrap());
+        ui.add_space(6.0);
+    };
+    let bouton = |ui: &mut egui::Ui, t: &str, r: Role| theme::bouton(ui, t, r, theme::ACCENT(), false);
+    if !publiee() {
+        ligne(ui, "Version compilée à la main : elle ne se met pas à jour seule.".into(), theme::MUTED());
+    }
+    match &etat {
+        Etat::Repos => {}
+        Etat::Cherche => ligne(ui, "Vérification…".into(), theme::MUTED()),
+        Etat::AJour => ligne(ui, "Lazarus est à jour.".into(), theme::OK()),
+        Etat::Dispo(v) => ligne(ui, format!("La version {} est disponible.", v.nom), theme::TEXT()),
+        Etat::Charge(v, a, t) => {
+            let mo = |o: u64| o as f64 / 1e6;
+            let part = t.filter(|t| *t > 0).map(|t| *a as f32 / t as f32);
+            ligne(ui, format!("Téléchargement de la version {} : {:.0} Mo", v.nom, mo(*a)), theme::MUTED());
+            ui.add(egui::ProgressBar::new(part.unwrap_or(0.0)).desired_height(6.0));
+            ui.add_space(6.0);
+        }
+        Etat::Prete(v, _) => ligne(ui, format!("La version {} est installée. Elle servira au prochain lancement.", v.nom), theme::TEXT()),
+        Etat::Installeur(v) => ligne(ui, format!("Android vous demande de confirmer la version {}.", v.nom), theme::TEXT()),
+        Etat::Echec(e, _) => ligne(ui, e.clone(), theme::WARN()),
+    }
+    match etat {
+        Etat::Cherche | Etat::Charge(..) => {}
+        Etat::Prete(..) => action = bouton(ui, "Redémarrer", Role::Primary).then_some(Action::Redemarrer),
+        Etat::Dispo(_) => action = bouton(ui, "Installer", Role::Primary).then_some(Action::Installer),
+        Etat::Installeur(_) | Etat::Echec(_, Some(_)) => action = bouton(ui, "Réessayer", Role::Normal).then_some(Action::Installer),
+        _ => action = bouton(ui, "Vérifier les mises à jour", Role::Normal).then_some(Action::Verifier),
+    }
+    ui.add_space(10.0);
+    let mut oui = auto;
+    let detail = if cfg!(target_os = "android") {
+        "Au lancement puis toutes les 6 heures, Lazarus demande à GitHub s'il existe une nouvelle version."
+    } else {
+        "Au lancement puis toutes les 6 heures, Lazarus cherche une nouvelle version sur GitHub et l'installe. Elle sert au lancement suivant."
+    };
+    if theme::reglage(ui, &mut oui, "Mises à jour automatiques", Some(detail), theme::ACCENT()) {
+        action = Some(Action::Auto(oui));
+    }
+    action
+}

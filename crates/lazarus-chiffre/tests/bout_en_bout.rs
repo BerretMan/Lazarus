@@ -2,7 +2,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use lazarus_chiffre::service::Lazarus;
 use lazarus_core::base::{Base, EtatContact};
-use lazarus_core::connecteur::{Commande, EtatConnexion};
+use lazarus_core::connecteur::{Commande, EtatConnexion, Evenement};
 use lazarus_core::hub::Hub;
 use lazarus_core::modele::{Etat, Genre, IdConv, Media, Message, Reseau};
 use lazarus_core::pilote::Pilote;
@@ -175,7 +175,7 @@ fn amis(d: &Path, relais: &str) -> (Appli, Appli) {
     let (mut a, mut b) = (Appli::lancer(&d.join("a")), Appli::lancer(&d.join("b")));
     a.inscrire("NOM-CLAIR-ALICE", relais);
     b.inscrire("NOM-CLAIR-BOB", relais);
-    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(b.hub.ticket().unwrap().to_string()));
+    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(b.hub.ticket().unwrap().to_string(), None));
     b.attendre("demande", |b| b.conv().is_some());
     let c = b.conv().unwrap().id;
     b.hub.commander(Reseau::Lazarus, Commande::AccepterContact { conv: c.clone() });
@@ -270,7 +270,7 @@ fn images_photos_de_profil_et_lecture() {
     b.attendre("effacement du relais", |_| compter(&base) == 2); // il reste l'image amputée
     let mut c = Appli::lancer(&d.0.join("c"));
     c.inscrire("NOM-CLAIR-CAROLE", &relais.1);
-    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(c.hub.ticket().unwrap().to_string()));
+    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(c.hub.ticket().unwrap().to_string(), None));
     c.attendre("demande", |c| c.conv().is_some());
     a.attendre("photo déposée", |_| compter(&base) == 3);
     std::thread::sleep(Duration::from_millis(500));
@@ -402,7 +402,7 @@ fn deux_applis_un_relais() {
 
     // Alice ajoute Bob ; Bob voit la demande et accepte.
     let t = b.hub.ticket().unwrap().to_string();
-    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(t));
+    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(t, None));
     b.attendre("demande", |b| b.conv().is_some());
     let c = b.conv().unwrap();
     assert_eq!(b.hub.base().contact(&c.id).unwrap().unwrap().etat, EtatContact::Demande);
@@ -490,7 +490,7 @@ fn relais_public() {
         x.hub.commander(Reseau::Lazarus, Commande::Repondre(nom.into()));
         x.connecte();
     }
-    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(b.hub.ticket().unwrap().to_string()));
+    a.hub.commander(Reseau::Lazarus, Commande::AjouterContact(b.hub.ticket().unwrap().to_string(), None));
     b.attendre("demande", |b| b.conv().is_some());
     let c = b.conv().unwrap().id;
     b.hub.commander(Reseau::Lazarus, Commande::AccepterContact { conv: c.clone() });
@@ -510,4 +510,110 @@ fn relais_public() {
     std::thread::sleep(Duration::from_secs(3));
     a.arreter();
     b.arreter();
+}
+
+/// WhatsApp de théâtre : retient les ordres, le test porte lui-même les messages.
+struct Porteur(std::sync::mpsc::Sender<Commande>);
+
+impl lazarus_core::connecteur::Connecteur for Porteur {
+    fn reseau(&self) -> Reseau {
+        Reseau::WhatsApp
+    }
+    fn commander(&self, c: Commande) {
+        let _ = self.0.send(c);
+    }
+}
+
+struct Telephone {
+    ordres: std::sync::mpsc::Receiver<Commande>,
+    e: lazarus_core::connecteur::Emetteur,
+    numero: &'static str,
+}
+
+impl Telephone {
+    fn relier(a: &mut Appli, numero: &'static str) -> Self {
+        let (tx, ordres) = std::sync::mpsc::channel();
+        a.hub.ajouter(Box::new(Porteur(tx)));
+        let e = a.hub.emetteur(Reseau::WhatsApp);
+        e.emettre(Evenement::Identite { nom: "Nom".into(), numero: numero.into() });
+        e.etat(EtatConnexion::Connecte { compte: "Nom".into() });
+        a.hub.relever();
+        Self { ordres, e, numero }
+    }
+
+    fn envoye(&self) -> Option<(String, String)> {
+        self.ordres.try_iter().find_map(|c| match c {
+            Commande::Envoyer { conv, texte, .. } => Some((conv, texte)),
+            _ => None,
+        })
+    }
+
+    fn recoit(&self, de: &Telephone, texte: &str) {
+        let msg = Message {
+            conv: IdConv::new(Reseau::WhatsApp, format!("{}@s.whatsapp.net", de.numero)),
+            id: format!("m{}", texte.len()),
+            auteur: "Autre".into(),
+            moi: false,
+            texte: texte.into(),
+            date: lazarus_core::modele::maintenant(),
+            etat: Etat::Envoye,
+            media: None,
+        };
+        self.e.emettre(Evenement::Message { msg, nouveau: true });
+    }
+}
+
+#[test]
+fn ajout_par_numero() {
+    let d = dossier();
+    let relais = Relais::lancer(0, &d.0.join("relais.db"));
+    let (mut a, mut b) = (Appli::lancer(&d.0.join("a")), Appli::lancer(&d.0.join("b")));
+    a.inscrire("Alice", &relais.1);
+    b.inscrire("Bob", &relais.1);
+    assert!(a.hub.inviter_numero("+33 6 22 22 22 22").is_err(), "WhatsApp n'est pas relié");
+    let (ta, tb) = (Telephone::relier(&mut a, "33611111111"), Telephone::relier(&mut b, "33622222222"));
+    let lazarus = |x: &Appli| x.hub.conversations().unwrap().into_iter().map(|c| c.cle).find(|c| c.reseau == Reseau::Lazarus);
+    let ensemble = |x: &Appli| x.hub.base().personnes().unwrap().iter().any(|p| p.comptes.len() == 2);
+
+    // Mon propre numéro, ou un numéro que WhatsApp ne connaît pas : rien ne part.
+    assert!(a.hub.inviter_numero("06 11 11 11 11").is_err());
+    a.hub.inviter_numero("06 33 33 33 33").unwrap();
+    ta.e.emettre(Evenement::Numero(Ok(None)));
+    a.hub.relever();
+    assert!(ta.envoye().is_none());
+
+    a.hub.inviter_numero("06 22 22 22 22").unwrap();
+    assert!(ta.ordres.try_iter().any(|c| c == Commande::ChercherNumero("33622222222".into())));
+    ta.e.emettre(Evenement::Numero(Ok(Some("33622222222@s.whatsapp.net".into()))));
+    a.hub.relever();
+    let (conv, invitation) = ta.envoye().unwrap();
+    assert_eq!(conv, "33622222222@s.whatsapp.net");
+
+    // Recevoir une invitation n'ajoute personne : Bob doit accepter.
+    tb.recoit(&ta, &invitation);
+    b.hub.relever();
+    std::thread::sleep(Duration::from_millis(300));
+    b.hub.relever();
+    assert!(lazarus(&b).is_none());
+    let origine = b.conv().unwrap();
+    let (t, _) = lazarus_core::invitation::extraire(&invitation).unwrap();
+    assert!(b.hub.accepter_invitation(&origine, &t.ecrire()).unwrap());
+    b.attendre("contact ajouté", |b| lazarus(b).is_some() && ensemble(b));
+
+    // La réponse de Bob suffit à Alice.
+    let (_, reponse) = tb.envoye().unwrap();
+    ta.recoit(&tb, &reponse);
+    let accepte = |x: &Appli| {
+        lazarus(x).is_some_and(|c| x.hub.base().contact(&c.id).unwrap().is_some_and(|k| k.etat == EtatContact::Accepte)) && ensemble(x)
+    };
+    a.attendre("contact ajouté en retour", accepte);
+    assert!(ta.envoye().is_none(), "une réponse n'en appelle pas une autre");
+    a.hub.envoyer(&lazarus(&a).unwrap(), "PAR-NUMERO").unwrap();
+    b.a_recu("PAR-NUMERO");
+
+    // Déjà en contact : pas de seconde invitation.
+    a.hub.inviter_numero("+33622222222").unwrap();
+    ta.e.emettre(Evenement::Numero(Ok(Some("33622222222@s.whatsapp.net".into()))));
+    a.hub.relever();
+    assert!(ta.envoye().is_none());
 }
