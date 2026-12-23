@@ -4,7 +4,7 @@
 mod contenu;
 mod medias;
 
-use contenu::contenu;
+use contenu::{contenu, reactions};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::ecrire_prive;
 use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Message, Reseau};
@@ -12,6 +12,7 @@ use lazarus_core::pilote::{Fin, Ordres, Session, demander, echec};
 use medias::{Rate, Telechargeur, identifiant};
 use reqwest::{Method, Url, header, redirect};
 use serde_json::Value;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,6 +131,10 @@ fn chiffres(s: &str) -> bool {
     !s.is_empty() && s.len() < 64 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn micros(i: &Value) -> i64 {
+    texte(&i["timestamp"]).parse().unwrap_or(0)
+}
+
 /// Dates en microsecondes.
 fn date(v: &Value) -> i64 {
     texte(v).parse::<i64>().unwrap_or(0) / 1000
@@ -240,6 +245,15 @@ enum Pour {
     Avatar { conv: String, image: String },
 }
 
+/// Message vu pendant cette session, tel qu'Instagram le montrait la dernière fois.
+struct Connu {
+    /// En microsecondes, comme Instagram.
+    quand: i64,
+    moi: bool,
+    reactions: Vec<(String, u32, bool)>,
+    modifs: u64,
+}
+
 /// Adresses neuves d'une conversation relue.
 struct Relue {
     quand: Instant,
@@ -277,6 +291,14 @@ struct Vie {
     essayees: HashMap<String, String>,
     /// Photos demandées avant que la conversation soit connue.
     voulues: HashSet<String>,
+    /// Conversation → message → dernier état vu : seuls les changements sont annoncés.
+    connus: HashMap<String, HashMap<String, Connu>>,
+    /// Messages retirés : une réponse en retard ne doit pas les faire revenir.
+    retires: HashSet<String>,
+    /// Absences déjà vérifiées, pour ne pas relire la conversation sans fin.
+    verifies: HashSet<String>,
+    /// Conversations où un message manque : à relire avant de conclure.
+    douteuses: HashSet<String>,
 }
 
 impl Vie {
@@ -301,6 +323,10 @@ impl Vie {
             fichier_rangees,
             essayees: HashMap::new(),
             voulues: HashSet::new(),
+            connus: HashMap::new(),
+            retires: HashSet::new(),
+            verifies: HashSet::new(),
+            douteuses: HashSet::new(),
         }
     }
 
@@ -316,7 +342,7 @@ impl Vie {
                 _ = tokio::time::sleep_until(prochaine) => {
                     prochaine = self.prochaine();
                     match self.api.boite().await {
-                        Ok(b) => { self.appliquer(&b, false); Ok(()) }
+                        Ok(b) => { self.appliquer(&b, false); self.verifier().await }
                         Err(p) => Err(p),
                     }
                 }
@@ -338,16 +364,116 @@ impl Vie {
                     Some(Commande::ChargerAvatar { conv }) => { self.charger_avatar(conv); Ok(()) }
                     Some(Commande::MarquerLu { conv }) => self.marquer_lu(&conv).await,
                     Some(Commande::ChargerHistorique { conv }) if chiffres(&conv) => {
-                        match self.api.appel(Method::GET, &format!("direct_v2/threads/{conv}/?limit=20"), None).await {
-                            Ok(v) => { self.fil(&v["thread"], &texte(&v["thread"]["viewer_id"]), true); Ok(()) }
-                            Err(p) => Err(p),
-                        }
+                        self.lire_fil(&conv, true).await
+                    }
+                    Some(Commande::Supprimer { conv, id }) => self.supprimer(conv, id).await,
+                    Some(Commande::Reagir { conv, id, .. }) => { self.refuser_reaction(conv, id); Ok(()) }
+                    Some(Commande::Modifier { .. }) => {
+                        self.e.emettre(Evenement::Avis("Lazarus ne sait pas encore modifier un message Instagram. Rien n'a changé.".into()));
+                        Ok(())
                     }
                     Some(_) => Ok(()),
                 }
             };
             if let Err(p) = r {
                 return p.into();
+            }
+        }
+    }
+
+    async fn lire_fil(&mut self, conv: &str, histoire: bool) -> Result<(), Panne> {
+        let v = self.api.appel(Method::GET, &format!("direct_v2/threads/{conv}/?limit=20"), None).await?;
+        self.fil(&v["thread"], &texte(&v["thread"]["viewer_id"]), histoire, true);
+        Ok(())
+    }
+
+    /// Relit une conversation où un message manque. Une seule par relève : aucune urgence.
+    async fn verifier(&mut self) -> Result<(), Panne> {
+        let Some(conv) = self.douteuses.iter().next().cloned() else { return Ok(()) };
+        self.douteuses.remove(&conv);
+        self.lire_fil(&conv, false).await
+    }
+
+    /// Retire un de mes messages chez tout le monde.
+    async fn supprimer(&mut self, conv: String, id: String) -> Result<(), Panne> {
+        let autrui = self.connus.get(&conv).and_then(|l| l.get(&id)).is_some_and(|c| !c.moi);
+        if autrui || !chiffres(&conv) || !chiffres(&id) {
+            self.e.emettre(Evenement::Avis("Ce message ne peut pas être supprimé sur Instagram.".into()));
+            return Ok(());
+        }
+        match self.api.appel(Method::POST, &format!("direct_v2/threads/{conv}/items/{id}/delete/"), Some(&[])).await {
+            Ok(_) => {
+                self.retirer(&conv, id);
+                Ok(())
+            }
+            Err(p) => {
+                // Réponse perdue ou refus : le message reste affiché, car il est peut-être encore chez l'autre.
+                self.e
+                    .emettre(Evenement::Avis("Instagram n'a pas confirmé la suppression. Le message est peut-être encore visible.".into()));
+                match p {
+                    Panne::Passagere(_) => Ok(()),
+                    p => Err(p),
+                }
+            }
+        }
+    }
+
+    fn retirer(&mut self, conv: &str, id: String) {
+        if let Some(l) = self.connus.get_mut(conv) {
+            l.remove(&id);
+        }
+        self.retires.insert(id.clone());
+        self.e.emettre(Evenement::Supprime { conv: Some(conv.into()), id });
+    }
+
+    /// La seule route décrite pour un cookie de navigateur demande les jetons internes d'une page du site ; l'autre est
+    /// celle de l'appli mobile. L'interface a déjà affiché la réaction : on remet ce qu'Instagram montre.
+    fn refuser_reaction(&self, conv: String, id: String) {
+        self.e.emettre(Evenement::Avis("Lazarus ne sait pas encore réagir sur Instagram. Rien n'est parti.".into()));
+        self.e.emettre(Evenement::Reaction { conv: conv.clone(), id: id.clone(), auteur: String::new(), emoji: String::new() });
+        if let Some(c) = self.connus.get(&conv).and_then(|l| l.get(&id)).filter(|c| !c.reactions.is_empty()) {
+            self.e.emettre(Evenement::Reactions { conv, id, liste: c.reactions.clone() });
+        }
+    }
+
+    /// Réactions et modifications : n'annonce que ce qui a changé depuis la dernière fois.
+    fn suivre(&mut self, conv: &str, id: String, i: &Value, moi: &str) {
+        let modifs = texte(&i["edit_count"]).parse().unwrap_or(0);
+        let neuf = Connu { quand: micros(i), moi: texte(&i["user_id"]) == moi, reactions: reactions(i, moi), modifs };
+        let connu = self.connus.entry(conv.into()).or_default().entry(id.clone());
+        let (avant, deja) = match connu {
+            Entry::Occupied(mut o) => (Some(o.insert(neuf)), o.into_mut()),
+            Entry::Vacant(v) => (None, v.insert(neuf)),
+        };
+        // Première fois dans cette session : la base a pu garder un état ancien, même s'il n'y a plus de réaction.
+        if avant.as_ref().is_none_or(|a| a.reactions != deja.reactions) {
+            self.e.emettre(Evenement::Reactions { conv: conv.into(), id: id.clone(), liste: deja.reactions.clone() });
+        }
+        if modifs > avant.map_or(0, |a| a.modifs)
+            && i["item_type"] == "text"
+            && let Some((texte, _)) = contenu(i)
+        {
+            self.e.emettre(Evenement::Modifie { conv: conv.into(), id, texte });
+        }
+    }
+
+    /// Un message connu qui manque *entre* deux messages présents a été retiré. Au bord d'une page, on ne peut rien dire.
+    /// `page` : conversation relue pour de bon. La boîte de réception, elle, ne fait naître qu'un doute.
+    fn absences(&mut self, conv: &str, items: &[&Value], page: bool) {
+        let dates: Vec<i64> = items.iter().map(|i| micros(i)).collect();
+        let presents: HashSet<String> = items.iter().map(|i| texte(&i["item_id"])).collect();
+        let (Some(&recent), Some(&ancien)) = (dates.first(), dates.last()) else { return };
+        // Page en désordre ou incomplète : aucune conclusion.
+        if ancien <= 0 || presents.contains("") || !dates.is_sorted_by(|a, b| a >= b) {
+            return;
+        }
+        let manque = |(id, c): (&String, &Connu)| (ancien < c.quand && c.quand < recent && !presents.contains(id)).then(|| id.clone());
+        let absents: Vec<String> = self.connus.get(conv).into_iter().flatten().filter_map(manque).collect();
+        for id in absents {
+            if page {
+                self.retirer(conv, id);
+            } else if self.verifies.insert(id) {
+                self.douteuses.insert(conv.into());
             }
         }
     }
@@ -522,12 +648,12 @@ impl Vie {
     fn appliquer(&mut self, v: &Value, debut: bool) {
         let moi = texte(&v["viewer"]["pk"]);
         for f in v["inbox"]["threads"].as_array().into_iter().flatten() {
-            self.fil(f, &moi, debut);
+            self.fil(f, &moi, debut, false);
         }
     }
 
-    /// `histoire` : messages déjà anciens, sans notification.
-    fn fil(&mut self, f: &Value, moi: &str, histoire: bool) {
+    /// `histoire` : messages déjà anciens, sans notification. `page` : la conversation elle-même, et non la boîte de réception.
+    fn fil(&mut self, f: &Value, moi: &str, histoire: bool, page: bool) {
         let conv = texte(&f["thread_id"]);
         if !chiffres(&conv) {
             return;
@@ -575,9 +701,10 @@ impl Vie {
         if let Some(i) = items.iter().find(|i| texte(&i["user_id"]) != moi) {
             self.derniers.insert(conv.clone(), texte(&i["item_id"]));
         }
+        self.absences(&conv, &items, page);
         for i in items.iter().rev() {
             let id = texte(&i["item_id"]);
-            if id.is_empty() || !self.vus.insert(id.clone()) {
+            if id.is_empty() || self.retires.contains(&id) || !self.vus.insert(id.clone()) {
                 continue;
             }
             let Some((t, media)) = contenu(i) else { continue };
@@ -598,6 +725,13 @@ impl Vie {
                 media,
             };
             self.e.emettre(Evenement::Message { msg, nouveau: !histoire && !de_moi });
+        }
+        // Après les messages : une réaction ne s'attache qu'à un message déjà enregistré.
+        for i in items.iter().filter(|i| contenu(i).is_some()) {
+            let id = texte(&i["item_id"]);
+            if !id.is_empty() && !self.retires.contains(&id) {
+                self.suivre(&conv, id, i, &moi);
+            }
         }
         // Lu par l'autre, à deux seulement.
         if let (false, Some(autre)) = (groupe, gens.keys().next()) {
@@ -656,6 +790,9 @@ mod tests {
         photo: String,
         /// Images servies ; toute autre adresse a « expiré ».
         images: Vec<String>,
+        /// La boîte de réception oublie ce message, que la conversation montre toujours.
+        cache: String,
+        refus: bool,
         /// Première ligne de chaque requête reçue.
         vues: Vec<String>,
     }
@@ -698,10 +835,21 @@ mod tests {
                             let envoye = json!({"item_id": "3", "user_id": 1000, "timestamp": 3_000_000, "item_type": "text", "text": "salut & à toi"});
                             e.items.insert(0, envoye);
                             (200, json!({"status": "ok", "payload": {"item_id": "3"}}).to_string())
+                        } else if req.starts_with("POST ") {
+                            let id = req.strip_prefix("POST /api/v1/direct_v2/threads/77/items/").and_then(|r| r.split_once("/delete/ "));
+                            let id = id.expect("route inconnue").0;
+                            if e.refus {
+                                (400, json!({"status": "fail"}).to_string())
+                            } else {
+                                e.items.retain(|i| i["item_id"] != id);
+                                (200, json!({"status": "ok"}).to_string())
+                            }
                         } else {
                             // La page suivante ne contient que l'image ancienne.
                             let suite = req.contains("cursor=c1");
                             let items = if suite { vec![photo("0", 500_000, &format!("{ici}/img/ancienne"))] } else { e.items.clone() };
+                            let boite = req.starts_with("GET /api/v1/direct_v2/inbox/");
+                            let items: Vec<Value> = items.into_iter().filter(|i| !boite || i["item_id"] != e.cache.as_str()).collect();
                             let fil = json!({"thread_id": "77", "thread_title": "noor", "is_group": false, "read_state": 1,
                                 "users": [{"pk": "2000", "username": "noor", "full_name": "Noor", "has_anonymous_profile_picture": e.photo.is_empty(),
                                     "profile_pic_url": format!("{ici}/img/{}?signature={}", e.photo, e.vues.len())}],
@@ -846,6 +994,81 @@ mod tests {
         hub.deconnecter(Reseau::Instagram).unwrap();
         attendre(&mut hub, "déconnexion", |h, _| h.etat(Reseau::Instagram) == EtatConnexion::Absent).await;
         assert!(!d.join("instagram-photos.json").exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reactions_modifications_retraits() {
+        let texte = |id: &str, qui: i64, x: &str| json!({"item_id": id, "user_id": qui, "timestamp": id.parse::<i64>().unwrap() * 1_000_000, "item_type": "text", "text": x});
+        let items = vec![texte("5", 2000, "e"), texte("4", 1000, "d"), texte("3", 2000, "c"), texte("2", 1000, "b"), texte("1", 2000, "a")];
+        let etat = Arc::new(Mutex::new(Site { items, ..Default::default() }));
+        let (mut hub, d) = relier(&site(etat.clone()).await).await;
+        let c = IdConv::new(Reseau::Instagram, "77");
+        let ids = |h: &Hub| h.base().messages(&c, 9).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let notes = |h: &Hub, id: &str| h.base().notes(&c).unwrap().remove(id).unwrap_or_default();
+        let vues = |n: &str| etat.lock().unwrap().vues.iter().filter(|v| v.contains(n)).count();
+        let coeur = vec![("❤".to_string(), 1, false)];
+        assert_eq!(ids(&hub), ["1", "2", "3", "4", "5"]);
+
+        // Réaction ajoutée, message modifié, puis réaction retirée.
+        etat.lock().unwrap().items[1]["reactions"] = json!({"emojis": [{"sender_id": 2000, "emoji": "❤"}]});
+        attendre(&mut hub, "réaction", |h, _| notes(h, "4").reactions == coeur).await;
+        {
+            let mut e = etat.lock().unwrap();
+            e.items[2]["text"] = json!("c corrigé");
+            e.items[2]["edit_count"] = json!(1);
+        }
+        attendre(&mut hub, "modifié", |h, _| notes(h, "3").modifie && h.base().message(&c, "3").unwrap().unwrap().texte == "c corrigé")
+            .await;
+        // Rien n'a changé : la base n'est plus touchée. Une réaction posée à la main le montre.
+        hub.base().reagir(&c, "5", "témoin", "👍").unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        hub.relever();
+        assert_eq!(notes(&hub, "5").reactions.len(), 1);
+
+        // Ma réaction et ma modification sont refusées sans appel, et l'état d'Instagram revient.
+        hub.reagir(&c, "4", "😂").unwrap();
+        hub.commander(Reseau::Instagram, Commande::Modifier { conv: "77".into(), id: "2".into(), texte: "z".into() });
+        attendre(&mut hub, "refus", |h, r| r.avis.len() == 2 && notes(h, "4").reactions == coeur).await;
+        assert_eq!(vues("POST"), 0);
+        etat.lock().unwrap().items[1]["reactions"] = json!(null);
+        attendre(&mut hub, "réaction retirée", |h, _| notes(h, "4").reactions.is_empty()).await;
+
+        // Absent de la boîte mais présent dans la conversation : gardé, et relu une seule fois.
+        etat.lock().unwrap().cache = "3".into();
+        attendre(&mut hub, "relecture", |_, _| vues("threads/77/") == 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        hub.relever();
+        assert_eq!((ids(&hub).len(), vues("threads/77/")), (5, 1));
+        // Aux deux bords : aucune conclusion. Au milieu : retiré.
+        etat.lock().unwrap().items.retain(|i| i["item_id"] != "1" && i["item_id"] != "5");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        hub.relever();
+        assert_eq!(ids(&hub).len(), 5);
+        {
+            let mut e = etat.lock().unwrap();
+            e.items.retain(|i| i["item_id"] != "4");
+            e.items.insert(0, texte("6", 2000, "f"));
+        }
+        // Le 5 aussi : il n'est plus au bord depuis l'arrivée du 6.
+        attendre(&mut hub, "retraits", |h, _| ids(h) == ["1", "2", "3", "6"]).await;
+
+        // Mes suppressions : celle d'un message reçu est refusée sans appel, un refus d'Instagram ne coupe rien.
+        let supprimer = |h: &Hub, id: &str| h.commander(Reseau::Instagram, Commande::Supprimer { conv: "77".into(), id: id.into() });
+        supprimer(&hub, "6");
+        attendre(&mut hub, "pas à moi", |_, r| r.avis.len() == 1).await;
+        assert_eq!(vues("POST"), 0);
+        etat.lock().unwrap().refus = true;
+        supprimer(&hub, "2");
+        attendre(&mut hub, "refusée", |_, r| r.avis.len() == 1).await;
+        assert!(ids(&hub).contains(&"2".to_string()) && matches!(hub.etat(Reseau::Instagram), EtatConnexion::Connecte { .. }));
+        etat.lock().unwrap().refus = false;
+        supprimer(&hub, "2");
+        attendre(&mut hub, "supprimé", |h, _| ids(h) == ["1", "3", "6"]).await;
+        // Vérification demandée pendant une suppression : tout s'arrête.
+        etat.lock().unwrap().bloque = true;
+        supprimer(&hub, "2");
+        attendre(&mut hub, "arrêt", |h, _| matches!(h.etat(Reseau::Instagram), EtatConnexion::Erreur(_))).await;
         std::fs::remove_dir_all(d).unwrap();
     }
 }
