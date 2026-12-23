@@ -1,5 +1,5 @@
 //! État de l'application et boucle d'affichage.
-use crate::ui::{comptes, fil, liste, theme};
+use crate::ui::{comptes, emoji, fil, liste, theme};
 use crate::{clipboard, insets, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
 use lazarus_core::base::{Contact, EtatContact};
@@ -57,6 +57,8 @@ impl App {
             a_coller: None,
         };
         a.hub.relever();
+        let r = a.hub.base().reglage("emojis");
+        emoji::charger(a.signaler(r));
         a.recharger();
         a.voir_comptes = a.conversations.is_empty();
         a
@@ -254,6 +256,10 @@ impl App {
                         return fil::demande(ui, &c.titre, &mut a);
                     }
                     let r = fil::saisie(ui, &mut self.brouillon, c.cle.reseau.nom(), mobile, &mut a);
+                    if let Some(v) = emoji::a_garder() {
+                        let r = self.hub.base().regler("emojis", &v);
+                        self.signaler(r);
+                    }
                     if std::mem::take(&mut self.focus_saisie) && !mobile {
                         r.request_focus();
                     }
@@ -358,7 +364,7 @@ impl eframe::App for App {
         let ecran = ctx.content_rect();
         let mobile = ecran.width() < MOBILE;
         self.suivre_systeme(&ctx, mobile);
-        if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape)) && !emoji::fermer(&ctx) {
             if self.voir_comptes {
                 self.voir_comptes = false;
             } else if self.fiche {

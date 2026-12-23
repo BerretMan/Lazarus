@@ -1,5 +1,5 @@
 //! Fil d'une conversation et saisie.
-use super::{couleur, icone, liste, theme};
+use super::{couleur, emoji, icone, liste, theme, tronque};
 use eframe::egui::{self, Key, Modifiers, RichText};
 use lazarus_core::base::Contact;
 use lazarus_core::modele::{Conversation, Etat, Message};
@@ -35,7 +35,7 @@ pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, fi
         }
         ui.vertical(|ui| {
             ui.spacing_mut().interact_size.y = 0.0;
-            ui.add(egui::Label::new(RichText::new(&c.titre).font(theme::bold(18.0))).truncate());
+            tronque(ui.painter(), &c.titre, theme::bold(18.0), theme::TEXT(), ui.available_width()).afficher(ui, false);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 icone::dessiner(ui.painter(), r.center(), 18.0, c.cle.reseau);
@@ -118,31 +118,28 @@ pub fn fiche(ui: &mut egui::Ui, nom: &str, k: Option<&Contact>, bloquer: &mut bo
 
 /// Zone de saisie : Entrée envoie, Maj+Entrée passe à la ligne (sur téléphone, le bouton envoie).
 pub fn saisie(ui: &mut egui::Ui, brouillon: &mut String, reseau: &str, mobile: bool, a: &mut Actions) -> egui::Response {
-    ui.horizontal(|ui| {
-        let l = (ui.available_width() - 104.0).max(80.0);
+    let r = ui.horizontal(|ui| {
+        let l = (ui.available_width() - 104.0 - emoji::cote_bouton(mobile) - 8.0).max(80.0);
         let rep = egui::ScrollArea::vertical()
             .id_salt("saisie")
             .max_height(120.0)
             .show(ui, |ui| {
-                let mut e = egui::TextEdit::multiline(brouillon)
-                    .hint_text(format!("Message via {reseau}"))
-                    .desired_rows(1)
-                    .desired_width(l)
-                    .margin(egui::vec2(10.0, 9.0));
-                if !mobile {
-                    e = e.return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
-                }
-                ui.add(e)
+                emoji::champ(ui, brouillon, |e| {
+                    let e = e.hint_text(format!("Message via {reseau}")).desired_rows(1).desired_width(l).margin(egui::vec2(10.0, 9.0));
+                    if mobile { e } else { e.return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)) }
+                })
             })
             .inner;
         if !mobile && rep.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) {
             a.envoyer = true;
         }
+        emoji::bouton(ui, mobile);
         let b = egui::Button::new(RichText::new("Envoyer").color(theme::ON_FILL())).fill(theme::ACCENT()).min_size(egui::vec2(88.0, 40.0));
         a.envoyer |= ui.add_enabled(!brouillon.trim().is_empty(), b).clicked();
         rep
-    })
-    .inner
+    });
+    emoji::panneau(ui, brouillon, mobile);
+    r.inner
 }
 
 pub fn messages(ui: &mut egui::Ui, c: &Conversation, l: &[Message], a: &mut Actions) {
@@ -194,21 +191,23 @@ fn bulle(ui: &mut egui::Ui, c: &Conversation, m: &Message, large: f32, auteur: b
     }
     // La bulle épouse son contenu : on mesure d'abord, sinon un placement à droite l'étirerait.
     let max = (large * 0.78).clamp(120.0, 560.0);
-    let corps = egui::TextStyle::Body.resolve(ui.style());
-    let mesure = |t: &str, f: egui::FontId| ui.painter().layout(t.to_owned(), f, theme::TEXT(), max).size().x;
+    let mesure = |t: &str, f: egui::FontId, c| emoji::texte(ui.ctx(), t, f, c, egui::text::TextWrapping::wrap_at_width(max));
+    let corps = mesure(&m.texte, emoji::corps(&m.texte, egui::TextStyle::Body.resolve(ui.style())), theme::TEXT());
     let nom = if auteur { m.auteur.as_str() } else { "" };
-    let l = mesure(&m.texte, corps).max(mesure(&pied, theme::regular(12.0))).max(mesure(nom, theme::bold(13.0))).ceil() + 1.0;
+    let nom = mesure(nom, theme::bold(13.0), theme::ACCENT());
+    let pied = mesure(&pied, theme::regular(12.0), if m.moi { etat(m.etat).1 } else { theme::MUTED() });
+    let l = [&corps, &nom, &pied].map(|t| t.galley.size().x).into_iter().fold(0.0, f32::max).ceil() + 1.0;
     let cadre = egui::Frame::new().fill(fond).stroke(egui::Stroke::new(1.0, bord)).corner_radius(14);
     cadre.inner_margin(egui::Margin::symmetric(13, 8)).show(ui, |ui| {
         ui.allocate_ui_with_layout(egui::vec2(l, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(l);
             ui.spacing_mut().item_spacing.y = 3.0;
-            if !nom.is_empty() {
-                ui.label(RichText::new(nom).font(theme::bold(13.0)).color(theme::ACCENT()));
+            if auteur {
+                nom.afficher(ui, false);
             }
             // Texte brut : rien de ce qui vient du réseau n'est interprété.
-            ui.add(egui::Label::new(&m.texte).wrap().selectable(true));
-            ui.label(RichText::new(pied).font(theme::regular(12.0)).color(if m.moi { etat(m.etat).1 } else { theme::MUTED() }));
+            corps.afficher(ui, true);
+            pied.afficher(ui, false);
         });
     });
     if m.etat == Etat::Echec && ui.button("Renvoyer").clicked() {

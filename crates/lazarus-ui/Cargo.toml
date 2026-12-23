@@ -14,3 +14,6 @@ tokio.workspace = true
 chrono.workspace = true
 log.workspace = true
 qrcode = { version = "0.15", default-features = false }
+# Dessin des emojis : police vectorielle COLRv1 lue par skrifa (celui d'egui), peinte par tiny-skia.
+skrifa = "0.42"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }

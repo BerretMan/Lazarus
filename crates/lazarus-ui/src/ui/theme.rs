@@ -197,6 +197,7 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("bold".into()), chain("sg-bold", &fb_prop));
     fonts.families.insert(FontFamily::Monospace, chain("jbm-regular", &fb_mono));
     fonts.families.insert(FontFamily::Name("monobold".into()), chain("jbm-bold", &fb_mono));
+    super::emoji::polices(&mut fonts);
     ctx.set_fonts(fonts);
 }
 
