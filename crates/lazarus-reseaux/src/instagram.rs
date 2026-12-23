@@ -3,18 +3,20 @@
 //! D'où un rythme lent, aucune relance insistante, et l'arrêt complet à la moindre demande de vérification.
 mod acces;
 mod contenu;
+mod graphql;
 mod medias;
 #[cfg(not(target_os = "android"))]
 mod navigateur;
 
 use acces::Acces;
 use contenu::{contenu, reactions};
+use graphql::{Jetons, Operation};
 use lazarus_core::connecteur::{Commande, Demande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::ecrire_prive;
 use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Message, Reseau};
 use lazarus_core::pilote::{Fin, Ordres, Reponse, Session, echec, questionner};
 use medias::{Rate, Telechargeur, identifiant};
-use reqwest::{Method, Url, header, redirect};
+use reqwest::{Url, header, redirect};
 use serde_json::Value;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -26,9 +28,6 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 const SITE: &str = "https://www.instagram.com";
-/// Le site d'abord : une session de navigateur y est chez elle. Sans compte, impossible de savoir laquelle des deux
-/// adresses sert les messages (404 sur l'une, refus sur l'autre), donc on essaie l'une puis l'autre.
-const APIS: [&str; 2] = [SITE, "https://i.instagram.com"];
 /// Identifiant public de l'application web, le même pour tous.
 const APP: &str = "936619743392459";
 const NAVIGATEUR: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
@@ -37,10 +36,12 @@ const MAX_REPONSE: usize = 8 * 1024 * 1024;
 const FRAICHEUR: Duration = Duration::from_secs(600);
 /// Pages relues au plus pour retrouver une image ancienne.
 const MAX_PAGES: u8 = 3;
+/// Codes par lesquels le site refuse ses propres jetons, à reprendre dans une page fraîche.
+const JETONS_PERIMES: [i64; 3] = [1357004, 1357005, 1357032];
 
 pub struct Instagram {
     fichier: PathBuf,
-    sites: Vec<String>,
+    site: String,
     /// Intervalle moyen entre deux relèves.
     rythme: Duration,
     /// Adresses de médias acceptées.
@@ -49,12 +50,7 @@ pub struct Instagram {
 
 impl Instagram {
     pub fn new(dossier: &Path) -> Self {
-        Self {
-            fichier: dossier.join("instagram.json"),
-            sites: APIS.map(String::from).into(),
-            rythme: Duration::from_secs(45),
-            permis: medias::permis,
-        }
+        Self { fichier: dossier.join("instagram.json"), site: SITE.into(), rythme: Duration::from_secs(45), permis: medias::permis }
     }
 
     /// Quelle photo de profil est rangée pour chaque conversation : de quoi remarquer qu'elle a changé.
@@ -77,6 +73,8 @@ fn compte(cookie: &str) -> String {
 #[derive(Debug, PartialEq)]
 enum Panne {
     Passagere(String),
+    /// Rien n'a été fait : la même demande passera avec des jetons neufs.
+    Jetons,
     /// Continuer aggraverait la situation : seul l'utilisateur peut débloquer.
     Arret {
         raison: String,
@@ -84,41 +82,62 @@ enum Panne {
     },
 }
 
+const REFUS_JETONS: &str = "Instagram refuse les jetons de son propre site.";
+
 impl From<Panne> for Result<Fin, String> {
     fn from(p: Panne) -> Self {
         match p {
             Panne::Passagere(t) => Err(t),
+            Panne::Jetons => Err(REFUS_JETONS.into()),
             Panne::Arret { raison, efface } => Ok(Fin::Arret { raison, efface }),
         }
     }
 }
 
-fn juger(status: u16, corps: &[u8]) -> Result<Value, Panne> {
-    let v: Option<Value> = serde_json::from_slice(corps).ok();
+/// `lieu` : où mène la redirection, s'il y en a une.
+fn juger(status: u16, lieu: &str, corps: &[u8]) -> Result<Value, Panne> {
+    // Préfixe que le site met devant certaines réponses, contre leur vol par une autre page.
+    let v: Option<Value> = serde_json::from_slice(corps.strip_prefix(b"for (;;);").unwrap_or(corps)).ok();
     let champ = |k: &str| v.as_ref().map(|v| texte(&v[k])).unwrap_or_default();
-    let motif = format!("{} {}", champ("message"), champ("error_type"));
+    let erreurs: Vec<&Value> = v.iter().flat_map(|v| v["errors"].as_array().into_iter().flatten()).collect();
+    let mut motif = format!("{} {} {lieu}", champ("message"), champ("error_type"));
+    erreurs.iter().for_each(|e| motif.extend([" ", &texte(&e["message"])]));
+    let codes: Vec<i64> = erreurs.iter().map(|e| texte(&e["code"])).chain([champ("error")]).filter_map(|c| c.parse().ok()).collect();
     let vrai = |k: &str| v.as_ref().is_some_and(|v| v[k] == true);
     if motif.contains("challenge") || motif.contains("checkpoint") || motif.contains("consent_required") {
         let raison = "Instagram demande une vérification. Faites-la sur instagram.com, puis reliez le compte.".into();
         return Err(Panne::Arret { raison, efface: false });
     }
-    if motif.contains("feedback_required") || vrai("spam") {
+    // 368 et 1390008 : « temporairement bloqué ».
+    if motif.contains("feedback_required") || vrai("spam") || codes.iter().any(|c| [368, 1390008].contains(c)) {
         let raison = "Instagram a limité ce compte. Attendez quelques jours avant de le relier.".into();
         return Err(Panne::Arret { raison, efface: false });
     }
-    // Une redirection mène toujours à la page de connexion.
-    if motif.contains("login_required") || vrai("require_login") || (300..400).contains(&status) || status == 401 {
+    // Toute autre redirection mène à la page de connexion.
+    if motif.contains("login_required")
+        || vrai("require_login")
+        || codes.contains(&1357001)
+        || (300..400).contains(&status)
+        || status == 401
+    {
         let raison = "Instagram a fermé cette session. Reliez le compte avec un nouveau cookie.".into();
         return Err(Panne::Arret { raison, efface: true });
     }
+    if codes.iter().any(|c| JETONS_PERIMES.contains(c)) {
+        return Err(Panne::Jetons);
+    }
     match (status, v) {
         (429, _) => Err(Panne::Passagere("Instagram demande de ralentir.".into())),
-        (200, Some(v)) if v["status"] == "ok" => Ok(v),
-        (200, _) => Err(Panne::Passagere("Réponse d'Instagram inattendue : son site a peut-être changé.".into())),
-        (400..=499, _) => Err(Panne::Passagere(format!("Instagram a refusé la demande ({status}) : cookie expiré, ou site modifié."))),
+        _ if codes.contains(&1675004) => Err(Panne::Passagere("Instagram demande de ralentir.".into())),
+        (200, Some(v)) => Ok(v),
+        (200, _) => Err(Panne::Passagere(INATTENDU.into())),
+        (404, _) => Err(Panne::Passagere("Instagram a refusé la demande (404) : son site a changé, Lazarus doit être mis à jour.".into())),
+        (400..=499, _) => Err(Panne::Passagere(format!("Instagram a refusé la demande ({status})."))),
         _ => Err(Panne::Passagere(format!("Instagram a répondu par une erreur ({status})."))),
     }
 }
+
+const INATTENDU: &str = "Réponse d'Instagram inattendue : son site a peut-être changé.";
 
 /// Instagram donne le même champ tantôt en nombre, tantôt en texte.
 fn texte(v: &Value) -> String {
@@ -146,60 +165,56 @@ struct Api {
     http: reqwest::Client,
     site: String,
     acces: Acces,
+    jetons: Jetons,
+    /// Identifiant de cet « onglet », tiré au hasard comme le fait le site.
+    appareil: String,
 }
 
 impl Api {
-    fn new(site: &str, acces: Acces) -> Result<Self, String> {
+    /// Ouvre la session comme le ferait un navigateur, et rend la boîte de réception.
+    async fn ouvrir(site: &str, acces: &Acces) -> Result<(Self, Value), Panne> {
         let http = lazarus_core::net::client_builder()
             .user_agent(&acces.agent)
             .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self { http, site: site.into(), acces })
+            .map_err(|e| Panne::Passagere(e.to_string()))?;
+        let jetons = Self::page(&http, site, acces).await?;
+        let h: String = hasard::<16>().iter().map(|b| format!("{b:02x}")).collect();
+        let appareil = format!("{}-{}-4{}-a{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..]);
+        let mut api = Self { http, site: site.into(), acces: acces.clone(), jetons, appareil };
+        let b = api.boite().await?;
+        Ok((api, b))
     }
 
-    /// Ouvre la session à la première adresse qui l'accepte, et rend la boîte de réception.
-    async fn ouvrir(sites: &[String], acces: &Acces) -> Result<(Self, Value), Panne> {
-        let mut pire = Panne::Passagere("Instagram injoignable.".into());
-        for (n, site) in sites.iter().enumerate() {
-            let api = Self::new(site, acces.clone()).map_err(Panne::Passagere)?;
-            match api.boite().await {
-                Ok(b) => return Ok((api, b)),
-                // Vérification ou limite : insister ailleurs aggraverait les choses.
-                Err(p @ Panne::Arret { efface: false, .. }) => return Err(p),
-                Err(p) => {
-                    log::warn!("instagram : adresse {} : {p:?}", n + 1);
-                    // Une session fermée l'est vraiment si aucune adresse ne dit autre chose que « refusé ».
-                    if n == 0 || matches!(p, Panne::Arret { .. }) {
-                        pire = p;
-                    }
-                }
-            }
+    /// Page de la messagerie : elle porte les jetons que toute requête doit présenter. L'ouvrir ne marque rien comme lu.
+    async fn page(http: &reqwest::Client, site: &str, acces: &Acces) -> Result<Jetons, Panne> {
+        let r = http
+            .get(format!("{site}/direct/inbox/"))
+            .header(header::COOKIE, Self::cookies(acces)?)
+            .header(header::ACCEPT, "text/html,application/xhtml+xml")
+            .header("sec-fetch-dest", "document")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-site", "none");
+        let (status, lieu, b) = Self::lire(r).await?;
+        if status != 200 {
+            return juger(status, &lieu, &b).and(Err(Panne::Passagere(INATTENDU.into())));
         }
-        Err(pire)
+        Jetons::lire(&String::from_utf8_lossy(&b)).ok_or_else(|| Panne::Passagere(INATTENDU.into()))
     }
 
-    async fn appel(&self, m: Method, chemin: &str, forme: Option<&[(&str, &str)]>) -> Result<Value, Panne> {
-        // Sans l'erreur d'origine : elle contient l'adresse, donc l'identifiant de la conversation.
+    fn cookies(acces: &Acces) -> Result<header::HeaderValue, Panne> {
+        let mut c = header::HeaderValue::from_str(&acces.entete()).map_err(|_| Panne::Passagere("Cookie invalide.".into()))?;
+        c.set_sensitive(true);
+        Ok(c)
+    }
+
+    /// Code, adresse de redirection et corps.
+    async fn lire(r: reqwest::RequestBuilder) -> Result<(u16, String, Vec<u8>), Panne> {
+        // Sans l'erreur d'origine : elle contient l'adresse.
         let coupe = |_: reqwest::Error| Panne::Passagere("Instagram injoignable.".into());
-        let mut cookies = header::HeaderValue::from_str(&self.acces.entete()).map_err(|_| Panne::Passagere("Cookie invalide.".into()))?;
-        cookies.set_sensitive(true);
-        let mut r = self
-            .http
-            .request(m, format!("{}/api/v1/{chemin}", self.site))
-            .header(header::COOKIE, cookies)
-            .header(header::REFERER, format!("{SITE}/direct/inbox/"))
-            .header("x-ig-app-id", APP)
-            .header("x-csrftoken", self.acces.jeton())
-            .header("sec-fetch-dest", "empty")
-            .header("sec-fetch-mode", "cors")
-            .header("sec-fetch-site", if self.site == SITE { "same-origin" } else { "same-site" })
-            .header("x-requested-with", "XMLHttpRequest");
-        if let Some(f) = forme {
-            r = r.header(header::ORIGIN, SITE).form(f);
-        }
         let mut r = r.send().await.map_err(coupe)?;
+        let lieu = r.headers().get(header::LOCATION).and_then(|l| l.to_str().ok()).unwrap_or_default().to_string();
         let mut b = vec![];
         while let Some(c) = r.chunk().await.map_err(coupe)? {
             if b.len() + c.len() > MAX_REPONSE {
@@ -207,11 +222,59 @@ impl Api {
             }
             b.extend_from_slice(&c);
         }
-        juger(r.status().as_u16(), &b)
+        Ok((r.status().as_u16(), lieu, b))
     }
 
-    async fn boite(&self) -> Result<Value, Panne> {
-        self.appel(Method::GET, "direct_v2/inbox/?persistentBadging=true&folder=&limit=20&thread_message_limit=10", None).await
+    /// Rend le champ attendu de la réponse. Des jetons périmés sont renouvelés une fois.
+    async fn appel(&mut self, o: &Operation, variables: &Value) -> Result<Value, Panne> {
+        match self.essai(o, variables).await {
+            Err(Panne::Jetons) => {
+                self.jetons = Self::page(&self.http, &self.site, &self.acces).await?;
+                self.essai(o, variables).await
+            }
+            r => r,
+        }
+    }
+
+    async fn essai(&self, o: &Operation, variables: &Value) -> Result<Value, Panne> {
+        let r = self
+            .http
+            .post(format!("{}/api/graphql", self.site))
+            .header(header::COOKIE, Self::cookies(&self.acces)?)
+            .header(header::ORIGIN, SITE)
+            .header(header::REFERER, format!("{SITE}/direct/inbox/"))
+            .header("x-ig-app-id", APP)
+            .header("x-csrftoken", self.acces.jeton())
+            .header("x-fb-lsd", self.jetons.lsd())
+            .header("x-fb-friendly-name", o.nom)
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "same-origin")
+            .form(&self.jetons.forme(o, variables));
+        let (status, lieu, b) = Self::lire(r).await?;
+        let mut v = juger(status, &lieu, &b)?;
+        match v["data"][o.champ].take() {
+            Value::Null => {
+                log::warn!("instagram : {} sans réponse", o.nom);
+                Err(Panne::Passagere(INATTENDU.into()))
+            }
+            x => Ok(x),
+        }
+    }
+
+    async fn boite(&mut self) -> Result<Value, Panne> {
+        let v = graphql::boite(&self.appareil);
+        Ok(graphql::lire_boite(&self.appel(&graphql::BOITE, &v).await?))
+    }
+
+    /// Une page de conversation, sans la marquer comme lue ; `curseur` vide : la plus récente.
+    async fn fil(&mut self, conv: &str, curseur: &str) -> Result<Value, Panne> {
+        let v = if curseur.is_empty() {
+            self.appel(&graphql::FIL, &graphql::fil(conv)).await?
+        } else {
+            self.appel(&graphql::SUITE, &graphql::suite(conv, curseur)).await?
+        };
+        Ok(graphql::lire_fil(&v["as_ig_direct_thread"]))
     }
 }
 
@@ -249,11 +312,12 @@ impl Instagram {
             };
             souci = match acces {
                 Err(t) => t,
-                Ok(a) => match Api::ouvrir(&self.sites, &a).await {
+                Ok(a) => match Api::ouvrir(&self.site, &a).await {
                     Ok(x) => return Ok(Ok(x)),
                     Err(Panne::Arret { raison, efface: false }) => return Ok(Err(Fin::Arret { raison, efface: false })),
                     Err(Panne::Arret { .. }) => "Instagram ne reconnaît pas cette session : cookie incomplet, expiré ou déjà fermé.".into(),
                     Err(Panne::Passagere(t)) => format!("La connexion a échoué. {t}"),
+                    Err(Panne::Jetons) => format!("La connexion a échoué. {REFUS_JETONS}"),
                 },
             };
         }
@@ -305,7 +369,7 @@ impl Session for Instagram {
     async fn vivre(self: Arc<Self>, mut ordres: Ordres, e: Emetteur) -> Result<Fin, String> {
         let connu = std::fs::read(&self.fichier).ok().and_then(|b| Acces::relire(&b));
         let (api, boite) = match connu {
-            Some(a) => match Api::ouvrir(&self.sites, &a).await {
+            Some(a) => match Api::ouvrir(&self.site, &a).await {
                 Ok(x) => x,
                 Err(p) => return p.into(),
             },
@@ -318,7 +382,7 @@ impl Session for Instagram {
         ecrire_prive(&self.fichier, &b).map_err(|x| x.to_string())?;
         let mut v = Vie::new(api, e, self.rythme, Telechargeur::new(self.permis)?, self.photos());
         v.appliquer(&boite, true);
-        let nom = texte(&boite["viewer"]["username"]);
+        let nom = v.api.jetons.nom.clone();
         v.e.etat(EtatConnexion::Connecte { compte: if nom.is_empty() { "Instagram".into() } else { nom } });
         let fin = v.boucle(&mut ordres).await;
         // Sans réponse, l'interface attendrait ces images pour toujours. Les tâches s'arrêtent avec `v`.
@@ -339,8 +403,9 @@ enum Pour {
 struct Connu {
     /// En microsecondes, comme Instagram.
     quand: i64,
-    moi: bool,
-    reactions: Vec<(String, u32, bool)>,
+    texte: String,
+    /// `None` : vu seulement dans la boîte de réception, qui ne les donne pas.
+    reactions: Option<Vec<(String, u32, bool)>>,
     modifs: u64,
 }
 
@@ -385,10 +450,15 @@ struct Vie {
     connus: HashMap<String, HashMap<String, Connu>>,
     /// Messages retirés : une réponse en retard ne doit pas les faire revenir.
     retires: HashSet<String>,
-    /// Absences déjà vérifiées, pour ne pas relire la conversation sans fin.
+    /// Doutes déjà levés, pour ne pas relire la conversation sans fin.
     verifies: HashSet<String>,
-    /// Conversations où un message manque : à relire avant de conclure.
-    douteuses: HashSet<String>,
+    /// Conversations dont la boîte de réception ne dit pas tout (image, réaction, message absent ou modifié) : à relire.
+    /// Vrai : ce qu'on y trouvera date d'avant la connexion.
+    douteuses: HashMap<String, bool>,
+    /// Second identifiant des conversations, que demande l'accusé de lecture.
+    igids: HashMap<String, String>,
+    /// Date du plus récent message à la connexion : rien d'antérieur n'est une nouveauté.
+    depart: i64,
 }
 
 impl Vie {
@@ -416,7 +486,9 @@ impl Vie {
             connus: HashMap::new(),
             retires: HashSet::new(),
             verifies: HashSet::new(),
-            douteuses: HashSet::new(),
+            douteuses: HashMap::new(),
+            igids: HashMap::new(),
+            depart: 0,
         }
     }
 
@@ -427,12 +499,19 @@ impl Vie {
 
     async fn boucle(&mut self, ordres: &mut Ordres) -> Result<Fin, String> {
         let mut prochaine = self.prochaine();
+        let mut relecture = Instant::now();
         loop {
             let r = tokio::select! {
+                // Une conversation à la fois, sans rafale : 5 s en temps normal.
+                _ = tokio::time::sleep_until(relecture), if !self.douteuses.is_empty() => {
+                    let r = self.verifier().await;
+                    relecture = Instant::now() + self.rythme / 9;
+                    r
+                }
                 _ = tokio::time::sleep_until(prochaine) => {
                     prochaine = self.prochaine();
                     match self.api.boite().await {
-                        Ok(b) => { self.appliquer(&b, false); self.verifier().await }
+                        Ok(b) => { self.appliquer(&b, false); Ok(()) }
                         Err(p) => Err(p),
                     }
                 }
@@ -456,7 +535,11 @@ impl Vie {
                     Some(Commande::ChargerHistorique { conv }) if chiffres(&conv) => {
                         self.lire_fil(&conv, true).await
                     }
-                    Some(Commande::Supprimer { conv, id }) => self.supprimer(conv, id).await,
+                    Some(Commande::Supprimer { .. }) => {
+                        // Le site ne charge cette requête qu'au moment de s'en servir : son numéro n'est pas connu.
+                        self.e.emettre(Evenement::Avis("Lazarus ne sait plus supprimer un message sur Instagram. Rien n'a changé.".into()));
+                        Ok(())
+                    }
                     Some(Commande::Reagir { conv, id, .. }) => { self.refuser_reaction(conv, id); Ok(()) }
                     Some(Commande::Modifier { .. }) => {
                         self.e.emettre(Evenement::Avis("Lazarus ne sait pas encore modifier un message Instagram. Rien n'a changé.".into()));
@@ -472,40 +555,16 @@ impl Vie {
     }
 
     async fn lire_fil(&mut self, conv: &str, histoire: bool) -> Result<(), Panne> {
-        let v = self.api.appel(Method::GET, &format!("direct_v2/threads/{conv}/?limit=20"), None).await?;
-        self.fil(&v["thread"], &texte(&v["thread"]["viewer_id"]), histoire, true);
+        self.douteuses.remove(conv);
+        let f = self.api.fil(conv, "").await?;
+        self.fil(&f, &texte(&f["viewer_id"]), histoire, true);
         Ok(())
     }
 
-    /// Relit une conversation où un message manque. Une seule par relève : aucune urgence.
+    /// Relit une conversation dont la boîte de réception ne dit pas tout.
     async fn verifier(&mut self) -> Result<(), Panne> {
-        let Some(conv) = self.douteuses.iter().next().cloned() else { return Ok(()) };
-        self.douteuses.remove(&conv);
-        self.lire_fil(&conv, false).await
-    }
-
-    /// Retire un de mes messages chez tout le monde.
-    async fn supprimer(&mut self, conv: String, id: String) -> Result<(), Panne> {
-        let autrui = self.connus.get(&conv).and_then(|l| l.get(&id)).is_some_and(|c| !c.moi);
-        if autrui || !chiffres(&conv) || !chiffres(&id) {
-            self.e.emettre(Evenement::Avis("Ce message ne peut pas être supprimé sur Instagram.".into()));
-            return Ok(());
-        }
-        match self.api.appel(Method::POST, &format!("direct_v2/threads/{conv}/items/{id}/delete/"), Some(&[])).await {
-            Ok(_) => {
-                self.retirer(&conv, id);
-                Ok(())
-            }
-            Err(p) => {
-                // Réponse perdue ou refus : le message reste affiché, car il est peut-être encore chez l'autre.
-                self.e
-                    .emettre(Evenement::Avis("Instagram n'a pas confirmé la suppression. Le message est peut-être encore visible.".into()));
-                match p {
-                    Panne::Passagere(_) => Ok(()),
-                    p => Err(p),
-                }
-            }
-        }
+        let Some((conv, histoire)) = self.douteuses.iter().next().map(|(c, h)| (c.clone(), *h)) else { return Ok(()) };
+        self.lire_fil(&conv, histoire).await
     }
 
     fn retirer(&mut self, conv: &str, id: String) {
@@ -521,29 +580,39 @@ impl Vie {
     fn refuser_reaction(&self, conv: String, id: String) {
         self.e.emettre(Evenement::Avis("Lazarus ne sait pas encore réagir sur Instagram. Rien n'est parti.".into()));
         self.e.emettre(Evenement::Reaction { conv: conv.clone(), id: id.clone(), auteur: String::new(), emoji: String::new() });
-        if let Some(c) = self.connus.get(&conv).and_then(|l| l.get(&id)).filter(|c| !c.reactions.is_empty()) {
-            self.e.emettre(Evenement::Reactions { conv, id, liste: c.reactions.clone() });
+        if let Some(c) = self.connus.get(&conv).and_then(|l| l.get(&id)).and_then(|c| c.reactions.clone()) {
+            self.e.emettre(Evenement::Reactions { conv, id, liste: c });
         }
     }
 
     /// Réactions et modifications : n'annonce que ce qui a changé depuis la dernière fois.
-    fn suivre(&mut self, conv: &str, id: String, i: &Value, moi: &str) {
+    /// La boîte de réception ne les donne pas : elle ne peut que faire remarquer un texte différent.
+    fn suivre(&mut self, conv: &str, id: String, i: &Value, moi: &str, histoire: bool, page: bool) {
+        let Some((texte_recu, _)) = contenu(i) else { return };
         let modifs = texte(&i["edit_count"]).parse().unwrap_or(0);
-        let neuf = Connu { quand: micros(i), moi: texte(&i["user_id"]) == moi, reactions: reactions(i, moi), modifs };
         let connu = self.connus.entry(conv.into()).or_default().entry(id.clone());
+        if !page {
+            match connu {
+                Entry::Vacant(v) => drop(v.insert(Connu { quand: micros(i), texte: texte_recu, reactions: None, modifs })),
+                Entry::Occupied(o) if o.get().texte != texte_recu && self.verifies.insert(format!("{id} {texte_recu}")) => {
+                    self.douteuses.entry(conv.into()).or_insert(histoire);
+                }
+                Entry::Occupied(_) => {}
+            }
+            return;
+        }
+        let neuf = Connu { quand: micros(i), texte: texte_recu.clone(), reactions: Some(reactions(i, moi)), modifs };
         let (avant, deja) = match connu {
             Entry::Occupied(mut o) => (Some(o.insert(neuf)), o.into_mut()),
             Entry::Vacant(v) => (None, v.insert(neuf)),
         };
         // Première fois dans cette session : la base a pu garder un état ancien, même s'il n'y a plus de réaction.
         if avant.as_ref().is_none_or(|a| a.reactions != deja.reactions) {
-            self.e.emettre(Evenement::Reactions { conv: conv.into(), id: id.clone(), liste: deja.reactions.clone() });
+            let liste = deja.reactions.clone().unwrap_or_default();
+            self.e.emettre(Evenement::Reactions { conv: conv.into(), id: id.clone(), liste });
         }
-        if modifs > avant.map_or(0, |a| a.modifs)
-            && i["item_type"] == "text"
-            && let Some((texte, _)) = contenu(i)
-        {
-            self.e.emettre(Evenement::Modifie { conv: conv.into(), id, texte });
+        if modifs > avant.map_or(0, |a| a.modifs) && i["item_type"] == "text" {
+            self.e.emettre(Evenement::Modifie { conv: conv.into(), id, texte: texte_recu });
         }
     }
 
@@ -563,7 +632,7 @@ impl Vie {
             if page {
                 self.retirer(conv, id);
             } else if self.verifies.insert(id) {
-                self.douteuses.insert(conv.into());
+                self.douteuses.entry(conv.into()).or_insert(false);
             }
         }
     }
@@ -628,16 +697,13 @@ impl Vie {
                 return Ok(Some(a.clone()));
             }
             let Some(c) = r.suite.take().filter(|_| r.pages < MAX_PAGES) else { return Ok(None) };
-            let suite = if c.is_empty() { c } else { format!("&direction=older&cursor={c}") };
-            let v = self.api.appel(Method::GET, &format!("direct_v2/threads/{conv}/?limit=20{suite}"), None).await?;
-            let f = &v["thread"];
+            let f = self.api.fil(conv, &c).await?;
             for i in f["items"].as_array().into_iter().flatten() {
                 if let Some((_, Some(m))) = contenu(i) {
                     r.adresses.insert(texte(&i["item_id"]), m.reference);
                 }
             }
-            let sur = |c: &String| !c.is_empty() && c.len() < 500 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b));
-            r.suite = Some(texte(&f["oldest_cursor"])).filter(|c| f["has_older"] == true && sur(c));
+            r.suite = Some(texte(&f["oldest_cursor"])).filter(|c| f["has_older"] == true && !c.is_empty() && c.len() < 500);
             r.pages += 1;
         }
     }
@@ -695,19 +761,12 @@ impl Vie {
             echec(&self.e, conv, local);
             return Ok(());
         }
-        let contexte = (u64::from_ne_bytes(hasard()) >> 1).to_string();
-        let fils = format!("[{conv}]");
-        let forme = [
-            ("action", "send_item"),
-            ("thread_ids", &fils),
-            ("text", &t),
-            ("client_context", &contexte),
-            ("mutation_token", &contexte),
-            ("offline_threading_id", &contexte),
-        ];
-        match self.api.appel(Method::POST, "direct_v2/threads/broadcast/text/", Some(&forme)).await {
+        // Comme le site : l'heure, puis 22 bits au hasard.
+        let heure = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let contexte = ((heure << 22 | u64::from_ne_bytes(hasard()) & 0x3f_ffff) & (u64::MAX >> 1)).to_string();
+        match self.api.appel(&graphql::ENVOI, &graphql::envoi(&conv, &t, &contexte)).await {
             Ok(v) => {
-                let id = texte(&v["payload"]["item_id"]);
+                let id = texte(&v["message_id"]);
                 let distant = (!id.is_empty()).then_some(id);
                 match &distant {
                     Some(id) => drop(self.vus.insert(id.clone())),
@@ -724,21 +783,23 @@ impl Vie {
     }
 
     async fn marquer_lu(&mut self, conv: &str) -> Result<(), Panne> {
-        let Some(id) = self.derniers.get(conv).filter(|i| chiffres(i) && chiffres(conv)) else { return Ok(()) };
+        let (Some(id), Some(igid)) = (self.derniers.get(conv), self.igids.get(conv)) else { return Ok(()) };
         if !self.non_lus.remove(conv) {
             return Ok(()); // déjà lu : pas d'appel inutile
         }
-        let forme = [("action", "mark_seen"), ("thread_id", conv), ("item_id", id.as_str())];
-        match self.api.appel(Method::POST, &format!("direct_v2/threads/{conv}/items/{id}/seen/"), Some(&forme)).await {
+        match self.api.appel(&graphql::LU, &graphql::lu(igid, id)).await {
             Err(Panne::Passagere(_)) => Ok(()), // un accusé perdu ne vaut pas une coupure
             r => r.map(drop),
         }
     }
 
     fn appliquer(&mut self, v: &Value, debut: bool) {
-        let moi = texte(&v["viewer"]["pk"]);
-        for f in v["inbox"]["threads"].as_array().into_iter().flatten() {
-            self.fil(f, &moi, debut, false);
+        let fils = v["inbox"]["threads"].as_array().into_iter().flatten();
+        if debut {
+            self.depart = fils.clone().flat_map(|f| f["items"].as_array().into_iter().flatten()).map(micros).max().unwrap_or(0);
+        }
+        for f in fils {
+            self.fil(f, &texte(&f["viewer_id"]), debut, false);
         }
     }
 
@@ -755,6 +816,9 @@ impl Vie {
             .flatten()
             .map(|u| (texte(&u["pk"]), Some(texte(&u["full_name"])).filter(|n| !n.is_empty()).unwrap_or(texte(&u["username"]))))
             .collect();
+        if chiffres(&texte(&f["igid"])) {
+            self.igids.insert(conv.clone(), texte(&f["igid"]));
+        }
         let groupe = f["is_group"] == true;
         let titre = match gens.values().next() {
             Some(n) if !groupe => n.clone(),
@@ -794,12 +858,20 @@ impl Vie {
         self.absences(&conv, &items, page);
         for i in items.iter().rev() {
             let id = texte(&i["item_id"]);
+            let auteur = texte(&i["user_id"]);
+            let de_moi = auteur == moi;
+            // La boîte de réception ne donne que les textes, sans le contexte qui fait reconnaître mes propres envois.
+            let incomplet = !page && (i["item_type"] != "text" || de_moi && !self.partis.is_empty());
+            if incomplet && !self.vus.contains(&id) {
+                if self.verifies.insert(id) {
+                    self.douteuses.entry(conv.clone()).or_insert(histoire);
+                }
+                continue;
+            }
             if id.is_empty() || self.retires.contains(&id) || !self.vus.insert(id.clone()) {
                 continue;
             }
             let Some((t, media)) = contenu(i) else { continue };
-            let auteur = texte(&i["user_id"]);
-            let de_moi = auteur == moi;
             if let Some(local) = self.partis.remove(&texte(&i["client_context"])).filter(|_| de_moi) {
                 self.e.emettre(Evenement::Accuse { conv: conv.clone(), local, distant: Some(id), etat: Etat::Envoye });
                 continue;
@@ -814,13 +886,13 @@ impl Vie {
                 etat: Etat::Envoye,
                 media,
             };
-            self.e.emettre(Evenement::Message { msg, nouveau: !histoire && !de_moi });
+            self.e.emettre(Evenement::Message { msg, nouveau: !histoire && !de_moi && micros(i) > self.depart });
         }
         // Après les messages : une réaction ne s'attache qu'à un message déjà enregistré.
-        for i in items.iter().filter(|i| contenu(i).is_some()) {
+        for i in items.iter().filter(|i| page || i["item_type"] == "text") {
             let id = texte(&i["item_id"]);
             if !id.is_empty() && !self.retires.contains(&id) {
-                self.suivre(&conv, id, i, &moi);
+                self.suivre(&conv, id, i, &moi, histoire, page);
             }
         }
         // Lu par l'autre, à deux seulement.
@@ -848,18 +920,22 @@ mod tests {
 
     #[test]
     fn reponses_jugees() {
-        let arret = |s, v: Value| match juger(s, v.to_string().as_bytes()) {
+        let arret = |s, lieu: &str, v: Value| match juger(s, lieu, v.to_string().as_bytes()) {
             Err(Panne::Arret { efface, .. }) => Some(efface),
             _ => None,
         };
-        assert_eq!(arret(400, json!({"message": "challenge_required"})), Some(false));
-        assert_eq!(arret(400, json!({"message": "checkpoint_required", "status": "fail"})), Some(false));
-        assert_eq!(arret(400, json!({"message": "feedback_required", "spam": true})), Some(false));
-        assert_eq!(arret(403, json!({"message": "login_required"})), Some(true));
-        assert_eq!(arret(302, json!(null)), Some(true));
-        assert!(matches!(juger(429, b""), Err(Panne::Passagere(_))));
-        assert!(matches!(juger(200, b"<html>"), Err(Panne::Passagere(_))));
-        assert!(juger(200, br#"{"status":"ok"}"#).is_ok());
+        assert_eq!(arret(400, "", json!({"message": "challenge_required"})), Some(false));
+        assert_eq!(arret(400, "", json!({"message": "checkpoint_required", "status": "fail"})), Some(false));
+        assert_eq!(arret(302, "https://www.instagram.com/challenge/?next=/direct/", json!(null)), Some(false));
+        assert_eq!(arret(400, "", json!({"message": "feedback_required", "spam": true})), Some(false));
+        assert_eq!(arret(200, "", json!({"errors": [{"message": "x", "code": 368}]})), Some(false));
+        assert_eq!(arret(403, "", json!({"message": "login_required"})), Some(true));
+        assert_eq!(arret(302, "https://www.instagram.com/accounts/login/", json!(null)), Some(true));
+        assert_eq!(arret(200, "", json!({"error": 1357001})), Some(true));
+        assert_eq!(juger(200, "", br#"for (;;);{"error":1357004}"#), Err(Panne::Jetons));
+        assert!(matches!(juger(429, "", b""), Err(Panne::Passagere(_))));
+        assert!(matches!(juger(200, "", b"<html>"), Err(Panne::Passagere(_))));
+        assert!(juger(200, "", br#"{"data":{}}"#).is_ok());
     }
 
     /// État du faux site, que le test fait évoluer.
@@ -873,8 +949,9 @@ mod tests {
         images: Vec<String>,
         /// La boîte de réception oublie ce message, que la conversation montre toujours.
         cache: String,
-        refus: bool,
-        /// Première ligne de chaque requête reçue.
+        /// Jetons de la page en cours ; les précédents sont refusés.
+        jeton: u32,
+        /// Adresse demandée, ou nom de la requête et ses variables.
         vues: Vec<String>,
     }
 
@@ -898,49 +975,21 @@ mod tests {
                 };
                 let (code, v) = {
                     let mut e = etat.lock().unwrap();
-                    e.vues.push(req.lines().next().unwrap().to_string());
-                    if let Some(chemin) = req.strip_prefix("GET /img/") {
+                    let adresse = req.split(' ').nth(1).unwrap().to_string();
+                    if let Some(nom) = adresse.strip_prefix("/img/") {
                         let bas = req.to_lowercase();
                         assert!(
                             !bas.contains("cookie") && !bas.contains("sessionid") && !bas.contains("x-ig-") && !req.contains(COOKIE),
                             "{req}"
                         );
-                        let nom = chemin.split(' ').next().unwrap();
+                        e.vues.push(adresse.clone());
                         if e.images.iter().any(|i| i == nom) { (200, format!("GIF89a {nom}")) } else { (403, String::new()) }
                     } else {
                         assert!(
                             req.contains(&format!("ds_user_id=1000; sessionid={COOKIE}\r\n")) && req.contains("cookie: csrftoken="),
                             "{req}"
                         );
-                        if e.bloque {
-                            (400, json!({"message": "challenge_required", "status": "fail"}).to_string())
-                        } else if req.starts_with("POST /api/v1/direct_v2/threads/broadcast/text/ ") {
-                            assert!(req.contains("text=salut+%26+%C3%A0+toi") && req.contains("thread_ids=%5B77%5D"), "{req}");
-                            let envoye = json!({"item_id": "3", "user_id": 1000, "timestamp": 3_000_000, "item_type": "text", "text": "salut & à toi"});
-                            e.items.insert(0, envoye);
-                            (200, json!({"status": "ok", "payload": {"item_id": "3"}}).to_string())
-                        } else if req.starts_with("POST ") {
-                            let id = req.strip_prefix("POST /api/v1/direct_v2/threads/77/items/").and_then(|r| r.split_once("/delete/ "));
-                            let id = id.expect("route inconnue").0;
-                            if e.refus {
-                                (400, json!({"status": "fail"}).to_string())
-                            } else {
-                                e.items.retain(|i| i["item_id"] != id);
-                                (200, json!({"status": "ok"}).to_string())
-                            }
-                        } else {
-                            // La page suivante ne contient que l'image ancienne.
-                            let suite = req.contains("cursor=c1");
-                            let items = if suite { vec![photo("0", 500_000, &format!("{ici}/img/ancienne"))] } else { e.items.clone() };
-                            let boite = req.starts_with("GET /api/v1/direct_v2/inbox/");
-                            let items: Vec<Value> = items.into_iter().filter(|i| !boite || i["item_id"] != e.cache.as_str()).collect();
-                            let fil = json!({"thread_id": "77", "thread_title": "noor", "is_group": false, "read_state": 1,
-                                "users": [{"pk": "2000", "username": "noor", "full_name": "Noor", "has_anonymous_profile_picture": e.photo.is_empty(),
-                                    "profile_pic_url": format!("{ici}/img/{}?signature={}", e.photo, e.vues.len())}],
-                                "last_seen_at": {"2000": {"timestamp": "3000000"}}, "items": items, "has_older": !suite, "oldest_cursor": "c1"});
-                            let v = json!({"status": "ok", "viewer": {"pk": 1000, "username": "moi"}, "inbox": {"threads": [fil]}, "thread": fil});
-                            (200, v.to_string())
-                        }
+                        repondre(&mut e, &ici, &adresse, &req)
                     }
                 };
                 let _ = s
@@ -951,13 +1000,95 @@ mod tests {
         url
     }
 
+    /// Le vrai site, vu le 23 décembre 2026 : l'ancienne adresse répond 404, la page donne les jetons, le reste est en GraphQL.
+    fn repondre(e: &mut Site, ici: &str, adresse: &str, req: &str) -> (u16, String) {
+        if e.bloque {
+            return (400, json!({"message": "challenge_required", "status": "fail"}).to_string());
+        }
+        if adresse == "/direct/inbox/" {
+            e.vues.push(adresse.into());
+            e.jeton += 1;
+            let j = e.jeton;
+            let page = format!(
+                r#"<html>["DTSGInitialData",[],{{"token":"jeton{j}"}},258],["LSD",[],{{"token":"lsd"}},323],["PolarisViewer",[],{{"data":{{"username":"moi"}}}}]"#
+            );
+            return (200, page);
+        }
+        if adresse != "/api/graphql" {
+            return (404, "<html>Page Not Found".into());
+        }
+        let corps = req.split_once("\r\n\r\n").unwrap().1;
+        // Même encodage que la partie « requête » d'une adresse.
+        let forme: HashMap<String, String> = Url::parse(&format!("http://x/?{corps}")).unwrap().query_pairs().into_owned().collect();
+        let v: Value = serde_json::from_str(&forme["variables"]).unwrap();
+        let nom = forme["fb_api_req_friendly_name"].as_str();
+        e.vues.push(format!("{nom} {v}"));
+        if forme["fb_dtsg"] != format!("jeton{}", e.jeton) {
+            return (200, r#"for (;;);{"error":1357004,"errorSummary":"x"}"#.into());
+        }
+        let page = |l: Vec<Value>, suite: bool| {
+            json!({"edges": l.into_iter().map(|n| json!({"node": n})).collect::<Vec<_>>(),
+            "page_info": {"has_next_page": suite, "end_cursor": "c1"}})
+        };
+        let fil = |l: Vec<Value>| {
+            json!({"id": "77", "thread_fbid": "77", "thread_id": "3402", "thread_title": "noor", "is_group": false, "viewer_id": "1000",
+                "viewer": {"id": "1000", "interop_messaging_user_fbid": "91"},
+                "users": [{"id": "2000", "interop_messaging_user_fbid": "92", "username": "noor", "full_name": "Noor",
+                    "profile_pic_url": if e.photo.is_empty() { String::new() } else { format!("{ici}/img/{}?signature={}", e.photo, e.vues.len()) }}],
+                "slide_read_receipts": [{"participant_fbid": "91", "watermark_timestamp_ms": "0"}, {"participant_fbid": "92", "watermark_timestamp_ms": "3000"}],
+                "slide_messages": page(l, true)})
+        };
+        let (champ, x) = match nom {
+            "PolarisDirectInboxQuery" => {
+                // La boîte de réception tait le contenu des images, les réactions et les modifications.
+                let l = e.items.iter().filter(|i| i["id"] != e.cache.as_str()).cloned().map(|mut i| {
+                    i.as_object_mut()
+                        .unwrap()
+                        .retain(|k, _| !["reactions", "slide_edit_history", "offline_threading_id"].contains(&k.as_str()));
+                    if i["content_type"] != "TEXT" {
+                        i["content"] = Value::Null;
+                    }
+                    i
+                });
+                let l = json!({"edges": [{"node": {"as_ig_direct_thread": fil(l.collect())}}]});
+                ("get_slide_mailbox_for_iris_subscription", json!({"threads_by_folder": l}))
+            }
+            "IGDThreadDetailQuery" if v["thread_fbid"] == "77" => {
+                ("get_slide_thread_nullable", json!({"as_ig_direct_thread": fil(e.items.clone())}))
+            }
+            // La page suivante ne contient que l'image ancienne.
+            "IGDMessageListOffMsysQuery" if v["id"] == "77" && v["after"] == "c1" => {
+                let l = page(vec![photo("0", 500, &format!("{ici}/img/ancienne"))], false);
+                ("fetch__SlideThread", json!({"as_ig_direct_thread": {"id": "77", "slide_messages": l}}))
+            }
+            "IGDirectTextSendMutation" => {
+                assert_eq!((&v["text"]["sensitive_string_value"], &v["ig_thread_igid"]), (&json!("salut & à toi"), &json!("77")));
+                e.items.insert(0, dit("3", "91", 3000, "salut & à toi"));
+                ("xig_direct_text_send_with_slide_messaging_response", json!({"message_id": "3", "timestamp_ms": "3000"}))
+            }
+            "useIGDMarkThreadAsReadMutation" => {
+                assert_eq!((&v["data"]["message_id"], &v["metadata"]["ig_thread_igid"]), (&json!("2"), &json!("3402")));
+                ("xig_direct_item_seen_mutation_with_slide_messaging_response", json!({"watermark_timestamp_ms": "0"}))
+            }
+            _ => panic!("requête inconnue : {nom} {v}"),
+        };
+        (200, json!({"data": {champ: x}}).to_string())
+    }
+
+    /// `qui` : 91, c'est moi ; 92, l'autre.
+    fn dit(id: &str, qui: &str, t: i64, x: &str) -> Value {
+        json!({"id": id, "sender_fbid": qui, "timestamp_ms": t.to_string(), "content_type": "TEXT", "text_body": x,
+            "content": {"__typename": "SlideMessageText", "text_body": x}})
+    }
+
     fn recu(id: &str, t: i64, x: &str) -> Value {
-        json!({"item_id": id, "user_id": 2000, "timestamp": t, "item_type": "text", "text": x})
+        dit(id, "92", t, x)
     }
 
     fn photo(id: &str, t: i64, adresse: &str) -> Value {
-        json!({"item_id": id, "user_id": 2000, "timestamp": t, "item_type": "media", "media": {"media_type": 1,
-            "image_versions2": {"candidates": [{"url": adresse, "width": 640, "height": 480}]}}})
+        json!({"id": id, "sender_fbid": "92", "timestamp_ms": t.to_string(), "content_type": "IMAGES", "text_body": "",
+            "content": {"__typename": "SlideMessageImageContent", "attachments": [
+                {"attachment_cdn_url": adresse, "preview_width": 640, "preview_height": 480}]}})
     }
 
     /// Faux site qui répond toujours la même chose, et compte ses visites.
@@ -977,28 +1108,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn adresses_et_refus_expliques() {
+    async fn jetons_et_refus_expliques() {
         let a = Acces::lire(COOKIE).unwrap();
-        let bon = site(Arc::new(Mutex::new(Site { items: vec![recu("1", 1_000_000, "a")], ..Default::default() }))).await;
+        let etat = Arc::new(Mutex::new(Site { items: vec![recu("1", 1000, "a")], ..Default::default() }));
+        let (mut api, b) = Api::ouvrir(&site(etat.clone()).await, &a).await.ok().unwrap();
+        assert_eq!((texte(&b["inbox"]["threads"][0]["thread_id"]), api.jetons.nom.as_str()), ("77".into(), "moi"));
+        // Jetons périmés en cours de session : une page fraîche, puis la même demande aboutit.
+        etat.lock().unwrap().jeton += 1;
+        assert!(api.boite().await.is_ok());
+        let vues = |n: &str| etat.lock().unwrap().vues.iter().filter(|v| v.starts_with(n)).count();
+        assert_eq!((vues("/direct/inbox/"), vues("PolarisDirectInboxQuery")), (2, 3));
+
+        let echec = async |site: &str| Api::ouvrir(site, &a).await.err().unwrap();
         let (absent, _) = mur(404, "<html>").await;
-        let (ferme, _) = mur(403, r#"{"message":"login_required"}"#).await;
-        // La première adresse ne sert pas les messages : la seconde prend le relais, pour toute la session.
-        for mauvais in [&absent, &ferme] {
-            let (api, _) = Api::ouvrir(&[mauvais.clone(), bon.clone()], &a).await.ok().unwrap();
-            assert_eq!(api.site, bon);
-        }
-        let echec = async |l: &[String]| Api::ouvrir(l, &a).await.err().unwrap();
-        assert!(matches!(echec(&[absent.clone(), ferme.clone()]).await, Panne::Arret { efface: true, .. }));
-        assert!(matches!(echec(&[absent.clone(), absent.clone()]).await, Panne::Passagere(_)));
-        // Vérification demandée : la seconde adresse n'est même pas essayée.
-        let (garde, _) = mur(400, r#"{"message":"challenge_required"}"#).await;
-        let (jamais, visites) = mur(200, r#"{"status":"ok"}"#).await;
-        assert!(matches!(echec(&[garde, jamais]).await, Panne::Arret { efface: false, .. }));
-        assert_eq!(*visites.lock().unwrap(), 0);
+        assert!(matches!(echec(&absent).await, Panne::Passagere(t) if t.contains("404")));
+        assert!(matches!(echec(&mur(302, "").await.0).await, Panne::Arret { efface: true, .. }));
+        // Vérification demandée : aucune autre requête ne suit.
+        let (garde, visites) = mur(400, r#"{"message":"challenge_required"}"#).await;
+        assert!(matches!(echec(&garde).await, Panne::Arret { efface: false, .. }));
+        assert_eq!(*visites.lock().unwrap(), 1);
 
         // Un cookie refusé ramène à la question, avec la raison.
         let d = std::env::temp_dir().join(format!("lazarus-ig-{:x}", u64::from_ne_bytes(hasard())));
-        let ig = Instagram { fichier: d.join("instagram.json"), sites: vec![absent], rythme: Duration::from_secs(9), permis: |_| false };
+        let ig = Instagram { fichier: d.join("instagram.json"), site: absent, rythme: Duration::from_secs(9), permis: |_| false };
         let mut hub = Hub::new(Base::memoire().unwrap(), Arc::new(|| {})).unwrap();
         hub.ajouter(Box::new(Pilote::new(ig, hub.emetteur(Reseau::Instagram), &tokio::runtime::Handle::current())));
         hub.commander(Reseau::Instagram, Commande::Connecter);
@@ -1016,7 +1148,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lazarus-ig-{:x}", u64::from_ne_bytes(hasard())));
         std::fs::create_dir_all(&d).unwrap();
         let permis = |u: &Url| u.host_str() == Some("127.0.0.1");
-        let ig = Instagram { fichier: d.join("instagram.json"), sites: vec![url.into()], rythme: Duration::from_millis(150), permis };
+        let ig = Instagram { fichier: d.join("instagram.json"), site: url.into(), rythme: Duration::from_millis(150), permis };
         let mut hub = Hub::new(Base::memoire().unwrap(), Arc::new(|| {})).unwrap();
         hub.ajouter(Box::new(Pilote::new(ig, hub.emetteur(Reseau::Instagram), &tokio::runtime::Handle::current())));
         hub.commander(Reseau::Instagram, Commande::Connecter);
@@ -1044,14 +1176,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn parcours_complet() {
-        let etat = Arc::new(Mutex::new(Site { items: vec![recu("1", 1_000_000, "coucou")], ..Default::default() }));
+        let etat = Arc::new(Mutex::new(Site { items: vec![recu("1", 1000, "coucou")], ..Default::default() }));
         let (mut hub, d) = relier(&site(etat.clone()).await).await;
         let c = IdConv::new(Reseau::Instagram, "77");
         let l = hub.conversations().unwrap();
         assert_eq!((l[0].titre.as_str(), l[0].non_lus, l[0].apercu.as_str()), ("Noor", 1, "coucou"));
 
-        etat.lock().unwrap().items.insert(0, recu("2", 2_000_000, "tu es là ?"));
+        etat.lock().unwrap().items.insert(0, recu("2", 2000, "tu es là ?"));
         attendre(&mut hub, "message en direct", |_, r| r.nouveaux.len() == 1 && r.nouveaux[0].texte == "tu es là ?").await;
+        hub.commander(Reseau::Instagram, Commande::MarquerLu { conv: "77".into() });
         hub.envoyer(&c, "salut & à toi").unwrap();
         attendre(&mut hub, "lu", |h, _| h.base().messages(&c, 9).unwrap().iter().any(|m| m.moi && m.etat == Etat::Lu)).await;
         tokio::time::sleep(Duration::from_millis(400)).await; // plusieurs relèves : aucun doublon
@@ -1068,11 +1201,10 @@ mod tests {
     async fn images_recues_et_envoi_refuse() {
         let etat = Arc::new(Mutex::new(Site { images: ["neuve", "ancienne"].map(String::from).into(), ..Default::default() }));
         let url = site(etat.clone()).await;
-        etat.lock().unwrap().items =
-            vec![photo("2", 2_000_000, &format!("{url}/img/neuve")), photo("1", 1_000_000, &format!("{url}/img/perdue"))];
+        etat.lock().unwrap().items = vec![photo("2", 2000, &format!("{url}/img/neuve")), photo("1", 1000, &format!("{url}/img/perdue"))];
         let (mut hub, d) = relier(&url).await;
         let c = IdConv::new(Reseau::Instagram, "77");
-        assert_eq!(hub.conversations().unwrap()[0].apercu, "Photo");
+        attendre(&mut hub, "contenu des images", |h, _| h.conversations().unwrap()[0].apercu == "Photo").await;
         let media = |h: &Hub, id: &str| h.base().message(&c, id).unwrap().unwrap().media.unwrap();
         let charger = |h: &Hub, id: &str, adresse: &str| {
             let media = Media { reference: format!("{url}/img/{adresse}"), ..media(h, "2") };
@@ -1091,7 +1223,8 @@ mod tests {
         // Adresse neuve identique : aucun acharnement.
         charger(&hub, "1", "perdue");
         attendre(&mut hub, "échec", |_, r| r.medias_echec == [(c.clone(), "1".to_string())]).await;
-        assert_eq!((vue("/img/perdue"), vue("threads/77/")), (1, 2), "une seule relecture pour les trois");
+        // Une lecture à la connexion, une pour les trois images.
+        assert_eq!((vue("/img/perdue"), vue("IGDThreadDetailQuery"), vue("IGDMessageListOffMsysQuery")), (1, 2, 1));
 
         // Envoi d'image : refusé sans aucun appel, légende comprise.
         let fichier = Some(hub.medias().ranger(Reseau::Instagram, b"GIF89a").unwrap());
@@ -1101,15 +1234,14 @@ mod tests {
             r.avis.len() == 1 && h.base().messages(&c, 9).unwrap().iter().any(|m| m.texte == "regarde" && m.etat == Etat::Echec)
         })
         .await;
-        assert_eq!(vue("POST"), 0);
+        assert_eq!(vue("Mutation"), 0);
         std::fs::remove_dir_all(d).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn photo_de_profil() {
         let images = ["a.jpg", "b.jpg"].iter().flat_map(|n| (0..200).map(move |i| format!("{n}?signature={i}"))).collect();
-        let etat =
-            Arc::new(Mutex::new(Site { images, photo: "a.jpg".into(), items: vec![recu("1", 1_000_000, "a")], ..Default::default() }));
+        let etat = Arc::new(Mutex::new(Site { images, photo: "a.jpg".into(), items: vec![recu("1", 1000, "a")], ..Default::default() }));
         let (mut hub, d) = relier(&site(etat.clone()).await).await;
         let avatar = |h: &Hub| {
             let f = h.conversations().unwrap()[0].avatar.clone();
@@ -1124,8 +1256,11 @@ mod tests {
         etat.lock().unwrap().photo = "b.jpg".into();
         attendre(&mut hub, "photo changée", |h, _| avatar(h).starts_with("GIF89a b.jpg")).await;
         assert!(d.join("instagram-photos.json").exists());
+        // Adresse absente : le site ne dit pas que la photo a été retirée, on garde la dernière.
         etat.lock().unwrap().photo.clear();
-        attendre(&mut hub, "photo retirée", |h, _| avatar(h).is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        hub.relever();
+        assert!(avatar(&hub).starts_with("GIF89a b.jpg"));
         hub.deconnecter(Reseau::Instagram).unwrap();
         attendre(&mut hub, "déconnexion", |h, _| h.etat(Reseau::Instagram) == EtatConnexion::Absent).await;
         assert!(!d.join("instagram-photos.json").exists());
@@ -1134,8 +1269,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn reactions_modifications_retraits() {
-        let texte = |id: &str, qui: i64, x: &str| json!({"item_id": id, "user_id": qui, "timestamp": id.parse::<i64>().unwrap() * 1_000_000, "item_type": "text", "text": x});
-        let items = vec![texte("5", 2000, "e"), texte("4", 1000, "d"), texte("3", 2000, "c"), texte("2", 1000, "b"), texte("1", 2000, "a")];
+        let texte = |id: &str, qui: &str, x: &str| dit(id, qui, id.parse::<i64>().unwrap() * 1000, x);
+        let journal = |id: &str, t: i64| {
+            json!({"id": id, "sender_fbid": "92", "timestamp_ms": t.to_string(), "content_type": "REACTION_LOG_XMAT",
+            "content": {"__typename": "SlideMessageAdminText"}})
+        };
+        let items = vec![texte("5", "92", "e"), texte("4", "91", "d"), texte("3", "92", "c"), texte("2", "91", "b"), texte("1", "92", "a")];
         let etat = Arc::new(Mutex::new(Site { items, ..Default::default() }));
         let (mut hub, d) = relier(&site(etat.clone()).await).await;
         let c = IdConv::new(Reseau::Instagram, "77");
@@ -1145,13 +1284,17 @@ mod tests {
         let coeur = vec![("❤".to_string(), 1, false)];
         assert_eq!(ids(&hub), ["1", "2", "3", "4", "5"]);
 
-        // Réaction ajoutée, message modifié, puis réaction retirée.
-        etat.lock().unwrap().items[1]["reactions"] = json!({"emojis": [{"sender_id": 2000, "emoji": "❤"}]});
+        // Le journal d'une réaction signale qu'il faut relire ; un texte différent aussi.
+        {
+            let mut e = etat.lock().unwrap();
+            e.items[1]["reactions"] = json!([{"sender_fbid": "92", "reaction": "❤"}]);
+            e.items.insert(0, journal("j1", 5100));
+        }
         attendre(&mut hub, "réaction", |h, _| notes(h, "4").reactions == coeur).await;
         {
             let mut e = etat.lock().unwrap();
-            e.items[2]["text"] = json!("c corrigé");
-            e.items[2]["edit_count"] = json!(1);
+            e.items[3]["text_body"] = json!("c corrigé");
+            e.items[3]["slide_edit_history"] = json!([{"body": "c"}]);
         }
         attendre(&mut hub, "modifié", |h, _| notes(h, "3").modifie && h.base().message(&c, "3").unwrap().unwrap().texte == "c corrigé")
             .await;
@@ -1165,45 +1308,38 @@ mod tests {
         hub.reagir(&c, "4", "😂").unwrap();
         hub.commander(Reseau::Instagram, Commande::Modifier { conv: "77".into(), id: "2".into(), texte: "z".into() });
         attendre(&mut hub, "refus", |h, r| r.avis.len() == 2 && notes(h, "4").reactions == coeur).await;
-        assert_eq!(vues("POST"), 0);
-        etat.lock().unwrap().items[1]["reactions"] = json!(null);
+        assert_eq!(vues("Mutation"), 0);
+        {
+            let mut e = etat.lock().unwrap();
+            e.items[2]["reactions"] = json!(null);
+            e.items.insert(0, journal("j2", 5200));
+        }
         attendre(&mut hub, "réaction retirée", |h, _| notes(h, "4").reactions.is_empty()).await;
 
         // Absent de la boîte mais présent dans la conversation : gardé, et relu une seule fois.
+        let avant = vues("IGDThreadDetailQuery");
         etat.lock().unwrap().cache = "3".into();
-        attendre(&mut hub, "relecture", |_, _| vues("threads/77/") == 1).await;
+        attendre(&mut hub, "relecture", |_, _| vues("IGDThreadDetailQuery") == avant + 1).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         hub.relever();
-        assert_eq!((ids(&hub).len(), vues("threads/77/")), (5, 1));
+        assert_eq!((ids(&hub).len(), vues("IGDThreadDetailQuery")), (5, avant + 1));
         // Aux deux bords : aucune conclusion. Au milieu : retiré.
-        etat.lock().unwrap().items.retain(|i| i["item_id"] != "1" && i["item_id"] != "5");
+        etat.lock().unwrap().items.retain(|i| !["1", "5", "j1", "j2"].iter().any(|x| i["id"] == *x));
         tokio::time::sleep(Duration::from_millis(500)).await;
         hub.relever();
         assert_eq!(ids(&hub).len(), 5);
         {
             let mut e = etat.lock().unwrap();
-            e.items.retain(|i| i["item_id"] != "4");
-            e.items.insert(0, texte("6", 2000, "f"));
+            e.items.retain(|i| i["id"] != "4");
+            e.items.insert(0, texte("6", "92", "f"));
         }
         // Le 5 aussi : il n'est plus au bord depuis l'arrivée du 6.
         attendre(&mut hub, "retraits", |h, _| ids(h) == ["1", "2", "3", "6"]).await;
 
-        // Mes suppressions : celle d'un message reçu est refusée sans appel, un refus d'Instagram ne coupe rien.
-        let supprimer = |h: &Hub, id: &str| h.commander(Reseau::Instagram, Commande::Supprimer { conv: "77".into(), id: id.into() });
-        supprimer(&hub, "6");
-        attendre(&mut hub, "pas à moi", |_, r| r.avis.len() == 1).await;
-        assert_eq!(vues("POST"), 0);
-        etat.lock().unwrap().refus = true;
-        supprimer(&hub, "2");
-        attendre(&mut hub, "refusée", |_, r| r.avis.len() == 1).await;
-        assert!(ids(&hub).contains(&"2".to_string()) && matches!(hub.etat(Reseau::Instagram), EtatConnexion::Connecte { .. }));
-        etat.lock().unwrap().refus = false;
-        supprimer(&hub, "2");
-        attendre(&mut hub, "supprimé", |h, _| ids(h) == ["1", "3", "6"]).await;
-        // Vérification demandée pendant une suppression : tout s'arrête.
-        etat.lock().unwrap().bloque = true;
-        supprimer(&hub, "2");
-        attendre(&mut hub, "arrêt", |h, _| matches!(h.etat(Reseau::Instagram), EtatConnexion::Erreur(_))).await;
+        // Suppression : le dire, sans rien envoyer ni retirer.
+        hub.commander(Reseau::Instagram, Commande::Supprimer { conv: "77".into(), id: "2".into() });
+        attendre(&mut hub, "suppression refusée", |_, r| r.avis.len() == 1).await;
+        assert!(ids(&hub).contains(&"2".to_string()) && vues("Mutation") == 0);
         std::fs::remove_dir_all(d).unwrap();
     }
 }
