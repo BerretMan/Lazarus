@@ -492,7 +492,7 @@ fn menu(ctx: &egui::Context, v: &Vue, l: &[Message], a: &mut Actions) {
                     a.modifier = Some(m.id.clone());
                     fini = true;
                 }
-                if m.moi && reseau.delai_supprimer().is_none_or(|d| age < d || !parti) {
+                if m.moi && (reseau.supprime() || !parti) && reseau.delai_supprimer().is_none_or(|d| age < d || !parti) {
                     k.sur = ligne(ui, if parti { "Supprimer pour tous" } else { "Supprimer" }, theme::NOW());
                 }
             });
