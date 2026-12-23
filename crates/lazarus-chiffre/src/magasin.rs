@@ -29,8 +29,19 @@ CREATE TABLE IF NOT EXISTS lz_photos_envoyees(contact TEXT PRIMARY KEY, version 
 CREATE TABLE IF NOT EXISTS lz_photos_recues(contact TEXT PRIMARY KEY, date INTEGER NOT NULL, piece TEXT NOT NULL) WITHOUT ROWID;
 -- Fichiers devenus inutiles, à effacer du relais.
 CREATE TABLE IF NOT EXISTS lz_effacements(id TEXT PRIMARY KEY) WITHOUT ROWID;
+-- Fichiers que j'ai déposés chez un contact, à y effacer.
+CREATE TABLE IF NOT EXISTS lz_retraits(contact TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(contact, id)) WITHOUT ROWID;
+-- Rang de mon dernier geste vers chaque contact : il les ordonne sans dépendre de l'horloge.
+CREATE TABLE IF NOT EXISTS lz_rangs(contact TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
+-- Geste (réaction, modification, suppression) porté par l'enveloppe `envoi`.
+CREATE TABLE IF NOT EXISTS lz_gestes_envoyes(envoi INTEGER PRIMARY KEY, message TEXT NOT NULL, genre INTEGER NOT NULL, valeur TEXT NOT NULL);
+-- Dernier geste reçu par message et par genre. `valeur` se vide une fois appliquée ; la ligne écarte ensuite un geste
+-- plus ancien, ou un message supprimé qui reviendrait.
+CREATE TABLE IF NOT EXISTS lz_gestes_recus(
+  contact TEXT NOT NULL, message TEXT NOT NULL, genre INTEGER NOT NULL, n INTEGER NOT NULL, valeur TEXT NOT NULL,
+  UNIQUE(contact, message, genre));
 ";
-pub const TABLES: [&str; 11] = [
+pub const TABLES: [&str; 15] = [
     "lz_compte",
     "lz_cles",
     "lz_kyber_vus",
@@ -42,6 +53,10 @@ pub const TABLES: [&str; 11] = [
     "lz_photos_envoyees",
     "lz_photos_recues",
     "lz_effacements",
+    "lz_retraits",
+    "lz_rangs",
+    "lz_gestes_envoyes",
+    "lz_gestes_recus",
 ];
 
 /// Une base de la première version n'a pas la colonne `genre`.

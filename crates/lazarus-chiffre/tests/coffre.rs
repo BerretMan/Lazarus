@@ -1,6 +1,6 @@
 //! Échanges entre coffres, avec un faux relais en mémoire qui peut perdre, mélanger, répéter ou mentir.
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use lazarus_chiffre::coffre::{Coffre, Erreur, Paquet, Quoi, Recu};
+use lazarus_chiffre::coffre::{Action, Coffre, Erreur, Paquet, Quoi, Recu};
 use lazarus_chiffre::piece::Piece;
 use lazarus_core::base::{self, Base, EtatContact};
 use lazarus_core::modele::{Etat, Genre, IdConv, Media, Message, Reseau};
@@ -424,7 +424,8 @@ fn base_de_la_premiere_version() {
         .cx
         .execute_batch(
             "ALTER TABLE lz_envois DROP COLUMN genre; DROP TABLE lz_pieces; DROP TABLE lz_photo;
-             DROP TABLE lz_photos_envoyees; DROP TABLE lz_photos_recues; DROP TABLE lz_effacements;",
+             DROP TABLE lz_photos_envoyees; DROP TABLE lz_photos_recues; DROP TABLE lz_effacements;
+             DROP TABLE lz_retraits; DROP TABLE lz_rangs; DROP TABLE lz_gestes_envoyes; DROP TABLE lz_gestes_recus;",
         )
         .unwrap();
     a.relancer();
@@ -432,4 +433,156 @@ fn base_de_la_premiere_version() {
     assert_eq!(b.lire(&e), "d'avant");
     a.c.changer_photo(Some(("lazarus/1", "v1"))).unwrap();
     assert_eq!(a.c.contacts_sans_ma_photo().unwrap(), [b.id()]);
+}
+
+impl Pers {
+    fn geste(&mut self, a: &mut Pers, message: &str, action: Action<'_>) -> Vec<u8> {
+        assert!(self.envoyer(a, Quoi::Geste { message, action }, None));
+        self.sortir()
+    }
+
+    /// Écrit un message connu de sa propre base, comme l'appli.
+    fn dire(&mut self, a: &mut Pers, id: &str, texte: &str) -> Vec<u8> {
+        let local = format!("local:{id}");
+        self.noter(&a.id(), &local, texte, None);
+        self.envoyer(a, Quoi::Texte(texte), Some(&local));
+        self.sortir()
+    }
+
+    fn reactions(&self, de: &str, id: &str) -> Vec<(String, u32, bool)> {
+        self.base().notes(&IdConv::new(Reseau::Lazarus, de)).unwrap().remove(id).unwrap_or_default().reactions
+    }
+}
+
+#[test]
+fn reagir_modifier_supprimer() {
+    let (mut a, mut b) = amis();
+    let e = a.dire(&mut b, "a1", "premier");
+    assert_eq!(b.lire(&e), "premier");
+
+    // Chacun réagit au même message, qui n'a pas le même nom des deux côtés.
+    let g = b.geste(&mut a, "r:a1", Action::Reagir("👍"));
+    a.c.recevoir(&g).unwrap();
+    assert_eq!(a.reactions(&b.id(), "local:a1"), [("👍".into(), 1, false)]);
+    let g = a.geste(&mut b, "local:a1", Action::Reagir("🎉"));
+    b.c.recevoir(&g).unwrap();
+    assert_eq!(b.reactions(&a.id(), "r:a1"), [("🎉".into(), 1, false)]);
+    let g = a.geste(&mut b, "local:a1", Action::Reagir(""));
+    b.c.recevoir(&g).unwrap();
+    assert!(b.reactions(&a.id(), "r:a1").is_empty());
+
+    let g = a.geste(&mut b, "local:a1", Action::Modifier(" corrigé "));
+    assert_eq!(g.len(), e.len(), "le relais ne distingue pas une modification d'un message court");
+    b.c.recevoir(&g).unwrap();
+    assert_eq!((a.textes(&b.id())[0].as_str(), b.textes(&a.id())[1].as_str()), ("corrigé", "corrigé"));
+
+    // Droits, avant même l'envoi.
+    let refuse = |p: &mut Pers, c: &str, message: &str, action| {
+        assert!(matches!(p.c.chiffrer(c, Quoi::Geste { message, action }, None, None), Err(Erreur::Refus(_))));
+    };
+    refuse(&mut b, &a.id(), "r:a1", Action::Modifier("usurpé"));
+    refuse(&mut b, &a.id(), "r:a1", Action::Supprimer);
+    refuse(&mut a, &b.id(), "local:a1", Action::Modifier("  "));
+    refuse(&mut a, &b.id(), "local:a1", Action::Reagir("pas un emoji"));
+    refuse(&mut a, &b.id(), "local:absent", Action::Supprimer);
+
+    // Demandée deux fois, une suppression ne part qu'une fois ; elle n'est visible ici qu'une fois partie.
+    let q = Quoi::Geste { message: "local:a1", action: Action::Supprimer };
+    assert!(a.envoyer(&mut b, q, None) && !a.envoyer(&mut b, q, None));
+    a.relancer();
+    assert_eq!(a.textes(&b.id()).len(), 2);
+    let g = a.sortir();
+    assert_eq!(a.textes(&b.id()), ["salut"]);
+    b.c.recevoir(&g).unwrap();
+    assert!(!b.textes(&a.id()).contains(&"corrigé".into()));
+}
+
+#[test]
+fn geste_refuse_par_le_relais_sans_effet_ici() {
+    let (mut a, mut b) = amis();
+    a.dire(&mut b, "a1", "reste");
+    let conv = IdConv::new(Reseau::Lazarus, b.id());
+    a.base().reagir(&conv, "local:a1", "", "👍").unwrap();
+    for action in [Action::Supprimer, Action::Reagir("👍")] {
+        a.envoyer(&mut b, Quoi::Geste { message: "local:a1", action }, None);
+        let n = a.c.envois().unwrap()[0].n;
+        a.c.retirer(n, Etat::Echec).unwrap();
+        assert!(a.textes(&b.id()).contains(&"reste".into()));
+    }
+    assert!(a.reactions(&b.id(), "local:a1").is_empty());
+}
+
+#[test]
+fn geste_arrive_avant_son_message() {
+    let (mut a, mut b) = amis();
+    let e1 = a.dire(&mut b, "a1", "un");
+    let e2 = a.dire(&mut b, "a2", "deux");
+    let l = [
+        a.geste(&mut b, "local:a1", Action::Modifier("un bis")),
+        a.geste(&mut b, "local:a1", Action::Reagir("🎉")),
+        a.geste(&mut b, "local:a2", Action::Supprimer),
+    ];
+    for g in &l {
+        assert_eq!(b.c.recevoir(g).unwrap(), Recu::Rien);
+    }
+    b.relancer();
+    assert_eq!(b.lire(&e1), "un bis");
+    assert_eq!(b.reactions(&a.id(), "r:a1"), [("🎉".into(), 1, false)]);
+    assert_eq!(b.c.recevoir(&e2).unwrap(), Recu::Rien, "supprimé avant d'arriver : ni affiché ni notifié");
+    let mut vus = b.textes(&a.id());
+    vus.sort();
+    assert_eq!(vus, ["bonjour", "un bis"]);
+}
+
+#[test]
+fn gestes_d_un_contact_en_attente_ignores() {
+    let (mut a, mut b) = (pers("Alice", 1), pers("Bob", 2));
+    a.c.ajouter(&b.ticket()).unwrap();
+    let e = a.dire(&mut b, "a1", "origine");
+    b.c.recevoir(&e).unwrap();
+    for action in [Action::Modifier("changé"), Action::Reagir("👍"), Action::Supprimer] {
+        let g = a.geste(&mut b, "local:a1", action);
+        b.c.recevoir(&g).unwrap();
+    }
+    assert_eq!(b.textes(&a.id()), ["origine"]);
+    assert!(b.reactions(&a.id(), "r:a1").is_empty());
+    // Et je ne réagis pas à un inconnu : il saurait que je l'ai lu.
+    let q = Quoi::Geste { message: "r:a1", action: Action::Reagir("👍") };
+    assert!(matches!(b.c.chiffrer(&a.id(), q, None, None), Err(Erreur::Refus(_))));
+}
+
+#[test]
+fn supprimer_efface_le_fichier_partout() {
+    let (mut a, mut b) = amis();
+    let ranger = |p: &Pers| p.base().medias.ranger(Reseau::Lazarus, b"octets").unwrap();
+    let mut pieces = vec![];
+    for i in 0..3 {
+        let (p, local) = (Piece::preparer(b"octets").unwrap(), format!("local:a{i}"));
+        let media = image(&ranger(&a));
+        a.noter(&b.id(), &local, "", Some(media.clone()));
+        a.envoyer(&mut b, Quoi::Fichier { legende: "", media: &media, piece: &p }, Some(&local));
+        pieces.push((p, media.fichier.unwrap()));
+        // Le troisième est supprimé avant que son fichier ne soit déposé.
+        if i < 2 {
+            a.deposer();
+            let e = a.sortir();
+            b.lire(&e);
+        }
+    }
+    // Bob a téléchargé le premier seulement.
+    let recu = ranger(&b);
+    assert!(b.c.media_charge(&a.id(), "r:a0", &pieces[0].0, &recu).unwrap());
+    b.c.efface(&pieces[0].0.id).unwrap();
+    for (i, (_, fichier)) in pieces.iter().enumerate() {
+        let g = a.geste(&mut b, &format!("local:a{i}"), Action::Supprimer);
+        b.c.recevoir(&g).unwrap();
+        assert!(a.base().medias.lire(fichier).is_err());
+    }
+    assert!(b.base().medias.lire(&recu).is_err());
+    assert_eq!(b.c.effacements().unwrap(), [pieces[1].0.id.clone()]);
+    let mut ids: Vec<_> = pieces.iter().map(|p| p.0.id.clone()).collect();
+    ids.sort();
+    let retraits: Vec<_> = a.c.retraits().unwrap().into_iter().map(|r| r.1).collect();
+    assert_eq!(retraits, ids);
+    assert!(a.c.prochain_depot(&HashSet::new()).unwrap().is_none() && a.c.envois().unwrap().is_empty());
 }

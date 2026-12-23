@@ -5,7 +5,7 @@ use crate::piece::Piece;
 use crate::ticket::{Ticket, nettoyer_nom};
 use crate::{hasard, hex};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use lazarus_core::base::{self, EtatContact};
+use lazarus_core::base::{self, Base, EtatContact};
 use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau, maintenant};
 use libsignal_protocol::*;
 use rand::{Rng, TryRngCore, rngs::OsRng};
@@ -33,6 +33,15 @@ const MAX_LUS: usize = 500;
 const MESSAGE: i64 = 0;
 const PHOTO: i64 = 1;
 const ACCUSE: i64 = 2;
+const GESTE: i64 = 3;
+/// Genres de gestes (`lz_gestes_*.genre`).
+const REAGIR: i64 = 1;
+const MODIFIER: i64 = 2;
+const SUPPRIMER: i64 = 3;
+/// Gestes gardés par contact, en attente de leur message ou déjà appliqués.
+const MAX_GESTES: usize = 100;
+/// Le plus long emoji d'Unicode tient en 35 octets.
+const MAX_EMOJI: usize = 64;
 /// Certificat signé par l'expéditeur lui-même : sa date de fin n'apporte rien.
 const FIN_CERTIFICAT: Timestamp = Timestamp::from_epoch_millis(32_503_680_000_000);
 
@@ -102,6 +111,8 @@ pub struct Envoi {
     pub adresse: Adresse,
     /// Photo de profil ou accusé : un refus du relais n'a pas à déranger l'utilisateur.
     pub discret: bool,
+    /// Réaction, modification ou suppression.
+    pub geste: bool,
 }
 
 /// Fichier à déposer sur le relais avant son enveloppe.
@@ -131,8 +142,31 @@ pub enum Quoi<'a> {
         version: &'a str,
         photo: Option<(&'a str, &'a Piece)>,
     },
+    /// Réaction, modification ou suppression ; `message` est l'identifiant local.
+    Geste {
+        message: &'a str,
+        action: Action<'a>,
+    },
     /// Accusé de lecture de tout ce qui a été lu et pas encore accusé.
     Lus,
+}
+
+#[derive(Clone, Copy)]
+pub enum Action<'a> {
+    /// Vide : retire ma réaction.
+    Reagir(&'a str),
+    Modifier(&'a str),
+    Supprimer,
+}
+
+impl Action<'_> {
+    fn ligne(&self) -> (i64, &str) {
+        match self {
+            Action::Reagir(e) => (REAGIR, e),
+            Action::Modifier(t) => (MODIFIER, t),
+            Action::Supprimer => (SUPPRIMER, ""),
+        }
+    }
 }
 
 /// Message resté sans suite après un arrêt.
@@ -197,6 +231,48 @@ struct Contenu {
     photo: Option<Photo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lus: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    geste: Option<Geste>,
+}
+
+/// `id` est le `Contenu::id` du message visé : les deux côtés le connaissent depuis la première version.
+#[derive(Serialize, Deserialize)]
+struct Geste {
+    id: String,
+    /// Le message visé est de celui qui fait le geste.
+    mien: bool,
+    n: i64,
+    genre: i64,
+    valeur: String,
+}
+
+impl Geste {
+    fn valide(&self) -> bool {
+        id_valide(&self.id)
+            && match self.genre {
+                REAGIR => emoji_valide(&self.valeur),
+                // Seul l'auteur d'un message y touche. Le préfixe local en découle (`cible`) : prétendre être
+                // l'auteur d'un des miens ne désigne qu'un message reçu de lui.
+                MODIFIER | SUPPRIMER => self.mien,
+                _ => false,
+            }
+    }
+
+    fn cible(&self) -> String {
+        format!("{}{}", if self.mien { "r:" } else { "local:" }, self.id)
+    }
+}
+
+fn id_valide(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|x| x.is_ascii_alphanumeric())
+}
+
+/// Sans liste d'emojis à tenir à jour : court, sans lettre latine, espace, ni caractère invisible qui retourne le texte.
+fn emoji_valide(e: &str) -> bool {
+    let interdit = |c: char| {
+        c.is_control() || c.is_whitespace() || c.is_ascii_alphabetic() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    e.len() <= MAX_EMOJI && !e.chars().any(interdit)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -266,24 +342,26 @@ impl Paquet {
 }
 
 pub struct Coffre {
-    cx: Connection,
+    /// Ses méthodes, appelées pendant une transaction du coffre, en font partie : c'est la même connexion.
+    b: Base,
 }
 
 impl Coffre {
     /// Même fichier que l'historique : une seule transaction couvre la session et le message.
     pub fn ouvrir(fichier: &Path) -> rusqlite::Result<Self> {
-        let cx = base::ouvrir_connexion(fichier)?;
-        magasin::preparer(&cx)?;
-        Ok(Self { cx })
+        let b = Base::ouvrir(fichier)?;
+        magasin::preparer(&b.cx)?;
+        Ok(Self { b })
     }
 
-    fn tx(&mut self) -> rusqlite::Result<Transaction<'_>> {
-        self.cx.transaction_with_behavior(TransactionBehavior::Immediate)
+    fn tx(&self) -> rusqlite::Result<Transaction<'_>> {
+        Transaction::new_unchecked(&self.b.cx, TransactionBehavior::Immediate)
     }
 
     /// Compte déclaré auprès du relais.
     pub fn compte(&self) -> rusqlite::Result<Option<Compte>> {
-        self.cx
+        self.b
+            .cx
             .query_row("SELECT nom,relais,boite,jeton,depot FROM lz_compte WHERE boite<>''", [], |r| {
                 Ok(Compte { nom: r.get(0)?, relais: r.get(1)?, boite: r.get(2)?, jeton: r.get(3)?, depot: r.get(4)? })
             })
@@ -297,7 +375,8 @@ impl Coffre {
             return refus("Le nom est vide.");
         }
         let tx = self.tx()?;
-        for t in magasin::TABLES {
+        // Ma photo reste : elle a pu être choisie avant de créer le compte.
+        for t in magasin::TABLES.iter().filter(|t| **t != "lz_photo") {
             tx.execute(&format!("DELETE FROM {t}"), [])?;
         }
         let mut rng = OsRng.unwrap_err();
@@ -322,14 +401,14 @@ impl Coffre {
     }
 
     pub fn inscrit(&mut self, boite: &str) -> Res<()> {
-        self.cx.execute("UPDATE lz_compte SET boite=?1", [boite])?;
+        self.b.cx.execute("UPDATE lz_compte SET boite=?1", [boite])?;
         Ok(())
     }
 
     /// Clés à publier s'il en manque ou si les clés signées ont vieilli.
     pub fn renouveler(&mut self, ec: u32, kyber: u32) -> Res<Option<Value>> {
         let t = maintenant();
-        let rotation: i64 = self.cx.query_row("SELECT rotation FROM lz_compte", [], |r| r.get(0))?;
+        let rotation: i64 = self.b.cx.query_row("SELECT rotation FROM lz_compte", [], |r| r.get(0))?;
         let manque = |n: u32| if n < SEUIL { RESERVE - n } else { 0 };
         if manque(ec) == 0 && manque(kyber) == 0 && t - rotation < ROTATION {
             return Ok(None);
@@ -344,12 +423,12 @@ impl Coffre {
 
     /// Les clés signées ne sont tenues pour renouvelées qu'une fois acceptées par le relais.
     pub fn renouvele(&mut self) -> Res<()> {
-        self.cx.execute("UPDATE lz_compte SET rotation=?1", [maintenant()])?;
+        self.b.cx.execute("UPDATE lz_compte SET rotation=?1", [maintenant()])?;
         Ok(())
     }
 
     pub fn ticket(&self) -> Res<Ticket> {
-        ticket(&self.cx)
+        ticket(&self.b.cx)
     }
 
     /// Ajoute un contact ; rend son identifiant, et s'il faut le prévenir.
@@ -370,7 +449,7 @@ impl Coffre {
     }
 
     pub fn accepter(&mut self, id: &str) -> Res<()> {
-        let n = self.cx.execute("UPDATE contacts SET etat=?2 WHERE id=?1 AND boite<>''", params![id, EtatContact::Accepte as i64])?;
+        let n = self.b.cx.execute("UPDATE contacts SET etat=?2 WHERE id=?1 AND boite<>''", params![id, EtatContact::Accepte as i64])?;
         if n == 0 { refus("Ce contact n'a pas donné son adresse.") } else { Ok(()) }
     }
 
@@ -392,13 +471,20 @@ impl Coffre {
         )?;
         for sql in [
             "DELETE FROM lz_pieces WHERE envoi IN (SELECT n FROM lz_envois WHERE contact=?1)",
+            "DELETE FROM lz_gestes_envoyes WHERE envoi IN (SELECT n FROM lz_envois WHERE contact=?1)",
+            "DELETE FROM lz_gestes_recus WHERE contact=?1",
+            "DELETE FROM lz_retraits WHERE contact=?1",
             "DELETE FROM lz_envois WHERE contact=?1",
             "DELETE FROM lz_photos_envoyees WHERE contact=?1",
             "DELETE FROM lz_photos_recues WHERE contact=?1",
         ] {
             tx.execute(sql, [id])?;
         }
-        for sql in ["DELETE FROM messages WHERE reseau=?1 AND conv=?2", "DELETE FROM conversations WHERE reseau=?1 AND id=?2"] {
+        for sql in [
+            "DELETE FROM reactions WHERE reseau=?1 AND conv=?2",
+            "DELETE FROM messages WHERE reseau=?1 AND conv=?2",
+            "DELETE FROM conversations WHERE reseau=?1 AND id=?2",
+        ] {
             tx.execute(sql, params![lz, id])?;
         }
         // La même image a pu être envoyée aussi à quelqu'un d'autre.
@@ -411,7 +497,7 @@ impl Coffre {
     pub fn adresse(&self, id: &str) -> Res<Adresse> {
         let sql = "SELECT relais,boite,depot FROM contacts WHERE id=?1 AND etat=?2 AND boite<>''";
         let lire = |r: &rusqlite::Row<'_>| Ok(Adresse { relais: r.get(0)?, boite: r.get(1)?, depot: r.get(2)? });
-        match self.cx.query_row(sql, params![id, EtatContact::Accepte as i64], lire).optional()? {
+        match self.b.cx.query_row(sql, params![id, EtatContact::Accepte as i64], lire).optional()? {
             Some(a) => Ok(a),
             None => refus("Ce contact n'est pas accepté."),
         }
@@ -446,6 +532,13 @@ impl Coffre {
                 return Ok(false);
             }
         }
+        let geste = match quoi {
+            Quoi::Geste { message, action } => match preparer_geste(&tx, contact, message, action)? {
+                Some(g) => Some((message, g)),
+                None => return Ok(false),
+            },
+            _ => None,
+        };
         let (moi, cles) = moi(&tx)?;
         let (a, b) = (adr(&moi), adr(contact));
         let (mut s, mut i, now, mut rng) = (Magasin(&tx), Magasin(&tx), SystemTime::now(), OsRng.unwrap_err());
@@ -490,6 +583,7 @@ impl Coffre {
                 _ => None,
             },
             lus: lus.iter().filter_map(|l| l.strip_prefix("r:")).map(str::to_string).collect(),
+            geste: geste.as_ref().map(|(_, g)| Geste { id: g.id.clone(), valeur: g.valeur.clone(), ..*g }),
         };
         let clair = serde_json::to_vec(&c).map_err(|e| Erreur::Refus(e.to_string()))?;
         let Some(clair) = completer(clair) else { return refus("Message trop long. Coupez-le en plusieurs parties.") };
@@ -499,6 +593,7 @@ impl Coffre {
         let genre = match quoi {
             Quoi::Photo { .. } => PHOTO,
             Quoi::Lus => ACCUSE,
+            Quoi::Geste { .. } => GESTE,
             _ => MESSAGE,
         };
         tx.execute(
@@ -513,6 +608,12 @@ impl Coffre {
         };
         if let Some((fichier, piece)) = a_deposer {
             tx.execute("INSERT INTO lz_pieces(envoi,piece,fichier) VALUES(?1,?2,?3)", params![n, ecrire_piece(piece), fichier])?;
+            // Retenu pour pouvoir l'effacer du relais si je supprime le message.
+            let sql = "UPDATE messages SET m_ref=?4 WHERE reseau=?1 AND conv=?2 AND id=?3 AND moi=1";
+            tx.execute(sql, params![lz, contact, local, piece.id])?;
+        }
+        if let Some((message, g)) = &geste {
+            tx.execute("INSERT INTO lz_gestes_envoyes VALUES(?1,?2,?3,?4)", params![n, message, g.genre, g.valeur])?;
         }
         if let Quoi::Photo { version, .. } = quoi {
             tx.execute("INSERT OR REPLACE INTO lz_photos_envoyees VALUES(?1,?2)", [contact, version])?;
@@ -528,7 +629,7 @@ impl Coffre {
 
     /// Enveloppes prêtes : celles dont le fichier n'est pas encore déposé attendent.
     pub fn envois(&self) -> Res<Vec<Envoi>> {
-        let mut s = self.cx.prepare_cached(
+        let mut s = self.b.cx.prepare_cached(
             "SELECT e.n,e.contact,e.local,e.enveloppe,e.corps,c.relais,c.boite,c.depot,e.genre
              FROM lz_envois e JOIN contacts c ON c.id=e.contact
              WHERE NOT EXISTS(SELECT 1 FROM lz_pieces p WHERE p.envoi=e.n) ORDER BY e.n LIMIT 1000",
@@ -541,7 +642,8 @@ impl Coffre {
                 enveloppe: r.get(3)?,
                 corps: r.get(4)?,
                 adresse: Adresse { relais: r.get(5)?, boite: r.get(6)?, depot: r.get(7)? },
-                discret: r.get::<_, i64>(8)? != MESSAGE,
+                discret: matches!(r.get(8)?, PHOTO | ACCUSE),
+                geste: r.get::<_, i64>(8)? == GESTE,
             })
         })?;
         Ok(l.collect::<rusqlite::Result<_>>()?)
@@ -562,6 +664,9 @@ impl Coffre {
             let sql = "UPDATE messages SET etat=?4 WHERE reseau=?1 AND conv=?2 AND id=?3 AND etat=?5";
             tx.execute(sql, params![Reseau::Lazarus.cle(), contact, l, etat as i64, Etat::EnCours as i64])?;
         }
+        if genre == GESTE {
+            self.finir_geste(&tx, &contact, n, etat)?;
+        }
         if genre == PHOTO && etat == Etat::Echec {
             // Nouvel essai à la prochaine connexion.
             tx.execute("DELETE FROM lz_photos_envoyees WHERE contact=?1", [contact])?;
@@ -569,10 +674,112 @@ impl Coffre {
         Ok(tx.commit()?)
     }
 
+    /// Une modification ou une suppression n'apparaît ici qu'une fois confiée au relais : ce qu'on voit est ce que
+    /// l'autre recevra. Une réaction est déjà affichée ; on la retire si elle n'est pas partie.
+    fn finir_geste(&self, tx: &Connection, contact: &str, envoi: i64, etat: Etat) -> Res<()> {
+        let sql = "DELETE FROM lz_gestes_envoyes WHERE envoi=?1 RETURNING message,genre,valeur";
+        let lu = tx.query_row(sql, [envoi], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))).optional()?;
+        let Some((message, genre, valeur)) = lu else { return Ok(()) };
+        let conv = IdConv::new(Reseau::Lazarus, contact);
+        match (genre, etat) {
+            (REAGIR, Etat::Echec) if dernier_geste(tx, contact, &message, REAGIR)?.is_none() => self.b.reagir(&conv, &message, "", "")?,
+            (MODIFIER, Etat::Envoye) => self.b.modifier(&conv, &message, &valeur)?,
+            (SUPPRIMER, Etat::Envoye) => {
+                // Le message attend peut-être encore son fichier : il n'a plus à partir.
+                let file = "SELECT n FROM lz_envois WHERE contact=?1 AND (local=?2 OR n IN (SELECT envoi FROM lz_gestes_envoyes WHERE message=?2))";
+                let file: Vec<i64> = tx.prepare(file)?.query_map([contact, &message], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                for n in file {
+                    for sql in [
+                        "DELETE FROM lz_pieces WHERE envoi=?1",
+                        "DELETE FROM lz_gestes_envoyes WHERE envoi=?1",
+                        "DELETE FROM lz_envois WHERE n=?1",
+                    ] {
+                        tx.execute(sql, [n])?;
+                    }
+                }
+                let m_ref = self.b.message(&conv, &message)?.and_then(|m| m.media).map(|m| m.reference);
+                if let Some(id) = m_ref.filter(|r| octets::<16>(r).is_some()) {
+                    a_retirer(tx, contact, &id)?;
+                }
+                self.b.retirer(Reseau::Lazarus, Some(contact), &message)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Fichier déposé chez un contact et devenu sans objet.
+    pub fn prevoir_retrait(&mut self, contact: &str, id: &str) -> Res<()> {
+        a_retirer(&self.b.cx, contact, id)
+    }
+
+    pub fn retraits(&self) -> Res<Vec<(String, String, Adresse)>> {
+        let mut s = self.b.cx.prepare_cached(
+            "SELECT r.contact,r.id,c.relais,c.boite,c.depot FROM lz_retraits r JOIN contacts c ON c.id=r.contact WHERE c.etat=?1 LIMIT 100",
+        )?;
+        let l = s.query_map([EtatContact::Accepte as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, Adresse { relais: r.get(2)?, boite: r.get(3)?, depot: r.get(4)? }))
+        })?;
+        Ok(l.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn retrait_fait(&mut self, contact: &str, id: &str) -> Res<()> {
+        self.b.cx.execute("DELETE FROM lz_retraits WHERE contact=?1 AND id=?2", [contact, id])?;
+        Ok(())
+    }
+
+    /// Applique un geste reçu d'un contact accepté, ou le garde s'il devance son message.
+    fn recevoir_geste(&self, tx: &Connection, de: &str, g: &Geste) -> Res<()> {
+        let cible = g.cible();
+        let sql = "SELECT EXISTS(SELECT 1 FROM lz_gestes_recus WHERE contact=?1 AND message=?2 AND (genre=?3 OR (genre=?4 AND n>?5)))";
+        if tx.query_row(sql, params![de, cible, SUPPRIMER, g.genre, g.n], |r| r.get(0))? {
+            return Ok(());
+        }
+        let conv = IdConv::new(Reseau::Lazarus, de);
+        let m = self.b.message(&conv, &cible)?;
+        match &m {
+            Some(m) => self.appliquer_geste(tx, m, g.genre, &g.valeur)?,
+            // Un message à moi que je n'ai plus : rien à attendre.
+            None if !g.mien => return Ok(()),
+            None => {}
+        }
+        if g.genre == SUPPRIMER {
+            tx.execute("DELETE FROM lz_gestes_recus WHERE contact=?1 AND message=?2", [de, &cible])?;
+        }
+        let valeur = if m.is_some() { "" } else { &g.valeur };
+        tx.execute("INSERT OR REPLACE INTO lz_gestes_recus VALUES(?1,?2,?3,?4,?5)", params![de, cible, g.genre, g.n, valeur])?;
+        let sql = "DELETE FROM lz_gestes_recus WHERE contact=?1 AND rowid NOT IN
+                   (SELECT rowid FROM lz_gestes_recus WHERE contact=?1 ORDER BY rowid DESC LIMIT ?2)";
+        tx.execute(sql, params![de, MAX_GESTES as i64])?;
+        Ok(())
+    }
+
+    fn appliquer_geste(&self, tx: &Connection, m: &Message, genre: i64, valeur: &str) -> Res<()> {
+        match genre {
+            REAGIR => self.b.reagir(&m.conv, &m.id, &m.conv.id, valeur)?,
+            // Seule une légende peut devenir vide.
+            MODIFIER if !valeur.is_empty() || m.media.is_some() => self.b.modifier(&m.conv, &m.id, valeur)?,
+            SUPPRIMER => {
+                if let Some(p) = m.media.as_ref().and_then(|k| lire_piece(&k.reference)) {
+                    a_effacer(tx, &p.id)?;
+                }
+                // Pas encore vu : il ne compte plus parmi les non-lus.
+                tx.execute(
+                    "UPDATE conversations SET non_lus=non_lus-1 WHERE reseau=?1 AND id=?2 AND non_lus>
+                     (SELECT count(*) FROM messages WHERE reseau=?1 AND conv=?2 AND moi=0 AND (date>?3 OR (date=?3 AND id>?4)))",
+                    params![Reseau::Lazarus.cle(), m.conv.id, m.date, m.id],
+                )?;
+                self.b.retirer(Reseau::Lazarus, Some(&m.conv.id), &m.id)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Messages enregistrés par l'appli mais jamais mis en file (arrêt entre les deux). Les reprendre est sans risque :
     /// leur identifiant ne change pas, le destinataire écarte un doublon.
     pub fn orphelins(&self) -> Res<Vec<Orphelin>> {
-        let mut s = self.cx.prepare_cached(
+        let mut s = self.b.cx.prepare_cached(
             "SELECT m.conv,m.id,m.texte,m.m_genre,m.m_large,m.m_haut,m.m_fichier FROM messages m JOIN contacts c ON c.id=m.conv AND c.etat=?3
              WHERE m.reseau=?1 AND m.moi=1 AND m.etat=?2 AND NOT EXISTS(SELECT 1 FROM lz_envois e WHERE e.local=m.id) ORDER BY m.date",
         )?;
@@ -590,7 +797,7 @@ impl Coffre {
 
     /// Prochain fichier à déposer, messages d'abord. `morts` : relais à laisser de côté pour l'instant.
     pub fn prochain_depot(&self, morts: &HashSet<String>) -> Res<Option<Depot>> {
-        let mut s = self.cx.prepare_cached(
+        let mut s = self.b.cx.prepare_cached(
             "SELECT e.n,e.contact,e.local,p.piece,p.fichier,p.faits,c.relais,c.boite,c.depot
              FROM lz_pieces p JOIN lz_envois e ON e.n=p.envoi JOIN contacts c ON c.id=e.contact ORDER BY e.genre, e.n",
         )?;
@@ -616,12 +823,12 @@ impl Coffre {
 
     /// Note l'avancement ; faux si l'envoi a été abandonné entre-temps (contact bloqué, photo remplacée).
     pub fn morceau_depose(&mut self, n: i64, faits: usize) -> Res<bool> {
-        Ok(self.cx.execute("UPDATE lz_pieces SET faits=?2 WHERE envoi=?1", params![n, faits as u32])? > 0)
+        Ok(self.b.cx.execute("UPDATE lz_pieces SET faits=?2 WHERE envoi=?1", params![n, faits as u32])? > 0)
     }
 
     /// Le fichier est entier sur le relais : son enveloppe peut partir.
     pub fn fichier_depose(&mut self, n: i64) -> Res<()> {
-        self.cx.execute("DELETE FROM lz_pieces WHERE envoi=?1", [n])?;
+        self.b.cx.execute("DELETE FROM lz_pieces WHERE envoi=?1", [n])?;
         Ok(())
     }
 
@@ -630,14 +837,14 @@ impl Coffre {
         let sql = "SELECT m.m_ref FROM messages m JOIN contacts c ON c.id=m.conv
                    WHERE m.reseau=?1 AND m.conv=?2 AND m.id=?3 AND m.moi=0 AND m.m_fichier='' AND c.etat=?4";
         let r: Option<String> =
-            self.cx.query_row(sql, params![Reseau::Lazarus.cle(), contact, id, EtatContact::Accepte as i64], |r| r.get(0)).optional()?;
+            self.b.cx.query_row(sql, params![Reseau::Lazarus.cle(), contact, id, EtatContact::Accepte as i64], |r| r.get(0)).optional()?;
         Ok(r.as_deref().and_then(lire_piece))
     }
 
     /// Fichier local d'un message, s'il est déjà là.
     pub fn media_present(&self, contact: &str, id: &str) -> Res<Option<String>> {
         let sql = "SELECT m_fichier FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_fichier<>''";
-        Ok(self.cx.query_row(sql, params![Reseau::Lazarus.cle(), contact, id], |r| r.get(0)).optional()?)
+        Ok(self.b.cx.query_row(sql, params![Reseau::Lazarus.cle(), contact, id], |r| r.get(0)).optional()?)
     }
 
     /// Range le fichier téléchargé, oublie sa clé et prévoit son effacement du relais. Faux si le message n'existe plus.
@@ -654,7 +861,7 @@ impl Coffre {
 
     /// Ma photo : nom local et empreinte. `None` si je n'en ai pas.
     pub fn ma_photo(&self) -> Res<Option<(String, String)>> {
-        Ok(self.cx.query_row("SELECT fichier,version FROM lz_photo", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+        Ok(self.b.cx.query_row("SELECT fichier,version FROM lz_photo", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
     pub fn changer_photo(&mut self, photo: Option<(&str, &str)>) -> Res<()> {
@@ -675,7 +882,7 @@ impl Coffre {
     /// Contacts acceptés qui n'ont pas ma photo actuelle.
     pub fn contacts_sans_ma_photo(&self) -> Res<Vec<String>> {
         textes(
-            &self.cx,
+            &self.b.cx,
             &format!(
                 "SELECT c.id FROM contacts c LEFT JOIN lz_photos_envoyees p ON p.contact=c.id
                  WHERE c.etat={} AND c.boite<>'' AND ifnull(p.version,'')<>ifnull((SELECT version FROM lz_photo),'')",
@@ -687,7 +894,7 @@ impl Coffre {
 
     /// Photos annoncées par des contacts acceptés, pas encore téléchargées.
     pub fn photos_a_charger(&self) -> Res<Vec<(String, Piece)>> {
-        let mut s = self.cx.prepare_cached(
+        let mut s = self.b.cx.prepare_cached(
             "SELECT p.contact,p.piece FROM lz_photos_recues p JOIN contacts c ON c.id=p.contact WHERE c.etat=?1 AND p.piece<>''",
         )?;
         let l = s.query_map([EtatContact::Accepte as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -713,7 +920,7 @@ impl Coffre {
     /// Conversations déjà lues dont l'autre n'a pas reçu l'accusé (lues hors ligne).
     pub fn lus_a_accuser(&self) -> Res<Vec<String>> {
         textes(
-            &self.cx,
+            &self.b.cx,
             &format!(
                 "SELECT v.id FROM conversations v JOIN contacts c ON c.id=v.id AND c.etat={}
                  WHERE v.reseau=?1 AND v.non_lus=0
@@ -727,11 +934,11 @@ impl Coffre {
 
     /// Fichiers à effacer du relais.
     pub fn effacements(&self) -> Res<Vec<String>> {
-        textes(&self.cx, "SELECT id FROM lz_effacements LIMIT 100", [])
+        textes(&self.b.cx, "SELECT id FROM lz_effacements LIMIT 100", [])
     }
 
     pub fn efface(&mut self, id: &str) -> Res<()> {
-        self.cx.execute("DELETE FROM lz_effacements WHERE id=?1", [id])?;
+        self.b.cx.execute("DELETE FROM lz_effacements WHERE id=?1", [id])?;
         Ok(())
     }
 
@@ -776,7 +983,7 @@ impl Coffre {
             Some(Ok(c)) => c,
             _ => return refus("contenu illisible"),
         };
-        if c.v != 1 || c.id.is_empty() || c.id.len() > 64 || !c.id.bytes().all(|x| x.is_ascii_alphanumeric()) {
+        if c.v != 1 || !id_valide(&c.id) {
             return refus("contenu d'une version inconnue");
         }
 
@@ -804,6 +1011,9 @@ impl Coffre {
                 tx.execute(sql, params![Reseau::Lazarus.cle(), de, format!("local:{l}"), Etat::Lu as i64])?;
             }
         }
+        if let Some(g) = c.geste.filter(|g| avant == Some(EtatContact::Accepte) && g.valide()) {
+            self.recevoir_geste(&tx, &de, &g)?;
+        }
         // Retenue même d'un inconnu, mais téléchargée seulement une fois accepté.
         if let Some(p) = c.photo.filter(|p| p.piece.as_ref().is_none_or(|p| p.valide() && p.taille() <= MAX_PHOTO)) {
             let sql = "SELECT date,piece FROM lz_photos_recues WHERE contact=?1";
@@ -829,7 +1039,7 @@ impl Coffre {
             None => (c.texte, None),
         };
         if let Some(texte) = texte {
-            let msg = Message {
+            let mut msg = Message {
                 conv: IdConv::new(Reseau::Lazarus, &*de),
                 id: format!("r:{}", c.id),
                 auteur: nom,
@@ -839,8 +1049,26 @@ impl Coffre {
                 etat: Etat::Envoye,
                 media,
             };
-            if base::enregistrer_message(&tx, &msg, true)? && avant.is_some() {
-                recu = Recu::Message(msg);
+            let gestes: Vec<(i64, String)> = tx
+                .prepare_cached("SELECT genre,valeur FROM lz_gestes_recus WHERE contact=?1 AND message=?2")?
+                .query_map([&de, &msg.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if gestes.iter().any(|g| g.0 == SUPPRIMER) {
+                // Supprimé avant d'arriver : il n'aura jamais existé ici.
+                if let Some(p) = msg.media.as_ref().and_then(|k| lire_piece(&k.reference)) {
+                    a_effacer(&tx, &p.id)?;
+                }
+            } else if base::enregistrer_message(&tx, &msg, true)? {
+                for (genre, valeur) in &gestes {
+                    self.appliquer_geste(&tx, &msg, *genre, valeur)?;
+                }
+                tx.execute("UPDATE lz_gestes_recus SET valeur='' WHERE contact=?1 AND message=?2", [&de, &msg.id])?;
+                if let Some(m) = self.b.message(&msg.conv, &msg.id)? {
+                    msg = m;
+                }
+                if avant.is_some() {
+                    recu = Recu::Message(msg);
+                }
             }
         }
         tx.commit()?;
@@ -855,6 +1083,56 @@ impl Coffre {
         tx.execute("DELETE FROM contacts", [])?;
         Ok(tx.commit()?)
     }
+}
+
+/// Vérifie le droit de faire ce geste et lui donne son rang. `None` : déjà en route, ou sans effet.
+fn preparer_geste(cx: &Connection, contact: &str, message: &str, action: Action<'_>) -> Res<Option<Geste>> {
+    let (genre, valeur) = action.ligne();
+    let sql = "SELECT moi,etat,texte,m_genre FROM messages WHERE reseau=?1 AND conv=?2 AND id=?3";
+    let lu = cx
+        .query_row(sql, params![Reseau::Lazarus.cle(), contact, message], |r| {
+            Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+        })
+        .optional()?;
+    let Some((mien, etat, texte, media)) = lu else { return refus("Ce message n'existe plus.") };
+    let id = message.strip_prefix(if mien { "local:" } else { "r:" }).filter(|id| id_valide(id));
+    let Some(id) = id else { return refus("Ce message ne peut pas être changé.") };
+    if etat == Etat::Echec as i64 {
+        return refus("Ce message n'est pas parti.");
+    }
+    if genre != REAGIR && !mien {
+        return refus("Seul l'auteur d'un message peut le changer.");
+    }
+    if genre == REAGIR && !emoji_valide(valeur) {
+        return refus("Cette réaction n'est pas un emoji.");
+    }
+    let valeur = if genre == MODIFIER { valeur.trim() } else { valeur };
+    if genre == MODIFIER && valeur.is_empty() && media == 0 {
+        return refus("Un message ne peut pas devenir vide. Supprimez-le plutôt.");
+    }
+    if dernier_geste(cx, contact, message, SUPPRIMER)?.is_some() {
+        return Ok(None);
+    }
+    match dernier_geste(cx, contact, message, genre)? {
+        Some(v) if v == valeur => return Ok(None),
+        None if genre == MODIFIER && valeur == texte => return Ok(None),
+        _ => {}
+    }
+    let sql = "INSERT INTO lz_rangs VALUES(?1,1) ON CONFLICT(contact) DO UPDATE SET n=n+1 RETURNING n";
+    let n = cx.query_row(sql, [contact], |r| r.get(0))?;
+    Ok(Some(Geste { id: id.into(), mien, n, genre, valeur: valeur.into() }))
+}
+
+/// Valeur du dernier geste de ce genre encore en file.
+fn dernier_geste(cx: &Connection, contact: &str, message: &str, genre: i64) -> Res<Option<String>> {
+    let sql = "SELECT g.valeur FROM lz_gestes_envoyes g JOIN lz_envois e ON e.n=g.envoi
+               WHERE e.contact=?1 AND g.message=?2 AND g.genre=?3 ORDER BY g.envoi DESC LIMIT 1";
+    Ok(cx.query_row(sql, params![contact, message, genre], |r| r.get(0)).optional()?)
+}
+
+fn a_retirer(cx: &Connection, contact: &str, id: &str) -> Res<()> {
+    cx.execute("INSERT OR IGNORE INTO lz_retraits VALUES(?1,?2)", [contact, id])?;
+    Ok(())
 }
 
 fn moi(cx: &Connection) -> Res<(String, IdentityKeyPair)> {
@@ -1010,5 +1288,94 @@ mod tests {
         assert!(c.texte.as_deref() == Some("salut") && c.fichier.is_none() && c.photo.is_none() && c.lus.is_empty());
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v, json!({"v": 1, "id": "ab", "date": 5, "texte": "salut"}));
+    }
+
+    /// Ce que la première version lit d'un geste, d'une photo ou d'un accusé : une prise de contact, sans rien à montrer.
+    #[test]
+    fn ancien_client_ne_montre_rien() {
+        #[derive(Deserialize)]
+        struct Ancien {
+            v: u8,
+            id: String,
+            date: i64,
+            #[serde(default)]
+            texte: Option<String>,
+            #[serde(default)]
+            ticket: Option<String>,
+        }
+        let mut c: Contenu = serde_json::from_str(r#"{"v":1,"id":"ab","date":5}"#).unwrap();
+        c.geste = Some(geste("cd", true, 1, MODIFIER, "neuf"));
+        let a: Ancien = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!((a.v, a.id.as_str(), a.date, a.texte, a.ticket), (1, "ab", 5, None, None));
+    }
+
+    fn geste(id: &str, mien: bool, n: i64, genre: i64, valeur: &str) -> Geste {
+        Geste { id: id.into(), mien, n, genre, valeur: valeur.into() }
+    }
+
+    #[test]
+    fn gestes_invalides() {
+        for e in ["👍", "", "1️⃣", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "👩🏽‍❤️‍💋‍👨🏿", "🅰️", "🇫🇷"] {
+            assert!(geste("ab", false, 1, REAGIR, e).valide(), "{e}");
+        }
+        for e in ["ok", "👍 👍", "\n", "\u{202e}👍", &"👍".repeat(17)] {
+            assert!(!geste("ab", false, 1, REAGIR, e).valide(), "{e:?}");
+        }
+        // Personne ne touche à un message de l'autre.
+        for g in [MODIFIER, SUPPRIMER] {
+            assert!(geste("ab", true, 1, g, "x").valide() && !geste("ab", false, 1, g, "x").valide());
+        }
+        assert!(!geste("ab", true, 1, 9, "x").valide() && !geste("a:b", true, 1, SUPPRIMER, "").valide());
+    }
+
+    /// Un contact peut mentir sur tout, sauf sur qui il est.
+    #[test]
+    fn gestes_dans_le_desordre_et_bornes() {
+        let f = std::env::temp_dir().join(format!("lazarus-gestes-{}.db", hex(&hasard::<8>())));
+        let c = Coffre::ouvrir(&f).unwrap();
+        let conv = IdConv::new(Reseau::Lazarus, "de");
+        let noter = |id: &str, moi: bool| {
+            let m = Message {
+                conv: conv.clone(),
+                id: id.into(),
+                auteur: String::new(),
+                moi,
+                texte: "origine".into(),
+                date: 1,
+                etat: Etat::Envoye,
+                media: None,
+            };
+            base::enregistrer_message(&c.b.cx, &m, true).unwrap();
+        };
+        let texte = |id: &str| c.b.message(&conv, id).unwrap().map(|m| m.texte);
+        let agir = |g: Geste| {
+            assert!(g.valide());
+            c.recevoir_geste(&c.b.cx, "de", &g).unwrap();
+        };
+        noter("r:ab", false);
+        noter("local:ab", true);
+        agir(geste("ab", true, 7, MODIFIER, "deux"));
+        agir(geste("ab", true, 6, MODIFIER, "un"));
+        assert_eq!(texte("r:ab").as_deref(), Some("deux"), "le plus récent l'emporte, quel que soit l'ordre d'arrivée");
+        agir(geste("ab", true, 8, MODIFIER, ""));
+        assert_eq!(texte("r:ab").as_deref(), Some("deux"));
+        assert_eq!(c.b.conversations().unwrap()[0].non_lus, 1);
+        agir(geste("ab", true, 9, SUPPRIMER, ""));
+        assert_eq!((texte("r:ab"), texte("local:ab").as_deref()), (None, Some("origine")), "le mien reste");
+        assert_eq!(c.b.conversations().unwrap()[0].non_lus, 0);
+        agir(geste("ab", true, 10, MODIFIER, "revenant"));
+        assert_eq!(texte("r:ab"), None);
+
+        let compter = || c.b.cx.query_row("SELECT count(*) FROM lz_gestes_recus", [], |r| r.get::<_, i64>(0)).unwrap();
+        agir(geste("inconnu", false, 11, REAGIR, "👍"));
+        assert_eq!(compter(), 1, "réaction à un message que je n'ai jamais eu : rien à garder");
+        for i in 0..300 {
+            agir(geste(&format!("x{i}"), true, 12 + i, MODIFIER, "z"));
+        }
+        assert_eq!(compter(), MAX_GESTES as i64);
+        drop(c);
+        for s in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{s}", f.display()));
+        }
     }
 }

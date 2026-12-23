@@ -40,14 +40,9 @@ impl Reseau {
         self != Reseau::Instagram
     }
 
-    /// Réactions et modifications : Instagram ne les ouvre qu'à ses propres applis. Lazarus : pas encore écrit.
+    /// Réactions et modifications : Instagram ne les ouvre qu'à ses propres applis.
     pub fn reagit_et_modifie(self) -> bool {
-        matches!(self, Reseau::WhatsApp | Reseau::Telegram)
-    }
-
-    /// Mes messages peuvent être retirés chez les autres.
-    pub fn supprime(self) -> bool {
-        self != Reseau::Lazarus
+        self != Reseau::Instagram
     }
 
     /// Âge maximal, en millisecondes, d'un message encore modifiable. WhatsApp ignore les changements plus tardifs.

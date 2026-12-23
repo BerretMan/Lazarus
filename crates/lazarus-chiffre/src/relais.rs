@@ -152,6 +152,12 @@ impl Relais {
         self.envoyer::<Value>(self.mien(Method::DELETE, c, &format!("/fichiers/{id}"))).await.map(drop)
     }
 
+    /// Reprend un fichier que j'ai déposé chez quelqu'un : connaître son nom, tiré au hasard, suffit à le prouver.
+    pub async fn reprendre_fichier(&self, a: &Adresse, id: &str) -> Res<()> {
+        let r = self.http.delete(format!("{}/fichiers/{}?id={id}", a.relais, a.boite)).header("x-depot", &a.depot);
+        self.envoyer::<Value>(r).await.map(drop)
+    }
+
     /// WebSocket qui signale l'arrivée d'un message (sans le contenir).
     pub async fn ecouter(&self, c: &Compte) -> Res<tokio_websockets::WebSocketStream<reqwest::Upgraded>> {
         let r = self
