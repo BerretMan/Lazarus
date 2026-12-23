@@ -3,13 +3,15 @@ mod contenu;
 mod envoi;
 mod medias;
 mod photos;
+mod registre;
 
-use contenu::{Contenu, contenu};
-use envoi::Envoi;
+use contenu::{Contenu, Effet, contenu, effet};
+use envoi::{Envoi, Quoi};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::{ecrire_prive, fichier_prive};
 use lazarus_core::modele::{Conversation, Etat, IdConv, Message, Reseau};
 use lazarus_core::pilote::{Fin, Ordres, Session, demander};
+use registre::{Acteur, Fiche, Geste, Partage, Registre};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use tokio::task::JoinSet;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::events::{Event, EventHandler};
-use whatsapp_rust::wacore::types::message::MessageSource;
+use whatsapp_rust::wacore::types::message::{EditAttribute, MessageSource};
 use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -32,11 +34,17 @@ pub struct WhatsApp {
     base: PathBuf,
     /// Noms connus ; créé une fois le compte relié, il sert donc aussi de témoin.
     noms: PathBuf,
+    /// Auteur de chaque message (`registre.rs`).
+    registre: PathBuf,
 }
 
 impl WhatsApp {
     pub fn new(dossier: &Path) -> Self {
-        Self { base: dossier.join("whatsapp.db"), noms: dossier.join("whatsapp-noms.json") }
+        Self {
+            base: dossier.join("whatsapp.db"),
+            noms: dossier.join("whatsapp-noms.json"),
+            registre: dossier.join("whatsapp-registre.jsonl"),
+        }
     }
 }
 
@@ -56,7 +64,7 @@ impl Session for WhatsApp {
 
     fn effacer(&self) {
         let base = self.base.display();
-        for f in [self.noms.clone(), self.base.clone(), format!("{base}-wal").into(), format!("{base}-shm").into()] {
+        for f in [self.noms.clone(), self.registre.clone(), self.base.clone(), format!("{base}-wal").into(), format!("{base}-shm").into()] {
             let _ = std::fs::remove_file(f);
         }
     }
@@ -84,10 +92,11 @@ impl Session for WhatsApp {
         let poignee = bot.spawn(); // lâchée, elle arrête le client
         let noms = std::fs::read(&self.noms).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let medias = Arc::new(medias::Medias::new(client.clone(), e.clone()));
+        let registre = Partage::new(Registre::ouvrir(&self.registre));
         let (envois, a_envoyer) = mpsc::unbounded_channel();
         let (photos, a_montrer) = mpsc::unbounded_channel();
         let mut taches = JoinSet::new();
-        taches.spawn(envoi::expedier(medias.clone(), a_envoyer));
+        taches.spawn(envoi::expedier(medias.clone(), registre.clone(), a_envoyer));
         taches.spawn(photos::servir(medias.clone(), e.clone(), a_montrer));
         let mut v = Vie {
             client,
@@ -100,12 +109,14 @@ impl Session for WhatsApp {
             medias,
             envois,
             photos,
+            registre,
             taches,
         };
         let r = v.boucle(evts, &mut ordres).await;
         v.sauver_noms();
         // Avant l'arrêt du client : un envoi interrompu est marqué en échec, plus aucun fichier n'est écrit.
         v.taches.shutdown().await;
+        v.registre.prendre().ecrire();
         if tokio::time::timeout(Duration::from_secs(10), poignee.shutdown()).await.is_err() {
             log::warn!("whatsapp : arrêt trop long");
         }
@@ -125,6 +136,7 @@ struct Vie {
     medias: Arc<medias::Medias>,
     envois: mpsc::UnboundedSender<Envoi>,
     photos: mpsc::UnboundedSender<photos::Ordre>,
+    registre: Partage,
     /// Arrêtées avec la session.
     taches: JoinSet<()>,
 }
@@ -145,6 +157,10 @@ struct Archive {
     nom: Option<String>,
     non_lus: u32,
     messages: Vec<Ancien>,
+    /// Suppressions et modifications rangées à part des messages : (cible, auteur du geste, de moi, geste).
+    gestes: Vec<(String, String, bool, Geste)>,
+    /// Messages que le téléphone sait supprimés.
+    retires: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -154,6 +170,11 @@ struct Ancien {
     auteur: String,
     moi: bool,
     contenu: Contenu,
+    joint: bool,
+    /// Le téléphone donne le texte déjà modifié.
+    modifie: bool,
+    /// (auteur, de moi, emoji) ; auteur vide dans une conversation à deux.
+    reactions: Vec<(String, bool, String)>,
     date: i64,
     lu: bool,
 }
@@ -162,6 +183,7 @@ fn archives(h: &wa::HistorySync) -> Vec<Archive> {
     h.conversations
         .iter()
         .map(|c| {
+            let (mut gestes, mut retires) = (vec![], vec![]);
             let mut messages: Vec<_> = c
                 .messages
                 .iter()
@@ -171,9 +193,33 @@ fn archives(h: &wa::HistorySync) -> Vec<Archive> {
                     let auteur = w.participant.as_ref().or(cle.participant.as_ref()).cloned().unwrap_or_default();
                     let lu = matches!(w.status, Some(wa::web_message_info::Status::READ | wa::web_message_info::Status::PLAYED));
                     let moi = cle.from_me == Some(true);
+                    let id = cle.id.clone()?;
+                    if w.message_stub_type == Some(wa::web_message_info::StubType::REVOKE) {
+                        retires.push(id);
+                        return None;
+                    }
+                    let mut m = w.message.as_option()?;
+                    let mut modifie = false;
+                    match effet(m) {
+                        // Un message modifié peut remplacer l'original sous le même identifiant.
+                        Some((cible, Effet::Geste(Geste::Texte(_)))) if cible == id => (m, modifie) = (contenu::modifie(m)?, true),
+                        Some((cible, Effet::Geste(g))) => {
+                            gestes.push((cible, auteur, moi, g));
+                            return None;
+                        }
+                        _ => {}
+                    }
+                    let reactions = w.reactions.iter().filter_map(|r| {
+                        let k = r.key.as_option()?;
+                        let emoji = contenu::emoji(r.text.as_deref()).filter(|e| !e.is_empty())?;
+                        Some((k.participant.clone().unwrap_or_default(), k.from_me == Some(true), emoji))
+                    });
                     Some(Ancien {
-                        id: cle.id.clone()?,
-                        contenu: contenu(w.message.as_option()?, moi, &auteur)?,
+                        id,
+                        contenu: contenu(m, moi, &auteur)?,
+                        joint: contenu::joint(m),
+                        modifie,
+                        reactions: reactions.collect(),
                         auteur,
                         moi,
                         date: w.message_timestamp? as i64 * 1000,
@@ -189,6 +235,8 @@ fn archives(h: &wa::HistorySync) -> Vec<Archive> {
                 nom: c.name.clone().or(c.display_name.clone()).filter(|n| !n.is_empty()),
                 non_lus: c.unread_count.unwrap_or(0),
                 messages,
+                gestes,
+                retires,
             }
         })
         .collect()
@@ -270,6 +318,7 @@ impl Vie {
                 },
                 _ = horloge.tick() => {
                     self.sauver_noms();
+                    self.registre.prendre().ecrire();
                     while self.taches.try_join_next().is_some() {}
                 }
                 c = ordres.recv() => match c {
@@ -280,8 +329,11 @@ impl Vie {
                         return Ok(Fin::Deconnecte);
                     }
                     Some(Commande::Envoyer { conv, texte, local, media }) => {
-                        let _ = self.envois.send(Envoi::new(self.e.clone(), conv, texte, local, media));
+                        self.expedier(conv, Quoi::Message { texte, local, media });
                     }
+                    Some(Commande::Reagir { conv, id, emoji }) => self.expedier(conv, Quoi::Reagir { id, emoji }),
+                    Some(Commande::Supprimer { conv, id }) => self.expedier(conv, Quoi::Supprimer { id }),
+                    Some(Commande::Modifier { conv, id, texte }) => self.expedier(conv, Quoi::Modifier { id, texte }),
                     Some(Commande::ChargerMedia { conv, id, media }) => {
                         self.taches.spawn(self.medias.clone().charger(conv, id, media.reference));
                     }
@@ -294,6 +346,10 @@ impl Vie {
                 }
             }
         }
+    }
+
+    fn expedier(&self, conv: String, quoi: Quoi) {
+        let _ = self.envois.send(Envoi::new(self.e.clone(), conv, quoi));
     }
 
     fn marquer_lu(&mut self, conv: &str) {
@@ -409,17 +465,38 @@ impl Vie {
 
     async fn message(&mut self, m: &whatsapp_rust::wacore::types::events::InboundMessage) {
         let s = &m.info.source;
-        // Une correction arrive comme un nouveau message : l'afficher ferait un doublon.
-        if m.info.is_status_stanza || m.edit_origin.is_some() || !suivi(&s.chat) {
+        if m.info.is_status_stanza || !suivi(&s.chat) {
+            return;
+        }
+        if let Some((cible, x)) = effet(&m.message) {
+            // Sans origine, la bibliothèque n'a pas pu vérifier la modification.
+            if !matches!(x, Effet::Geste(Geste::Texte(_))) || m.edit_origin.is_some() {
+                self.effet(s, &m.info.edit, &cible, x).await;
+            }
             return;
         }
         let Some(Contenu { texte, media }) = contenu(&m.message, s.is_from_me, &s.sender.to_non_ad_string()) else { return };
         let conv = self.cle_source(s).await;
+        let id = m.info.id.to_string();
+        let mut fiche = Fiche { joint: contenu::joint(&m.message), date: m.info.timestamp.as_millis() / 1000, ..Default::default() };
+        if !s.is_from_me {
+            fiche.auteur = s.sender.to_non_ad_string();
+            fiche.personne = self.cle(&s.sender, s.sender_alt.as_ref()).await;
+        }
+        {
+            let mut r = self.registre.prendre();
+            if s.is_from_me && fiche.joint {
+                r.garder_media(&id, (*m.message).clone());
+            }
+            if !r.noter(&conv, &id, fiche) {
+                return;
+            }
+        }
         if s.is_group && !self.noms.contains_key(&conv) {
             self.nom_du_groupe(&s.chat).await;
         }
         self.conversation(&conv, s.is_group, None);
-        let id = m.info.id.to_string();
+        let vise = (conv.clone(), id.clone());
         let auteur = if s.is_from_me {
             String::new()
         } else {
@@ -440,31 +517,111 @@ impl Vie {
             },
             nouveau: !s.is_from_me,
         });
+        self.reprendre(&vise.0, &vise.1);
+    }
+
+    fn reprendre(&self, conv: &str, id: &str) {
+        let l = self.registre.prendre().reprendre(conv, id);
+        l.into_iter().for_each(|x| self.e.emettre(x));
+    }
+
+    /// Réaction, suppression ou modification reçue en direct.
+    async fn effet(&mut self, s: &MessageSource, attribut: &EditAttribute, cible: &str, x: Effet) {
+        let conv = self.cle_source(s).await;
+        let qui = self.cle(&s.sender, s.sender_alt.as_ref()).await;
+        let geste = match x {
+            Effet::Reaction(emoji) => {
+                let auteur = if s.is_from_me { String::new() } else { qui };
+                return self.e.emettre(Evenement::Reaction { conv, id: cible.into(), auteur, emoji });
+            }
+            Effet::Geste(g) => g,
+        };
+        let admin = geste == Geste::Retrait && *attribut == EditAttribute::AdminRevoke && s.is_group;
+        let acteur = if s.is_from_me || (admin && self.est_admin(s).await) {
+            Acteur::Sur
+        } else {
+            let adresses = [Some(&s.sender), s.sender_alt.as_ref()];
+            Acteur::Personne(adresses.into_iter().flatten().map(Jid::to_non_ad_string).chain([qui]).collect())
+        };
+        let r = self.registre.prendre().agir(&conv, cible, acteur, geste);
+        if let Some(x) = r {
+            self.e.emettre(x);
+        }
+    }
+
+    /// Demandé au serveur : l'annonce « suppression par un administrateur » ne suffit pas.
+    async fn est_admin(&self, s: &MessageSource) -> bool {
+        let g = tokio::time::timeout(Duration::from_secs(10), self.client.groups().fetch_metadata(&s.chat)).await;
+        let Ok(Ok(g)) = g else { return false };
+        let qui = [Some(s.sender.to_non_ad()), s.sender_alt.as_ref().map(Jid::to_non_ad)];
+        g.participants.iter().filter(|p| p.is_admin()).any(|p| {
+            let p = [Some(&p.jid), p.phone_number.as_ref(), p.lid.as_ref()];
+            p.into_iter().flatten().any(|j| qui.contains(&Some(j.to_non_ad())))
+        })
     }
 
     async fn archive(&mut self, a: Archive, pseudos: &HashMap<String, String>) {
         let Ok(j) = a.jid.parse::<Jid>() else { return };
-        if !suivi(&j) || a.messages.is_empty() {
+        if !suivi(&j) {
             return;
         }
         let numero = a.numero.as_deref().and_then(|n| n.parse().ok());
         let conv = self.cle(&j, numero.as_ref()).await;
+        for id in a.retires {
+            let r = self.registre.prendre().agir(&conv, &id, Acteur::Sur, Geste::Retrait);
+            r.into_iter().for_each(|x| self.e.emettre(x));
+        }
+        if a.messages.is_empty() && a.gestes.is_empty() {
+            return;
+        }
         if let Some(n) = &a.nom {
             self.apprendre(&conv, n);
         }
-        self.conversation(&conv, j.is_group(), Some(a.non_lus));
-        for Ancien { id, auteur, moi, contenu: Contenu { texte, media }, date, lu } in a.messages {
+        if !a.messages.is_empty() {
+            self.conversation(&conv, j.is_group(), Some(a.non_lus));
+        }
+        for Ancien { id, auteur, moi, contenu: Contenu { texte, media }, joint, modifie, reactions, date, lu } in a.messages {
             let brut = if auteur.is_empty() { a.jid.clone() } else { auteur };
+            let personne = self.adresse(&brut).await;
+            let de = |x: &str| if moi { String::new() } else { x.to_string() };
+            let fiche = Fiche { auteur: de(&brut), personne: de(&personne), joint, date: date / 1000, retire: false };
+            if !self.registre.prendre().noter(&conv, &id, fiche) {
+                continue;
+            }
             let auteur = match brut.parse::<Jid>() {
-                Ok(p) if !moi => {
-                    let cle = self.cle(&p, None).await;
-                    self.noms.get(&cle).or(pseudos.get(&brut)).or(pseudos.get(&cle)).cloned().unwrap_or_default()
-                }
+                Ok(_) if !moi => self.noms.get(&personne).or(pseudos.get(&brut)).or(pseudos.get(&personne)).cloned().unwrap_or_default(),
                 _ => String::new(),
             };
             let etat = if moi && lu { Etat::Lu } else { Etat::Envoye };
-            let conv = IdConv::new(Reseau::WhatsApp, conv.clone());
-            self.e.emettre(Evenement::Message { msg: Message { conv, id, auteur, moi, texte, date, etat, media }, nouveau: false });
+            let (cle, vise) = (IdConv::new(Reseau::WhatsApp, conv.clone()), id.clone());
+            // La base ne change pas le texte d'un message qu'elle connaît : il faut le lui dire.
+            let corrige = modifie.then(|| Evenement::Modifie { conv: conv.clone(), id: id.clone(), texte: texte.clone() });
+            let msg = Message { conv: cle, id, auteur, moi, texte, date, etat, media };
+            self.e.emettre(Evenement::Message { msg, nouveau: false });
+            corrige.into_iter().for_each(|x| self.e.emettre(x));
+            self.reprendre(&conv, &vise);
+            for (auteur, moi, emoji) in reactions {
+                let auteur = match (moi, auteur.is_empty()) {
+                    (true, _) => String::new(),
+                    (_, true) => conv.clone(),
+                    _ => self.adresse(&auteur).await,
+                };
+                self.e.emettre(Evenement::Reaction { conv: conv.clone(), id: vise.clone(), auteur, emoji });
+            }
+        }
+        for (cible, auteur, moi, geste) in a.gestes {
+            let brut = if auteur.is_empty() { a.jid.clone() } else { auteur };
+            let acteur = if moi { Acteur::Sur } else { Acteur::Personne(vec![self.adresse(&brut).await, brut]) };
+            let r = self.registre.prendre().agir(&conv, &cible, acteur, geste);
+            r.into_iter().for_each(|x| self.e.emettre(x));
+        }
+    }
+
+    /// Adresse préférée d'une personne nommée dans l'historique.
+    async fn adresse(&self, brut: &str) -> String {
+        match brut.parse::<Jid>() {
+            Ok(j) => self.cle(&j, None).await,
+            Err(_) => brut.into(),
         }
     }
 }
@@ -542,6 +699,59 @@ mod tests {
         let r = contenu::Reference::lire(&c.media.as_ref().unwrap().reference).unwrap();
         // L'auteur sert à redemander au téléphone un média de groupe expiré.
         assert_eq!((c.texte.as_str(), r.auteur.as_str(), r.moi), ("la mer", "7@lid", false));
+    }
+
+    #[test]
+    fn historique_gestes_et_reactions() {
+        let dit = |t: &str| fait(|m: &mut wa::Message| m.conversation = Some(t.into()));
+        let protocole = |cible: &str, f: &dyn Fn(&mut wa::message::ProtocolMessage)| {
+            let p = fait(|p: &mut wa::message::ProtocolMessage| {
+                p.key = fait(|k: &mut wa::MessageKey| k.id = Some(cible.into())).into();
+                f(p);
+            });
+            fait(|m: &mut wa::Message| m.protocol_message = p.into())
+        };
+        use wa::message::protocol_message::Type;
+        let corrige = |p: &mut wa::message::ProtocolMessage| {
+            (p.r#type, p.edited_message) = (Some(Type::MESSAGE_EDIT), dit("corrigé").into());
+        };
+        let info = |id: &str, m: Option<wa::Message>| {
+            fait(|w: &mut wa::WebMessageInfo| {
+                w.key = fait(|k: &mut wa::MessageKey| k.id = Some(id.into())).into();
+                w.message_timestamp = Some(5);
+                match m {
+                    Some(m) => w.message = m.into(),
+                    None => w.message_stub_type = Some(wa::web_message_info::StubType::REVOKE),
+                }
+            })
+        };
+        let mut aime = info("A", Some(dit("salut")));
+        let reaction = |moi, t: &str| {
+            fait(|r: &mut wa::Reaction| {
+                r.key = fait(|k: &mut wa::MessageKey| k.from_me = Some(moi)).into();
+                r.text = Some(t.into());
+            })
+        };
+        aime.reactions = vec![reaction(true, "👍"), reaction(false, "❤"), reaction(false, "")];
+        let retrait = protocole("Z", &|p| p.r#type = Some(Type::REVOKE));
+        let l = [
+            aime,
+            info("B", Some(protocole("B", &corrige))),
+            info("C", Some(protocole("A", &corrige))),
+            info("D", None),
+            info("E", Some(retrait)),
+        ];
+        let c = fait(|c: &mut wa::Conversation| {
+            c.id = "33600000000@s.whatsapp.net".into();
+            c.messages = l.into_iter().map(|i| fait(|h: &mut wa::HistorySyncMsg| h.message = i.into())).collect();
+        });
+        let a = archives(&fait(|h: &mut wa::HistorySync| h.conversations = vec![c])).remove(0);
+        let vus: Vec<_> = a.messages.iter().map(|m| (m.id.as_str(), m.contenu.texte.as_str(), m.modifie)).collect();
+        assert_eq!(vus, [("A", "salut", false), ("B", "corrigé", true)]);
+        assert_eq!(a.messages[0].reactions, [(String::new(), true, "👍".into()), (String::new(), false, "❤".into())]);
+        assert_eq!(a.retires, ["D"]);
+        let geste = |c: &str, g| (c.to_string(), String::new(), false, g);
+        assert_eq!(a.gestes, [geste("A", Geste::Texte("corrigé".into())), geste("Z", Geste::Retrait)]);
     }
 
     #[test]
