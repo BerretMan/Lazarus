@@ -20,8 +20,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # Toolchain figée : un nouveau lint clippy ne casse pas la CI à l'improviste.
-  # À monter volontairement.
-  RUST_VERSION: "1.96.0"
+  # À monter volontairement, avec celle du poste de développement.
+  RUST_VERSION: "1.100.1"
   NDK_VERSION: "27.3.13750724"
 
 jobs:
