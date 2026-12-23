@@ -110,7 +110,7 @@ jobs:
           }
       - name: Clippy (cible Android)
         run: |
-          cargo ndk -t arm64-v8a clippy -p lazarus-android --locked -- -D warnings
+          cargo ndk --platform 26 -t arm64-v8a clippy -p lazarus-android --locked -- -D warnings
       - name: Version de l'APK = version de Cargo.toml
         run: |
           V=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)

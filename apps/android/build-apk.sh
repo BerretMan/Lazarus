@@ -29,7 +29,8 @@ TARGETS=${LAZARUS_ABIS:-"arm64-v8a armeabi-v7a"}
 NDK_T=(); for t in $TARGETS; do NDK_T+=(-t "$t"); done
 # Dossier à part : la compilation PC et celle d'Android peuvent tourner en même temps.
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target/android}
-(cd "$ROOT" && cargo ndk "${NDK_T[@]}" -o "$OUT/lib" build -p lazarus-android "${FLAGS[@]}")
+# 26 comme minSdkVersion : libaaudio, le son des vidéos, n'existe pas avant.
+(cd "$ROOT" && cargo ndk --platform 26 "${NDK_T[@]}" -o "$OUT/lib" build -p lazarus-android "${FLAGS[@]}")
 
 # Ressources + manifeste ; `--java` génère R.java (identifiants des ressources) pour le code Java.
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
