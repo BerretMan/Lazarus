@@ -1,10 +1,13 @@
 //! SMS et RCS par Google Messages, comme sa version web : le téléphone reste le maître, tout passe par lui.
+#[cfg(not(target_os = "android"))]
 use crate::navigateur;
+#[cfg(target_os = "android")]
+use crate::navigateur_android as navigateur;
 use crate::trousseau::Trousseau;
 use gmessages_proto::{
     AccountPairingOptions, Alert, Attestation, CancelToken, Client, Config, Conversation as Fil, Error, Event, Folder, LogoutReason,
     Media as Piece, MediaAvailability, Message as Sms, OutgoingMessage, PairingError, ReactionOp, SendResult, Session as Cles, SimSelector,
-    pair_with_google_account, pair_with_qr,
+    pair_with_google_account,
 };
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::ecrire_prive;
@@ -140,6 +143,7 @@ impl GoogleMessages {
     }
 
     /// Par le compte Google ; par QR code s'il manque un navigateur ou un trousseau.
+    #[cfg(not(target_os = "android"))]
     async fn relier(&self, ordres: &mut Ordres, e: &Emetteur) -> Result<Result<Cles, Fin>, String> {
         let Some(programme) = navigateur::trouver() else { return self.par_qr(ordres, e).await };
         if let Err(x) = self.cookies.lire().await {
@@ -149,20 +153,47 @@ impl GoogleMessages {
         self.par_compte(&programme, ordres, e).await
     }
 
+    /// Sur le téléphone lui-même, pas de QR code : il ne peut pas scanner son propre écran.
+    #[cfg(target_os = "android")]
+    async fn relier(&self, ordres: &mut Ordres, e: &Emetteur) -> Result<Result<Cles, Fin>, String> {
+        if let Err(x) = self.cookies.lire().await {
+            log::warn!("google messages : {x}");
+            return arret("Ce téléphone ne permet pas de garder la connexion en sécurité.");
+        }
+        let aide = "Connectez-vous avec le compte Google utilisé dans Google Messages sur ce téléphone.";
+        let lire = |f: &navigateur::Fenetre| choisir_cookies(f.cookies(HOTE));
+        let r = navigateur::attendre(PAGE, aide, ordres, e, lire).await;
+        let r = self.inscrire(r, "Connecté. Encore quelques secondes : une vérification de Google.", ordres, e).await;
+        lazarus_core::platform::garder_actif(None);
+        r
+    }
+
+    #[cfg(not(target_os = "android"))]
     async fn par_compte(&self, programme: &Path, ordres: &mut Ordres, e: &Emetteur) -> Result<Result<Cles, Fin>, String> {
         let aide = "Connectez-vous dans la fenêtre qui vient de s'ouvrir, avec le compte Google utilisé dans Google Messages sur \
                     votre téléphone. Une page de texte technique s'affiche à la fin : c'est normal. Lazarus prendra la suite en une \
                     minute au plus, ou dès que vous fermez cette fenêtre.";
         let profil = self.fichier.with_file_name("google-navigateur");
         let lire = |f: &navigateur::Fenetre| choisir_cookies(f.cookies(&[".google.com", "messages.google.com"]).ok()?);
-        let (mut cookies, mut fenetre) = match navigateur::attendre((programme, profil, PAGE), aide, ordres, e, lire).await {
+        let r = navigateur::attendre((programme, profil, PAGE), aide, ordres, e, lire).await;
+        let suite = "Connecté. La fenêtre se rouvre quelques secondes pour une vérification de Google : laissez-la se fermer seule.";
+        self.inscrire(r, suite, ordres, e).await
+    }
+
+    /// Une fois connecté au compte : la preuve demandée par Google, puis la confirmation sur le téléphone.
+    async fn inscrire(
+        &self,
+        connexion: Result<Option<(Biscuits, navigateur::Fenetre)>, String>,
+        suite: &str,
+        ordres: &mut Ordres,
+        e: &Emetteur,
+    ) -> Result<Result<Cles, Fin>, String> {
+        let (mut cookies, mut fenetre) = match connexion {
             Ok(Some(x)) => x,
             Ok(None) => return Ok(Err(Fin::Deconnecte)),
             Err(t) => return arret(&t),
         };
-        e.etat(EtatConnexion::Ailleurs {
-            aide: "Connecté. La fenêtre se rouvre quelques secondes pour une vérification de Google : laissez-la se fermer seule.".into(),
-        });
+        e.etat(EtatConnexion::Ailleurs { aide: suite.into() });
         let annuler = CancelToken::new();
         let verif = suivre(fenetre.executer(PAGE, HOTE, SCRIPT), &annuler, ordres, e).await;
         fenetre.finir().await;
@@ -182,12 +213,24 @@ impl GoogleMessages {
         // Tous les comptes ne l'exigent pas : sans elle, on essaie quand même.
         let verifie = options.attestation.is_some();
         e.etat(EtatConnexion::Ailleurs {
-            aide: "Déverrouillez votre téléphone : Google Messages va y demander une confirmation.".into()
+            aide: if cfg!(target_os = "android") {
+                "Google Messages va demander une confirmation."
+            } else {
+                "Déverrouillez votre téléphone : Google Messages va y demander une confirmation."
+            }
+            .into(),
         });
         let emoji = |p: &gmessages_proto::EmojiPrompt| {
+            // Sur Android, garde la liaison vivante pendant le passage dans Google Messages, et l'emoji sous les yeux.
+            lazarus_core::platform::garder_actif(Some(p.emoji));
             e.etat(EtatConnexion::Code {
                 code: p.emoji.into(),
-                aide: "Sur votre téléphone, ouvrez Google Messages ou sa notification, puis touchez ce même emoji.".into(),
+                aide: if cfg!(target_os = "android") {
+                    "Ouvrez Google Messages ou sa notification, puis touchez ce même emoji. Une notification de Lazarus vous le rappelle."
+                } else {
+                    "Sur votre téléphone, ouvrez Google Messages ou sa notification, puis touchez ce même emoji."
+                }
+                .into(),
             })
         };
         let liaison = pair_with_google_account(reglages, cookies, options, &annuler, emoji);
@@ -210,6 +253,7 @@ impl GoogleMessages {
         Ok(Ok(s))
     }
 
+    #[cfg(not(target_os = "android"))]
     /// Montre des codes QR jusqu'à ce que le téléphone en scanne un.
     async fn par_qr(&self, ordres: &mut Ordres, e: &Emetteur) -> Result<Result<Cles, Fin>, String> {
         let annuler = CancelToken::new();
@@ -221,7 +265,9 @@ impl GoogleMessages {
                     .into(),
             })
         };
-        let Some(r) = suivre(pair_with_qr(config(), &annuler, qr), &annuler, ordres, e).await else { return Ok(Err(Fin::Deconnecte)) };
+        let Some(r) = suivre(gmessages_proto::pair_with_qr(config(), &annuler, qr), &annuler, ordres, e).await else {
+            return Ok(Err(Fin::Deconnecte));
+        };
         match r {
             Ok(s) => {
                 self.garder(&s);

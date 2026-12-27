@@ -10,7 +10,7 @@ import android.os.Build;
 import android.os.IBinder;
 
 /**
- * Garde l'appli active pendant que l'utilisateur recopie un code dans WhatsApp : mise en pause, elle perdrait la
+ * Garde l'appli active pendant que l'utilisateur recopie un code dans WhatsApp, ou touche un emoji dans Google Messages : mise en pause, elle perdrait la
  * connexion, et le code avec. La notification montre ce code.
  */
 public class Garde extends Service {
@@ -24,13 +24,16 @@ public class Garde extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        // WhatsApp donne des lettres et des chiffres, Google Messages un emoji.
+        boolean emoji = code.charAt(0) > 127;
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CANAL, "Liaison d'un compte", NotificationManager.IMPORTANCE_LOW));
         Intent ouvrir = new Intent(this, Fenetre.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         Notification.Builder b = new Notification.Builder(this, CANAL)
                 .setSmallIcon(R.drawable.ic_notif)
-                .setContentTitle("Code à taper : " + (code.length() == 8 ? code.substring(0, 4) + " " + code.substring(4) : code))
-                .setContentText("Dans WhatsApp, Appareils connectés")
+                .setContentTitle(emoji ? "Touchez cet emoji : " + code
+                        : "Code à taper : " + (code.length() == 8 ? code.substring(0, 4) + " " + code.substring(4) : code))
+                .setContentText(emoji ? "Dans Google Messages" : "Dans WhatsApp, Appareils connectés")
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(PendingIntent.getActivity(this, 1, ouvrir, PendingIntent.FLAG_IMMUTABLE))
                 .setOngoing(true);

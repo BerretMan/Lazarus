@@ -46,10 +46,13 @@ fn risque(r: Reseau) -> Option<&'static str> {
             "Lazarus n'est pas un client officiel. Ce réseau peut suspendre votre compte s'il le détecte. \
              Mieux vaut commencer avec un compte secondaire.",
         ),
-        Reseau::GoogleMessages => Some(
+        Reseau::GoogleMessages => Some(if cfg!(target_os = "android") {
+            "Lazarus n'est pas un client officiel : Google peut fermer cette liaison. Elle passe par Google Messages, qui doit être \
+                 installé sur ce téléphone. La connexion à votre compte Google est gardée chiffrée par le téléphone."
+        } else {
             "Lazarus n'est pas un client officiel : Google peut fermer cette liaison. Les SMS partent du téléphone, \
-             qui doit rester allumé et connecté. La connexion à votre compte Google est gardée dans le trousseau du système.",
-        ),
+                 qui doit rester allumé et connecté. La connexion à votre compte Google est gardée dans le trousseau du système."
+        }),
         _ => None,
     }
 }

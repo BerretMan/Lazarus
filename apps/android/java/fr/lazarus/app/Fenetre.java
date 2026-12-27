@@ -62,6 +62,7 @@ public class Fenetre extends NativeActivity {
     }
 
     private Champ champ;
+    private final PageWeb web = new PageWeb(this);
     /** Bas de la fenêtre pendant que le clavier glisse, -1 sinon. */
     volatile int basEnMouvement = -1;
     /** Un appel a besoin du micro. */
@@ -150,6 +151,49 @@ public class Fenetre extends NativeActivity {
                 Log.w("lazarus", "liaison : appli non gardée active");
             }
         });
+    }
+
+    public void webOuvrir(String url) {
+        web.ouvrir(url);
+    }
+
+    public boolean webFermee() {
+        return web.fermee();
+    }
+
+    public String webAdresse() {
+        return web.adresse();
+    }
+
+    public String webCookies(String url) {
+        return web.cookies(url);
+    }
+
+    public String webEvaluer(String js) {
+        return web.evaluer(js);
+    }
+
+    public void webFermer() {
+        web.fermer();
+    }
+
+    /** `null` si le Keystore refuse. */
+    public String sceller(String clair) {
+        try {
+            return Coffre.sceller(clair);
+        } catch (java.security.GeneralSecurityException | IOException | RuntimeException e) {
+            Log.w("lazarus", "coffre : chiffrement refusé, " + e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    public String desceller(String scelle) {
+        try {
+            return Coffre.ouvrir(scelle);
+        } catch (java.security.GeneralSecurityException | IOException | RuntimeException e) {
+            Log.w("lazarus", "coffre : lecture refusée, " + e.getClass().getSimpleName());
+            return null;
+        }
     }
 
     /** Vrai si le micro est déjà permis ; sinon le demande, et la réponse arrive par `micro`. */

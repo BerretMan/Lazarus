@@ -54,6 +54,8 @@ fn android_main(app: AndroidApp) {
     });
     let a = app.clone();
     lazarus_appel::set_micro(move || saisie::micro_permis(&a));
+    platform::set_page_web(web::Hote(app.clone()));
+    platform::set_coffre(web::Hote(app.clone()));
     // Notifications : diffusion interne vers `Notif` (récepteur non exporté).
     let a = app.clone();
     notify::set_notifier(move |titre, texte| {
@@ -559,6 +561,80 @@ mod maj {
     }
 }
 
+/// Page de connexion et chiffrement par le Keystore : méthodes de `Fenetre.java`.
+#[cfg(target_os = "android")]
+mod web {
+    use super::saisie::avec;
+    use android_activity::AndroidApp;
+    use jni::objects::{JString, JValue};
+    use jni::strings::JNIStr;
+    use lazarus_core::platform::{Coffre, PageWeb};
+
+    pub struct Hote(pub AndroidApp);
+
+    impl Hote {
+        /// Méthode `String → String`.
+        fn texte(&self, methode: &JNIStr, t: &str) -> Option<String> {
+            let r = avec(&self.0, |env, a| {
+                let t = JString::from_str(env, t)?;
+                let sig = jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/String;");
+                let r = env.call_method(a, methode, sig, &[JValue::Object(&t)])?.l()?;
+                if r.is_null() { Ok(None) } else { env.cast_local::<JString>(r)?.try_to_string(env).map(Some) }
+            });
+            r.unwrap_or_else(|e| {
+                log::warn!("page web : {e}");
+                None
+            })
+        }
+    }
+
+    impl PageWeb for Hote {
+        fn ouvrir(&self, url: &str) {
+            let r = avec(&self.0, |env, a| {
+                let u = JString::from_str(env, url)?;
+                env.call_method(a, jni::jni_str!("webOuvrir"), jni::jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&u)]).map(|_| ())
+            });
+            if let Err(e) = r {
+                log::warn!("page web : {e}");
+            }
+        }
+
+        fn fermee(&self) -> bool {
+            avec(&self.0, |env, a| env.call_method(a, jni::jni_str!("webFermee"), jni::jni_sig!("()Z"), &[])?.z()).unwrap_or(true)
+        }
+
+        fn adresse(&self) -> String {
+            let r = avec(&self.0, |env, a| {
+                let r = env.call_method(a, jni::jni_str!("webAdresse"), jni::jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+                env.cast_local::<JString>(r)?.try_to_string(env)
+            });
+            r.unwrap_or_default()
+        }
+
+        fn cookies(&self, url: &str) -> String {
+            self.texte(jni::jni_str!("webCookies"), url).unwrap_or_default()
+        }
+
+        fn evaluer(&self, js: &str) -> Option<String> {
+            self.texte(jni::jni_str!("webEvaluer"), js)
+        }
+
+        fn fermer(&self) {
+            let _ = avec(&self.0, |env, a| env.call_method(a, jni::jni_str!("webFermer"), jni::jni_sig!("()V"), &[]).map(|_| ()));
+        }
+    }
+
+    impl Coffre for Hote {
+        fn sceller(&self, clair: &str) -> Option<String> {
+            self.texte(jni::jni_str!("sceller"), clair)
+        }
+
+        fn ouvrir(&self, scelle: &str) -> Option<String> {
+            self.texte(jni::jni_str!("desceller"), scelle)
+        }
+    }
+}
+
 /// Échanges avec `Fenetre.java` : champ de texte du clavier, galerie.
 mod saisie {
     use android_activity::AndroidApp;
@@ -587,7 +663,7 @@ mod saisie {
         }
     }
 
-    fn avec<T>(app: &AndroidApp, f: impl FnOnce(&mut jni::Env, &JObject) -> jni::errors::Result<T>) -> jni::errors::Result<T> {
+    pub fn avec<T>(app: &AndroidApp, f: impl FnOnce(&mut jni::Env, &JObject) -> jni::errors::Result<T>) -> jni::errors::Result<T> {
         let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut _) };
         vm.attach_current_thread(|env| {
             // Référence globale détenue par android-activity : ne pas la libérer.

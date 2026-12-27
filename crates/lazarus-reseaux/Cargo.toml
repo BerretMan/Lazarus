@@ -39,12 +39,12 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 mp4 = { version = "0.14", optional = true }
 openh264 = { version = "0.9", optional = true }
 whatsapp-rust = { version = "0.9", optional = true }
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
 # SMS et RCS. Figée : bibliothèque jeune, relue avant chaque changement de version.
 gmessages-proto = { version = "=0.1.1", optional = true }
-# Cookies Google dans le trousseau du système. Pas « rt-tokio » : il changerait aussi le zbus d'egui, qui tourne hors de tokio.
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 # Dialogue local avec la fenêtre de connexion.
 futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
 tokio-websockets = { version = "0.13", features = ["client", "getrandom", "sha1_smol"], optional = true }
+# Cookies Google dans le trousseau du système. Pas « rt-tokio » : il changerait aussi le zbus d'egui, qui tourne hors de tokio.
 secret-service = { version = "5", features = ["rt-async-io-crypto-rust"], optional = true }

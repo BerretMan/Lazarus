@@ -56,6 +56,46 @@ pub fn garder_actif(code: Option<&str>) {
     }
 }
 
+/// Page de connexion à un réseau, montrée par-dessus l'application. Fournie par Android ; sur PC, c'est un vrai navigateur.
+pub trait PageWeb: Send + Sync {
+    /// Sans aucun cookie d'une connexion précédente.
+    fn ouvrir(&self, url: &str);
+    fn fermee(&self) -> bool;
+    /// Adresse de la page une fois chargée, vide avant.
+    fn adresse(&self) -> String;
+    /// Cookies envoyés à cette adresse, sous la forme `nom=valeur; nom=valeur`.
+    fn cookies(&self, url: &str) -> String;
+    /// Résultat en JSON. Bloque.
+    fn evaluer(&self, js: &str) -> Option<String>;
+    /// Referme et efface ses cookies.
+    fn fermer(&self);
+}
+
+/// Chiffrement par une clé que le système garde. Fourni par Android ; sur PC, c'est le trousseau de la session.
+pub trait Coffre: Send + Sync {
+    fn sceller(&self, clair: &str) -> Option<String>;
+    fn ouvrir(&self, scelle: &str) -> Option<String>;
+}
+
+static PAGE: OnceLock<Box<dyn PageWeb>> = OnceLock::new();
+static COFFRE: OnceLock<Box<dyn Coffre>> = OnceLock::new();
+
+pub fn set_page_web(p: impl PageWeb + 'static) {
+    let _ = PAGE.set(Box::new(p));
+}
+
+pub fn page_web() -> Option<&'static dyn PageWeb> {
+    PAGE.get().map(|p| &**p)
+}
+
+pub fn set_coffre(c: impl Coffre + 'static) {
+    let _ = COFFRE.set(Box::new(c));
+}
+
+pub fn coffre() -> Option<&'static dyn Coffre> {
+    COFFRE.get().map(|c| &**c)
+}
+
 type Micro = Box<dyn Fn(bool) + Send + Sync>;
 static MICRO: OnceLock<Micro> = OnceLock::new();
 

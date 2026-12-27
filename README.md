@@ -6,7 +6,7 @@
 
 Vos conversations sont éparpillées entre plusieurs applications. Lazarus les réunit dans une seule, sur Linux et Android :
 
-- **Tout au même endroit** : WhatsApp, Telegram, Instagram, et les SMS et RCS sur PC (par Google Messages, téléphone allumé et connecté). Les comptes d'une même personne se regroupent.
+- **Tout au même endroit** : WhatsApp, Telegram, Instagram, et les SMS et RCS (par Google Messages, téléphone allumé et connecté). Les comptes d'une même personne se regroupent.
 - **Une messagerie à soi** : entre utilisateurs de Lazarus, messages et appels vocaux sont chiffrés de bout en bout.
 - **Sans intermédiaire** : l'application se connecte elle-même à chaque réseau, et vos messages restent sur vos appareils. Aucun serveur de Lazarus ne voit vos conversations WhatsApp, Telegram, Instagram ou SMS.
 - **Sur tous vos appareils** : le téléphone et le PC se synchronisent directement.
@@ -75,7 +75,7 @@ Les appareils se parlent ensuite **directement**, par une connexion chiffrée ([
 | Regroupements de comptes, brouillons | synchronisés |
 | Instagram | se relie tout seul : la session est copiée |
 | WhatsApp, Telegram | à relier une fois, chaque appareil a sa propre session |
-| SMS | sur PC seulement, rien n'est échangé |
+| SMS | à relier une fois, chaque appareil a sa propre liaison ; rien n'est échangé |
 | Lazarus | l'appareil qui a le compte garde les clés ; l'autre lit et écrit à travers lui |
 
 ## Limites
@@ -83,7 +83,7 @@ Les appareils se parlent ensuite **directement**, par une connexion chiffrée ([
 - **L'intégration de libsignal dans Lazarus n'a pas été auditée.** Le protocole est celui de Signal, pas l'assurance qui va avec.
 - Les fichiers locaux (messages, clés, sessions) ne sont pas chiffrés : ils sont seulement réservés à votre session (droits 0600, ou bac à sable Android).
 - WhatsApp et Instagram n'autorisent pas les clients non officiels et peuvent suspendre un compte. Commencez avec un compte secondaire.
-- Les SMS et RCS passent par Google Messages, sur PC seulement : la liaison demande une vraie fenêtre de navigateur et le trousseau du système, que Lazarus n'a pas sur Android. Elle se fait par le compte Google, dans une fenêtre de navigateur séparée, puis par un emoji à toucher sur le téléphone. Les cookies de ce compte, qui ouvrent bien plus que les SMS, vont dans le trousseau du système (GNOME, KWallet) et jamais dans un fichier. Google exige pour certains comptes une vérification anti-robot : après la connexion, la fenêtre se rouvre quelques secondes pour que son propre code la fasse. Google peut changer ces règles à tout moment, et la liaison cesser de marcher. Sans navigateur compatible ou sans trousseau, Lazarus propose un QR code, que Google semble avoir abandonné.
+- Les SMS et RCS passent par Google Messages. La liaison se fait par le compte Google, dans une fenêtre de navigateur séparée (sur Android, une page dans l'application, qui se présente comme Chrome car Google refuse parfois les pages intégrées), puis par un emoji à toucher dans Google Messages. Les cookies de ce compte, qui ouvrent bien plus que les SMS, vont dans le trousseau du système (GNOME, KWallet) et jamais dans un fichier ; sur Android, ils sont chiffrés par une clé que le Keystore ne laisse pas sortir. Google exige pour certains comptes une vérification anti-robot : après la connexion, la fenêtre se rouvre, ou reste ouverte, quelques secondes pour que son propre code la fasse. Google peut changer ces règles à tout moment, et la liaison cesser de marcher. Sur PC, sans navigateur compatible ou sans trousseau, Lazarus propose un QR code, que Google semble avoir abandonné.
 - Lazarus n'ajoute aucun chiffrement à WhatsApp, Telegram, Instagram ou aux SMS.
 - Les clés d'un compte Lazarus vivent sur un seul appareil. Le perdre, c'est perdre le compte. Un appareil synchronisé n'envoie et ne reçoit ses messages Lazarus que lorsque celui qui a les clés est ouvert. Deux comptes déjà créés sur deux appareils restent séparés.
 - Retirer un appareil arrête la synchronisation, mais n'efface pas ce qu'il a déjà. S'il est perdu, fermez aussi ses sessions sur chaque réseau.
