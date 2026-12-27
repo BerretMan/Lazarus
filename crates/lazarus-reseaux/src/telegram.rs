@@ -9,7 +9,7 @@ use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
 use grammers_session::types::{ChannelState, DcOption, PeerId, PeerInfo, PeerKind, PeerRef, UpdateState, UpdatesState};
 use grammers_session::{BoxFuture, Session as SessionTg, SessionData};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
-use lazarus_core::modele::{Conversation, Etat, IdConv, Media, Message, Reseau};
+use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Participant, Reseau};
 use lazarus_core::pilote::{Fin, Ordres, Session, demander};
 use medias::{Fichier, Jointe};
 use serde::{Deserialize, Serialize};
@@ -261,6 +261,36 @@ fn nom(p: &Peer) -> String {
     }
 }
 
+/// Au-delà, la liste d'un très grand groupe demanderait trop de requêtes.
+const MAX_PARTICIPANTS: usize = 400;
+
+async fn participants(c: &Client, p: PeerRef) -> Result<Vec<Participant>, InvocationError> {
+    let fiche = |x: &Peer| {
+        let numero = match x {
+            Peer::User(u) => u.phone().map(|n| format!("+{n}")),
+            _ => None,
+        };
+        let pseudo = x.username().map(|u| format!("@{u}")).or(numero).unwrap_or_default();
+        Participant { adresse: cle(x.id()), nom: nom(x), pseudo }
+    };
+    let moi = |x: &Peer| matches!(x, Peer::User(u) if u.is_self());
+    if p.id.kind() == PeerKind::User {
+        let x = c.resolve_peer(p).await?;
+        return Ok(if moi(&x) { vec![] } else { vec![fiche(&x)] });
+    }
+    let (mut l, mut it) = (vec![], c.iter_participants(p));
+    while let Some(x) = it.next().await? {
+        let x = Peer::User(x.user);
+        if !moi(&x) {
+            l.push(fiche(&x));
+        }
+        if l.len() >= MAX_PARTICIPANTS {
+            break;
+        }
+    }
+    Ok(l)
+}
+
 /// `None` : la réponse ne dit rien de sûr (compte vu de loin, « min »).
 fn portrait(p: &Peer) -> Option<Option<Portrait>> {
     let groupe = |x: &tl::types::ChatPhoto| (x.photo_id, x.dc_id);
@@ -372,7 +402,12 @@ async fn expedier(c: &Client, e: &Emetteur, pair: PeerRef, texte: String, media:
         let mut flux = octets.as_slice();
         let depose = tokio::time::timeout(delai, c.upload_stream(&mut flux, octets.len(), format.0.into())).await.map_err(muet)?;
         let depose = depose.map_err(|_| "L'envoi du fichier a échoué.")?;
-        m = m.media(medias::piece(depose.raw, format, &k, octets.len()));
+        let taille = octets.len();
+        let onde = match k.genre {
+            Genre::Audio => tokio::task::spawn_blocking(move || medias::onde(&octets)).await.ok().flatten(),
+            _ => None,
+        };
+        m = m.media(medias::piece(depose.raw, format, &k, taille, onde));
     }
     let r = tokio::time::timeout(Duration::from_secs(30), c.send_message(pair, m)).await.map_err(muet)?;
     r.map(|m| m.id()).map_err(lisible)
@@ -535,6 +570,16 @@ impl Vie {
                             let mut it = c.iter_messages(p).limit(MAX_HISTORIQUE);
                             while let Ok(Some(m)) = it.next().await {
                                 deja_ecrit(&e, &m);
+                            }
+                        });
+                    },
+                    Some(Commande::ChargerParticipants { conv }) => if let Some(p) = self.pair(&conv).await {
+                        let (c, e) = (self.client.clone(), self.e.clone());
+                        taches.spawn(async move {
+                            match participants(&c, p).await {
+                                Ok(liste) => e.emettre(Evenement::Participants { conv, liste }),
+                                // Un groupe peut cacher ses membres.
+                                Err(x) => log::warn!("telegram : participants : {}", x.to_string().chars().take(80).collect::<String>()),
                             }
                         });
                     },

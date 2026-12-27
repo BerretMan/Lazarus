@@ -47,9 +47,10 @@ impl Telechargeur {
         self.octets(adresse, 0).await.and_then(|b| if est_image(&b) { Ok(b) } else { Err(Rate::Autre) })
     }
 
-    /// Les serveurs renvoient une vidéo vers un autre des leurs.
+    /// Vidéo ou message vocal. Les serveurs les renvoient vers un autre des leurs.
     pub async fn film(&self, adresse: &str) -> Result<Vec<u8>, Rate> {
-        self.octets(adresse, 3).await.and_then(|b| if b.get(4..8) == Some(b"ftyp") { Ok(b) } else { Err(Rate::Autre) })
+        let convient = |b: &Vec<u8>| b.get(4..8) == Some(b"ftyp") || lazarus_vocal::extension(b).is_some();
+        self.octets(adresse, 3).await.and_then(|b| if convient(&b) { Ok(b) } else { Err(Rate::Autre) })
     }
 
     async fn octets(&self, adresse: &str, redirections: u8) -> Result<Vec<u8>, Rate> {
@@ -155,6 +156,8 @@ mod tests {
                     _ => "HTTP/1.1 403 X\r\ncontent-length: 0\r\n\r\n".into(),
                 };
                 vues.lock().unwrap().push(req);
+                // Une réponse par connexion : sans l'annoncer, le client en réutiliserait parfois une déjà fermée.
+                let rep = rep.replacen("\r\n", "\r\nconnection: close\r\n", 1);
                 let _ = s.write_all(rep.as_bytes()).await;
             }
         });

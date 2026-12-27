@@ -330,8 +330,7 @@ pub fn extension(o: &[u8]) -> &'static str {
         Ok(ImageFormat::Png) => "png",
         Ok(ImageFormat::Gif) => "gif",
         Ok(ImageFormat::WebP) => "webp",
-        _ if est_mp4(o) => "mp4",
-        _ => "bin",
+        _ => lazarus_vocal::extension(o).unwrap_or(if est_mp4(o) { "mp4" } else { "bin" }),
     }
 }
 

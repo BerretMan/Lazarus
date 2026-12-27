@@ -183,10 +183,14 @@ public class Fenetre extends NativeActivity {
         });
     }
 
-    public void choisir(boolean videos) {
+    /** 0 : images ; 1 : images et vidéos ; 2 : n'importe quel fichier. */
+    public void choisir(int quoi) {
+        boolean videos = quoi == 1;
         runOnUiThread(() -> {
             Intent i;
-            if (Build.VERSION.SDK_INT >= 33) {
+            if (quoi == 2) {
+                i = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+            } else if (Build.VERSION.SDK_INT >= 33) {
                 // Sélecteur du système : aucune permission à demander, l'appli ne reçoit que le fichier choisi.
                 i = new Intent(MediaStore.ACTION_PICK_IMAGES);
                 if (!videos) i.setType("image/*");
@@ -197,7 +201,7 @@ public class Fenetre extends NativeActivity {
             try {
                 startActivityForResult(i, CHOIX);
             } catch (RuntimeException e) {
-                choisi(null, "Aucune galerie sur cet appareil.");
+                choisi(null, quoi == 2 ? "Aucun gestionnaire de fichiers sur cet appareil." : "Aucune galerie sur cet appareil.");
             }
         });
     }

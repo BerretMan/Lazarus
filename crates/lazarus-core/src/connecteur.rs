@@ -2,7 +2,7 @@
 use crate::appel::{self, Signal};
 use crate::liens::Apercu;
 use crate::medias::Medias;
-use crate::modele::{Conversation, Etat, IdConv, Media, Message, Repere, Reseau};
+use crate::modele::{Conversation, Etat, IdConv, Media, Message, Participant, Repere, Reseau};
 use std::sync::{Arc, OnceLock, mpsc};
 
 /// Ordre donné à un connecteur. Jamais bloquant : la réponse arrive sous forme d'`Evenement`.
@@ -63,6 +63,10 @@ pub enum Commande {
     ChargerHistorique {
         conv: String,
     },
+    /// La fiche de la conversation s'ouvre ; réponse : `Participants`, sauf si le réseau l'a déjà donnée de lui-même.
+    ChargerParticipants {
+        conv: String,
+    },
     /// Des messages connus n'ont que l'étiquette de leur média (« [photo] ») : redemander ceux qui précèdent chaque
     /// repère ; réponse : les mêmes `Message`, cette fois avec leur média.
     RetrouverMedias {
@@ -105,6 +109,7 @@ impl std::fmt::Debug for Commande {
             Commande::Modifier { .. } => "Modifier(…)",
             Commande::MarquerLu { .. } => "MarquerLu",
             Commande::ChargerHistorique { .. } => "ChargerHistorique",
+            Commande::ChargerParticipants { .. } => "ChargerParticipants",
             Commande::RetrouverMedias { .. } => "RetrouverMedias",
             Commande::AjouterContact(..) => "AjouterContact(…)",
             Commande::ChercherNumero(_) => "ChercherNumero(…)",
@@ -172,6 +177,11 @@ pub enum Evenement {
         conv: String,
         nom: String,
         adresse: String,
+    },
+    /// Tous les participants sauf moi ; remplace la liste précédente.
+    Participants {
+        conv: String,
+        liste: Vec<Participant>,
     },
     /// Nom appris après coup ; sans effet si la conversation n'existe pas encore.
     Nom {

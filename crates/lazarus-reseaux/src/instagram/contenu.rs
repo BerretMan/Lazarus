@@ -64,6 +64,13 @@ pub fn film(reference: &str) -> Option<Film> {
     Some(f.strip_prefix(CODE).map_or_else(|| Film::Adresse(f.into()), |c| Film::Publication(c.into())))
 }
 
+/// Un vocal se télécharge comme une vidéo sans image fixe.
+fn vocal(m: &Value) -> Option<Media> {
+    let k = media(Genre::Audio, &m["audio_src"], &Value::Null, &Value::Null)?;
+    let largeur = texte(&m["duration"]).parse::<f64>().map_or(0, |d| d as u32);
+    Some(Media { largeur, reference: format!("{SEPARE}{}", k.reference), ..k })
+}
+
 /// Fait d'une image fixe une vidéo à lire.
 fn avec_film(m: Media, f: Option<Film>) -> Media {
     let suite = match f {
@@ -131,6 +138,7 @@ pub fn contenu(i: &Value) -> Option<(String, Option<Media>)> {
         "action_log" | "video_call_event" | "" => return None,
         "media" | "raven_media" => "[photo ou vidéo]",
         "voice_media" => "[vocal]",
+        "sticker" => "[autocollant]",
         "animated_media" => "[GIF]",
         "reel_share" | "story_share" | "xma_story_share" | "xma_reel_mention" => "[story]",
         "clip" | "xma_clip" | "xma_reel_share" => "[reel]",
@@ -150,12 +158,16 @@ pub fn contenu(i: &Value) -> Option<(String, Option<Media>)> {
         let direct = match genre {
             "media" => photo_ou_video(&i["media"]),
             "raven_media" => photo_ou_video(&i["visual_media"]["media"]),
+            "sticker" => media(Genre::Image, &i["sticker"]["url"], &i["sticker"]["width"], &i["sticker"]["height"]),
+            "voice_media" => vocal(&i["voice_media"]["media"]["audio"]),
             "animated_media" => {
                 media(Genre::Gif, &g["webp"], &g["width"], &g["height"]).or_else(|| media(Genre::Gif, &g["url"], &g["width"], &g["height"]))
             }
             _ => None,
         };
         if direct.is_some() {
+            let musique = net(&i["sticker"]["musique"]);
+            let mot = if musique.is_empty() { mot } else { format!("Musique : {musique}") };
             return Some((mot, direct));
         }
         if let Some((nom, Some(m), auteur, legende)) = partage(i, genre) {
@@ -166,6 +178,27 @@ pub fn contenu(i: &Value) -> Option<(String, Option<Media>)> {
         }
     }
     Some((if mot.is_empty() { etiquette.into() } else { format!("{etiquette} {mot}") }, None))
+}
+
+/// Photos et vidéos envoyées dans le même message, après la première : Lazarus en fait autant de messages.
+pub fn suite(i: &Value) -> Vec<(String, Option<Media>)> {
+    // Leur rang s'écrit sur deux chiffres.
+    const MAX: usize = 99;
+    if i["item_type"] != "media" || ephemere(i) {
+        return vec![];
+    }
+    let l = i["suite"].as_array().into_iter().flatten().take(MAX);
+    l.map(|p| photo_ou_video(p).map_or(("[photo ou vidéo]".into(), None), |m| (String::new(), Some(m)))).collect()
+}
+
+/// Identifiant d'une de ces pièces ; il se range juste après celui du message.
+pub fn id_piece(id: &str, rang: usize) -> String {
+    format!("{id}#{rang:02}")
+}
+
+/// Le message auquel une pièce appartient, seul connu d'Instagram.
+pub fn id_message(id: &str) -> &str {
+    id.split_once('#').map_or(id, |x| x.0)
 }
 
 pub const COEUR: &str = "❤\u{fe0f}";
@@ -238,6 +271,16 @@ mod tests {
             {"url": "https://media1.giphy.com/a.gif", "webp": "https://media1.giphy.com/a.webp", "width": "356", "height": "200"}}}});
         let g = c(g).1.unwrap();
         assert_eq!((g.genre, g.largeur, g.reference.as_str()), (Genre::Gif, 356, "https://media1.giphy.com/a.webp"));
+    }
+
+    #[test]
+    fn vocaux() {
+        let v = |mode: Value| json!({"item_type": "voice_media", "is_shh_mode": mode, "voice_media": {"media": {"audio": {"audio_src": "https://a.fbcdn.net/v.mp4", "duration": 2500}}}});
+        let (t, m) = c(v(json!(false)));
+        let m = m.unwrap();
+        assert_eq!((t.as_str(), m.genre, m.largeur, m.hauteur), ("", Genre::Audio, 2500, 0));
+        assert_eq!(film(&m.reference), Some(Film::Adresse("https://a.fbcdn.net/v.mp4".into())));
+        assert_eq!(c(v(json!(true))), ("[vocal]".into(), None));
     }
 
     #[test]

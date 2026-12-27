@@ -1,8 +1,10 @@
 //! Images à l'écran : décodage en arrière-plan, textures bornées, animations, photos de profil, vue agrandie.
+use super::vocal::{self, Vocaux, minutes};
 use super::{icone, motion, theme};
 use crate::decodage::{self, Piece};
 use crate::lecteur::Lecteur;
 use eframe::egui::{self, Color32, Id, Rect, Sense, Stroke, TextureHandle, Vec2, pos2, vec2};
+use lazarus_core::base::Present;
 use lazarus_core::connecteur::{Commande, EtatConnexion};
 use lazarus_core::liens::{Apercu, Lien};
 use lazarus_core::medias::Medias;
@@ -105,6 +107,7 @@ pub struct Galerie {
     grand: Option<String>,
     lecteur: Option<Lecteur>,
     muet: bool,
+    pub vocaux: Vocaux,
     pub avis: Option<String>,
 }
 
@@ -126,6 +129,7 @@ impl Galerie {
             });
         }
         Self {
+            vocaux: Vocaux::new(medias.clone()),
             medias,
             cache: HashMap::new(),
             file,
@@ -152,6 +156,10 @@ impl Galerie {
 
     /// À appeler une fois par image : reçoit les décodages finis et libère ce qui n'est plus vu.
     pub fn relever(&mut self, ctx: &egui::Context) {
+        self.vocaux.relever(ctx);
+        if let Some(t) = self.vocaux.avis.take() {
+            self.avis = Some(t);
+        }
         let t = ctx.input(|i| i.time);
         for (cle, r) in self.rx.try_iter() {
             let e = match r {
@@ -221,6 +229,7 @@ impl Galerie {
     /// Une autre conversation est affichée : une vidéo qui finit d'arriver ne doit plus s'ouvrir seule.
     pub fn quitter(&mut self) {
         self.attendu = None;
+        self.vocaux.taire();
     }
 
     fn est_film(&mut self, f: &str) -> bool {
@@ -234,6 +243,7 @@ impl Galerie {
 
     fn montrer(&mut self, ctx: &egui::Context, f: &str) {
         self.lecteur = None;
+        self.vocaux.taire();
         if self.est_film(f)
             && let Some(p) = self.medias.chemin(f)
         {
@@ -390,9 +400,15 @@ impl Galerie {
         if self.photo(ui, centre, d, photo) {
             return;
         }
-        let nom = if c.groupe { &m.auteur } else { &c.titre };
-        ui.painter().circle_filled(centre, d / 2.0, teinte(nom));
-        ui.painter().text(centre, egui::Align2::CENTER_CENTER, initiales(nom), theme::bold(d * 0.4), Color32::WHITE);
+        pastille(ui, centre, d, if c.groupe { &m.auteur } else { &c.titre });
+    }
+
+    /// Membre d'un groupe, dans sa fiche : sa photo, ou ses initiales.
+    pub fn participant(&mut self, ui: &egui::Ui, centre: egui::Pos2, d: f32, r: Reseau, p: &Present, nom: &str) {
+        self.demander_photo(&IdConv::new(r, p.qui.adresse.as_str()), p.photo.is_some());
+        if !self.photo(ui, centre, d, p.photo.as_deref()) {
+            pastille(ui, centre, d, nom);
+        }
     }
 
     /// Faux : pas de photo, ou pas encore prête.
@@ -410,6 +426,9 @@ impl Galerie {
 
     /// Place d'un média dans une bulle large de `max` au plus.
     pub fn place(&self, k: &Media, max: f32) -> Vec2 {
+        if k.genre == Genre::Audio {
+            return vocal::place(max);
+        }
         let max = vec2(max.min(340.0), 360.0);
         let connue = k.fichier.as_ref().and_then(|f| match self.cache.get(&(f.clone(), Taille::de(k.genre))) {
             Some(Entree::Prete(p)) => p.trames.first().map(|t| t.0.size_vec2()),
@@ -427,6 +446,9 @@ impl Galerie {
 
     /// Dessine le média d'un message : image, animation, ou de quoi le télécharger.
     pub fn media(&mut self, ui: &mut egui::Ui, m: &Message, k: &Media, place: Vec2) {
+        if k.genre == Genre::Audio && k.fichier.is_some() {
+            return self.vocal(ui, k, place);
+        }
         let (r, rep) = ui.allocate_exact_size(place, Sense::click());
         let mut nom = k.genre.nom().to_string();
         if !m.texte.is_empty() {
@@ -480,7 +502,12 @@ impl Galerie {
             }
             None if self.echecs.contains(&cle) => {
                 texte(
-                    &format!("{} non téléchargée", if k.genre == Genre::Gif { "Animation" } else { k.genre.nom() }),
+                    match k.genre {
+                        Genre::Image => "Photo non téléchargée",
+                        Genre::Gif => "Animation non téléchargée",
+                        Genre::Video => "Vidéo non téléchargée",
+                        Genre::Audio => "Message vocal non téléchargé",
+                    },
                     -10.0,
                     theme::MUTED(),
                 );
@@ -499,6 +526,10 @@ impl Galerie {
                 texte("Vidéo", -10.0, theme::MUTED());
                 texte("Télécharger", 12.0, theme::ACCENT());
             }
+            None if k.genre == Genre::Audio && k.largeur > vocal::LONG && !self.demandes.contains(&cle) && !clic => {
+                texte(&format!("Son de {}", minutes(f64::from(k.largeur) / 1000.0)), -10.0, theme::MUTED());
+                texte("Télécharger", 12.0, theme::ACCENT());
+            }
             None => {
                 if self.demandes.insert(cle.clone()) {
                     let c = Commande::ChargerMedia { conv: m.conv.id.clone(), id: m.id.clone(), media: k.clone() };
@@ -512,6 +543,15 @@ impl Galerie {
         }
         if rep.has_focus() {
             ui.painter().rect_stroke(r, 10.0, Stroke::new(2.0, theme::ACCENT()), egui::StrokeKind::Inside);
+        }
+    }
+
+    /// Message vocal à écouter : dans une bulle, ou avant de l'envoyer.
+    pub fn vocal(&mut self, ui: &mut egui::Ui, k: &Media, place: Vec2) {
+        let Some(f) = &k.fichier else { return };
+        let file = |t| drop(self.file.send(t));
+        if self.vocaux.bulle(ui, place, f, k.largeur, file) {
+            self.enregistrer(f);
         }
     }
 
@@ -534,6 +574,11 @@ impl Galerie {
         if let Some((id, t)) = self.trame(ui.ctx(), nom, Taille::Avatar) {
             egui::Image::new((id, t)).corner_radius(d / 2.0).paint_at(ui, r);
         }
+    }
+
+    pub fn agrandir(&mut self, fichier: String) {
+        self.fermer();
+        self.grand = Some(fichier);
     }
 
     pub fn agrandie(&self) -> bool {
@@ -748,7 +793,9 @@ impl Galerie {
 
     #[cfg(target_os = "android")]
     pub fn choisir(&self, ctx: &egui::Context, but: But) {
-        self.preparer(ctx, but, move || crate::fichiers::choisir(but == But::Message).map(lire_copie));
+        use crate::fichiers::Quoi;
+        let quoi = if but == But::Message { Quoi::ImagesEtVideos } else { Quoi::Images };
+        self.preparer(ctx, but, move || crate::fichiers::choisir(quoi).map(lire_copie));
     }
 
     /// Image envoyée par le clavier d'Android. Sans conversation ouverte (`garder` faux), elle est seulement effacée.
@@ -815,6 +862,13 @@ fn lecture(ui: &egui::Ui, r: Rect) {
 }
 
 /// Deux lettres au plus ; pour un numéro, ses deux derniers chiffres.
+fn pastille(ui: &egui::Ui, centre: egui::Pos2, d: f32, nom: &str) {
+    let t = initiales(nom);
+    super::polices::voir(&t);
+    ui.painter().circle_filled(centre, d / 2.0, teinte(nom));
+    ui.painter().text(centre, egui::Align2::CENTER_CENTER, t, theme::bold(d * 0.4), Color32::WHITE);
+}
+
 fn initiales(nom: &str) -> String {
     let mut l = nom.split_whitespace().filter_map(|m| m.chars().find(|c| c.is_alphabetic()));
     if let Some(a) = l.next() {
@@ -857,11 +911,6 @@ fn peindre(ui: &egui::Ui, id: egui::TextureId, r: Rect, quarts: u8) {
     }
     m.indices = vec![0, 1, 2, 0, 2, 3];
     ui.painter().add(egui::Shape::mesh(m));
-}
-
-fn minutes(s: f64) -> String {
-    let s = s.max(0.0) as u64;
-    format!("{}:{:02}", s / 60, s % 60)
 }
 
 /// En dessous, la barre de position a sa propre ligne.

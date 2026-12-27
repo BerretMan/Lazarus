@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use whatsapp_rust::download::MediaType;
-use whatsapp_rust::media::{self, DocumentOptions, ImageOptions, VideoOptions};
+use whatsapp_rust::media::{self, AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::message_ref::{MessageId, MessageRef};
 use whatsapp_rust::wacore::webp;
@@ -211,6 +211,10 @@ pub enum Forme {
     Video {
         gif: bool,
     },
+    Vocal {
+        secondes: u32,
+        onde: Vec<u8>,
+    },
     /// Animation que l'on n'a pas su convertir en MP4 : jointe telle quelle, elle reste animée.
     Fichier {
         mime: &'static str,
@@ -224,6 +228,7 @@ impl Forme {
             Forme::Photo { .. } => MediaType::Image,
             Forme::Video { gif: true } => MediaType::Gif,
             Forme::Video { gif: false } => MediaType::Video,
+            Forme::Vocal { .. } => MediaType::Audio,
             Forme::Fichier { .. } => MediaType::Document,
         }
     }
@@ -237,6 +242,13 @@ pub struct Pret {
 
 /// Le contenu décide du type, pas ce qui est annoncé. `None` : format non pris en charge.
 pub fn preparer(octets: Vec<u8>, genre: Genre) -> Option<Pret> {
+    if genre == Genre::Audio {
+        let son = lazarus_vocal::lire(&octets).ok().filter(|_| lazarus_vocal::est_ogg(&octets))?;
+        // WhatsApp attend 64 points, de 0 à 100.
+        let onde = son.onde(64).into_iter().map(|x| (x * 100.0) as u8).collect();
+        let secondes = son.millisecondes().div_ceil(1000);
+        return Some(Pret { octets, forme: Forme::Vocal { secondes, onde }, vignette: None });
+    }
     if octets.get(4..8) == Some(b"ftyp") {
         let quicktime = octets.get(8..12) == Some(b"qt  ");
         return (!quicktime).then_some(Pret { octets, forme: Forme::Video { gif: genre == Genre::Gif }, vignette: None });
@@ -334,6 +346,12 @@ fn message(
             }
             m
         }
+        Forme::Vocal { secondes, onde } => {
+            let mut o = AudioOptions::default();
+            (o.mimetype, o.ptt) = (Some(lazarus_vocal::MIME.into()), Some(true));
+            (o.duration_seconds, o.waveform) = (Some(secondes), Some(onde));
+            media::audio_message(r, o)
+        }
         Forme::Fichier { mime, nom } => {
             let mut o = DocumentOptions::default();
             (o.caption, o.jpeg_thumbnail) = (legende, vignette);
@@ -348,6 +366,19 @@ mod tests {
     use super::*;
     use image::{Delay, Frame, Rgba, RgbaImage};
     use lazarus_core::modele::Reseau;
+
+    #[test]
+    fn vocal() {
+        let son: Vec<f32> = (0..72_000).map(|i| (i as f32 * 0.03).sin() * i as f32 / 72_000.0).collect();
+        let o = lazarus_vocal::coder(&son).unwrap();
+        let p = preparer(o.clone(), Genre::Audio).unwrap();
+        assert!(p.octets == o && p.forme.type_media() == MediaType::Audio, "part tel quel");
+        let Forme::Vocal { secondes, onde } = p.forme else { panic!() };
+        assert_eq!((secondes, onde.len(), onde.iter().max()), (2, 64, Some(&100)));
+        assert!(onde[5] < onde[60]);
+        // Un son que WhatsApp ne lirait pas.
+        assert!(preparer(b"RIFF....WAVEfmt ".to_vec(), Genre::Audio).is_none());
+    }
 
     fn uni(l: u32, h: u32, p: [u8; 4]) -> DynamicImage {
         DynamicImage::ImageRgba8(RgbaImage::from_pixel(l, h, Rgba(p)))

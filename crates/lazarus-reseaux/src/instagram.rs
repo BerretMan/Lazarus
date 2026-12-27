@@ -14,7 +14,7 @@ use contenu::{Film, contenu, reactions};
 use graphql::{Jetons, Operation};
 use lazarus_core::connecteur::{Commande, Demande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::ecrire_prive;
-use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau};
+use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Participant, Reseau};
 use lazarus_core::pilote::{Fin, Ordres, Reponse, Session, echec, questionner};
 use medias::{Rate, Telechargeur, identifiant};
 use reqwest::{Url, header, redirect};
@@ -273,17 +273,19 @@ impl Api {
     }
 
     /// Dépose une image ou une vidéo, comme le site avant de l'envoyer, et rend son numéro. Personne ne la voit encore.
-    async fn deposer(&mut self, octets: Vec<u8>, genre: Genre) -> Result<String, Panne> {
-        let mut r = self.depot(&octets, genre).await;
+    /// `onde` : courbe d'un message vocal, telle que le site l'attend.
+    async fn deposer(&mut self, octets: Vec<u8>, genre: Genre, onde: &str) -> Result<String, Panne> {
+        let mut r = self.depot(&octets, genre, onde).await;
         if r == Err(Panne::Jetons) {
             self.jetons = Self::page(&self.http, &self.site, &self.acces).await?;
-            r = self.depot(&octets, genre).await;
+            r = self.depot(&octets, genre, onde).await;
         }
         self.confirmer("dépôt de fichier", r).await
     }
 
-    async fn depot(&self, octets: &[u8], genre: Genre) -> Result<String, Panne> {
+    async fn depot(&self, octets: &[u8], genre: Genre, onde: &str) -> Result<String, Panne> {
         let (ou, nom, mime) = match genre {
+            Genre::Audio => ("messenger_audio", "audio.wav", "audio/wav"),
             Genre::Video => ("messenger_video", "video.mp4", "video/mp4"),
             Genre::Gif => ("messenger_gif", "image.gif", "image/gif"),
             _ if octets.starts_with(b"\x89PNG") => ("messenger_image", "image.png", "image/png"),
@@ -292,10 +294,15 @@ impl Api {
         let hote = if self.site == SITE { DEPOT } else { &self.site };
         let mut u = Url::parse(&format!("{hote}/{ou}/{}", uuid())).map_err(|_| Panne::Passagere(INATTENDU.into()))?;
         u.query_pairs_mut().extend_pairs(self.jetons.base());
-        let r = self
+        let (sorte, valeur) = match genre {
+            Genre::Audio => ("audio_type", "fb_voice_message"),
+            Genre::Video => ("video_type", "FILE_ATTACHMENT"),
+            _ => ("image_type", "FILE_ATTACHMENT"),
+        };
+        let mut r = self
             .http
             .post(u)
-            .timeout(Duration::from_secs(if genre == Genre::Video { 900 } else { 120 }))
+            .timeout(Duration::from_secs(if matches!(genre, Genre::Video | Genre::Audio) { 900 } else { 120 }))
             .header(header::COOKIE, Self::cookies(&self.acces)?)
             .header(header::ORIGIN, SITE)
             .header(header::REFERER, format!("{SITE}/"))
@@ -304,11 +311,14 @@ impl Api {
             .header("x-entity-length", octets.len())
             .header("offset", "0")
             .header("ig-u-ds-user-id", self.acces.compte())
-            .header(if genre == Genre::Video { "video_type" } else { "image_type" }, "FILE_ATTACHMENT")
+            .header(sorte, valeur)
             .header("sec-fetch-dest", "empty")
             .header("sec-fetch-mode", "cors")
             .header("sec-fetch-site", "same-site")
             .body(octets.to_vec());
+        if !onde.is_empty() {
+            r = r.header("waveform_data", onde);
+        }
         let (status, lieu, b) = Self::lire(r).await?;
         let v = juger(status, &lieu, &b)?;
         let id = [&v["media_id_str"], &v["media_id"]].map(texte).into_iter().find(|i| chiffres(i));
@@ -461,6 +471,19 @@ impl Session for Instagram {
 }
 
 /// À qui revient un téléchargement terminé.
+/// Le site envoie du WAV, avec dix points par seconde pour dessiner la courbe.
+fn vocal(o: &[u8]) -> Option<(Vec<u8>, String)> {
+    const POINTS: usize = 10;
+    // Au-delà, les en-têtes de la requête seraient trop longs : la courbe est alors plus grossière.
+    const MAX_POINTS: usize = 600;
+    let s = lazarus_vocal::lire(o).ok()?;
+    let secondes = s.millisecondes() as f64 / 1000.0;
+    let n = ((secondes * POINTS as f64) as usize).clamp(1, MAX_POINTS);
+    let l: Vec<f64> = s.onde(n).into_iter().map(|x| (f64::from(x) * 100.0).round() / 100.0).collect();
+    let taux = (n as f64 / secondes.max(0.1)).round().max(1.0);
+    Some((s.wav(), serde_json::json!({"amplitudes": l, "sampling_freq": taux as u32}).to_string()))
+}
+
 enum Pour {
     /// `film` : la vidéo, et non l'image.
     Message {
@@ -535,6 +558,10 @@ struct Vie {
     douteuses: HashMap<String, bool>,
     /// Relectures ratées de chaque conversation : au bout de quelques-unes, on n'insiste plus.
     ratees: HashMap<String, u8>,
+    /// Participants déjà annoncés, par conversation.
+    presents: HashMap<String, Vec<Participant>>,
+    /// Combien de photos et de vidéos suivent la première, par message.
+    pieces: HashMap<String, usize>,
     /// Second identifiant des conversations, que demande l'accusé de lecture.
     igids: HashMap<String, String>,
     /// Date du plus récent message à la connexion : rien d'antérieur n'est une nouveauté.
@@ -569,6 +596,8 @@ impl Vie {
             verifies: HashSet::new(),
             douteuses: HashMap::new(),
             ratees: HashMap::new(),
+            presents: HashMap::new(),
+            pieces: HashMap::new(),
             igids: HashMap::new(),
             depart: 0,
         }
@@ -616,7 +645,9 @@ impl Vie {
                     Some(Commande::Envoyer { conv, texte, local, media: None }) => self.envoyer(conv, texte, local).await,
                     Some(Commande::ChargerMedia { conv, id, media }) => {
                         if self.en_cours.insert((conv.clone(), id.clone())) {
-                            self.telecharger(Pour::Message { conv, id, reference: media.reference.clone(), relu: false, film: false }, media.reference);
+                            // Un vocal n'a pas d'image fixe : c'est lui que l'on veut.
+                            let film = media.genre == Genre::Audio;
+                            self.telecharger(Pour::Message { conv, id, reference: media.reference.clone(), relu: false, film }, media.reference);
                         }
                         Ok(())
                     }
@@ -681,11 +712,22 @@ impl Vie {
             l.remove(&id);
         }
         self.retires.insert(id.clone());
+        for n in 1..=self.pieces.remove(&id).unwrap_or(0) {
+            self.e.emettre(Evenement::Supprime { conv: Some(conv.into()), id: contenu::id_piece(&id, n) });
+        }
         self.e.emettre(Evenement::Supprime { conv: Some(conv.into()), id });
     }
 
     /// L'interface a déjà affiché la réaction : en cas d'échec, on remet ce qu'Instagram montre.
-    async fn reagir(&mut self, conv: String, id: String, emoji: String) -> Result<(), Panne> {
+    async fn reagir(&mut self, conv: String, mut id: String, emoji: String) -> Result<(), Panne> {
+        // Instagram ne connaît que le message entier : la réaction va sur sa première image.
+        let entier = contenu::id_message(&id).to_string();
+        if entier != id {
+            let pose = |id: String, emoji: String| Evenement::Reaction { conv: conv.clone(), id, auteur: String::new(), emoji };
+            self.e.emettre(pose(id, String::new()));
+            self.e.emettre(pose(entier.clone(), emoji.clone()));
+            id = entier;
+        }
         let connues = self.connus.get(&conv).and_then(|l| l.get(&id)).and_then(|c| c.reactions.clone());
         let mienne = connues.iter().flatten().find(|r| r.2).map(|r| r.0.clone());
         let r = if !chiffres(&conv) || id.starts_with("local:") {
@@ -775,7 +817,8 @@ impl Vie {
         for id in absents {
             if page {
                 self.retirer(conv, id);
-            } else if self.verifies.insert(id) {
+            // Marque à part : une image a déjà été vérifiée une fois, à son arrivée.
+            } else if self.verifies.insert(format!("{id} absent")) {
                 self.douteuses.entry(conv.into()).or_insert(false);
             }
         }
@@ -886,6 +929,11 @@ impl Vie {
                 if let Some((_, Some(m))) = contenu(i) {
                     r.adresses.insert(texte(&i["item_id"]), m.reference);
                 }
+                for (n, (_, m)) in contenu::suite(i).into_iter().enumerate() {
+                    if let Some(m) = m {
+                        r.adresses.insert(contenu::id_piece(&texte(&i["item_id"]), n + 1), m.reference);
+                    }
+                }
             }
             r.suite = Some(texte(&f["oldest_cursor"])).filter(|c| f["has_older"] == true && !c.is_empty() && c.len() < 500);
             r.pages += 1;
@@ -933,7 +981,14 @@ impl Vie {
 
     /// Le site dépose d'abord l'image, puis l'envoie par son numéro. Il n'y a pas de légende : `Hub` l'envoie à part.
     async fn envoyer_image(&mut self, conv: String, local: String, m: Media) -> Result<(), Panne> {
-        let octets = m.fichier.as_deref().and_then(|f| self.e.medias().lire(f).ok());
+        let mut octets = m.fichier.as_deref().and_then(|f| self.e.medias().lire(f).ok());
+        let mut onde = String::new();
+        if m.genre == Genre::Audio {
+            let o = octets.take().unwrap_or_default();
+            if let Some((o, c)) = tokio::task::spawn_blocking(move || vocal(&o)).await.ok().flatten() {
+                (octets, onde) = (Some(o), c);
+            }
+        }
         // Une animation WebP passerait pour une vidéo.
         let convient = |o: &Vec<u8>| match m.genre {
             Genre::Gif => o.starts_with(b"GIF8"),
@@ -943,7 +998,7 @@ impl Vie {
         let Some(octets) = octets.filter(convient) else {
             echec(&self.e, conv, local);
             self.e.emettre(Evenement::Avis(
-                "Fichier non envoyé : Instagram n'accepte que les photos, les vidéos MP4 et les vrais GIF.".into(),
+                "Fichier non envoyé : Instagram n'accepte que les photos, les vidéos MP4, les vrais GIF et les messages vocaux.".into(),
             ));
             return Ok(());
         };
@@ -952,7 +1007,7 @@ impl Vie {
             return Ok(());
         }
         let contexte = contexte();
-        let r = match self.api.deposer(octets, m.genre).await {
+        let r = match self.api.deposer(octets, m.genre, &onde).await {
             Ok(fichier) => self.api.appel(&graphql::IMAGE, &graphql::envoi_image(&conv, &fichier, &contexte)).await,
             Err(p) => Err(p),
         };
@@ -1052,6 +1107,20 @@ impl Vie {
             self.e.emettre(Evenement::LuAilleurs { conv: conv.clone() });
         }
 
+        let personne = |u: &Value| {
+            let (pk, pseudo) = (texte(&u["pk"]), texte(&u["username"]));
+            Participant {
+                adresse: format!("u/{pk}"),
+                nom: gens.get(&pk).cloned().unwrap_or_default(),
+                pseudo: if pseudo.is_empty() { pseudo } else { format!("@{pseudo}") },
+            }
+        };
+        let liste: Vec<Participant> = f["users"].as_array().into_iter().flatten().map(personne).collect();
+        if !liste.is_empty() && self.presents.get(&conv) != Some(&liste) {
+            self.presents.insert(conv.clone(), liste.clone());
+            self.e.emettre(Evenement::Participants { conv: conv.clone(), liste });
+        }
+
         // Un groupe a parfois une image ; à deux, c'est la photo de l'autre.
         let photo = match &f["users"][0] {
             _ if groupe => contenu::image(&f["thread_image"], Genre::Image).map(|m| m.reference),
@@ -1102,7 +1171,20 @@ impl Vie {
                 etat: Etat::Envoye,
                 media,
             };
+            let suite = contenu::suite(i);
+            if !suite.is_empty() {
+                self.pieces.insert(msg.id.clone(), suite.len());
+            }
+            let suite: Vec<Message> = suite
+                .into_iter()
+                .enumerate()
+                .map(|(n, (texte, media))| Message { id: contenu::id_piece(&msg.id, n + 1), texte, media, ..msg.clone() })
+                .collect();
             self.e.emettre(Evenement::Message { msg, nouveau: !histoire && !de_moi && micros(i) > self.depart });
+            // Un seul message reçu : une seule notification.
+            for msg in suite {
+                self.e.emettre(Evenement::Message { msg, nouveau: false });
+            }
         }
         // Après les messages : une réaction ne s'attache qu'à un message déjà enregistré.
         for i in items.iter().filter(|i| page || i["item_type"] == "text") {
@@ -1115,7 +1197,11 @@ impl Vie {
         if let (false, Some(autre)) = (groupe, gens.keys().next()) {
             let vu = date(&f["last_seen_at"][autre]["timestamp"]);
             for i in items.iter().filter(|i| texte(&i["user_id"]) == moi && date(&i["timestamp"]) <= vu) {
-                self.e.emettre(Evenement::Accuse { conv: conv.clone(), local: texte(&i["item_id"]), distant: None, etat: Etat::Lu });
+                let id = texte(&i["item_id"]);
+                let pieces = self.pieces.get(&id).copied().unwrap_or(0);
+                for local in (1..=pieces).map(|n| contenu::id_piece(&id, n)).chain([id.clone()]) {
+                    self.e.emettre(Evenement::Accuse { conv: conv.clone(), local, distant: None, etat: Etat::Lu });
+                }
             }
         }
     }
@@ -1253,6 +1339,14 @@ mod tests {
             let bas = req.to_lowercase();
             let (type_mime, genre, fin) = match ou {
                 "messenger_video" => ("x-entity-type: video/mp4", "video_type: file_attachment", "ftypisom"),
+                "messenger_audio" => {
+                    assert!(
+                        bas.contains(r#"waveform_data: {"amplitudes":[0."#)
+                            && bas.contains(r#"],"sampling_freq":10}"#)
+                            && bas.contains("wavefmt ")
+                    );
+                    ("x-entity-type: audio/wav", "audio_type: fb_voice_message", "")
+                }
                 _ => ("x-entity-type: image/", "image_type: file_attachment", "GIF89a"),
             };
             for h in ["offset: 0", "x-entity-length: ", type_mime, "ig-u-ds-user-id: 1000", genre] {
@@ -1532,6 +1626,51 @@ mod tests {
         let film = Media { genre: Genre::Video, ..piece(&hub, b"\0\0\0\x08ftypisom").unwrap() };
         hub.envoyer_media(&c, "", Some(film)).unwrap();
         attendre(&mut hub, "vidéo déposée", |_, _| vue("messenger_video") == 1 && vue("Mutation") == 3).await;
+        // Un message vocal part en WAV, avec sa courbe.
+        let vocal = lazarus_vocal::coder(&[0.0; 9_600]).unwrap();
+        let fichier = hub.medias().ranger(Reseau::Instagram, &vocal).unwrap();
+        hub.envoyer_media(&c, "", Some(Media::vocal(fichier, 200))).unwrap();
+        attendre(&mut hub, "vocal déposé", |_, _| vue("messenger_audio") == 1 && vue("Mutation") == 4).await;
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Plusieurs photos et vidéos dans un même message : toutes se voient, mais Instagram n'y voit qu'un message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plusieurs_medias_dans_un_message() {
+        let etat = Arc::new(Mutex::new(Site { images: ["un", "trois"].map(String::from).into(), ..Default::default() }));
+        let url = site(etat.clone()).await;
+        let piece = |genre: &str, x: &str| {
+            json!({"__typename": genre, "preview_cdn_url": format!("{url}/img/{x}"),
+            "attachment_cdn_url": format!("{url}/img/{x}"), "preview_width": 640, "preview_height": 480})
+        };
+        let mut lot = photo("4", 4000, "");
+        lot["content"] = json!({"__typename": "SlideMessageMultiMediaContent", "ordered_photo_video_attachments":
+            [piece("XFBSlideAttachment", "un"), piece("XFBSlideVideoAttachment", "deux"), piece("XFBSlideAttachment", "trois")]});
+        etat.lock().unwrap().items = vec![recu("5", 5000, "voilà"), lot, recu("3", 3000, "attends")];
+        let (mut hub, d) = relier(&url).await;
+        let c = IdConv::new(Reseau::Instagram, "77");
+        let ids = |h: &Hub| h.base().messages(&c, 9).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
+        attendre(&mut hub, "lot", |h, _| ids(h) == ["3", "4", "4#01", "4#02", "5"]).await;
+        let media = |h: &Hub, id: &str| h.base().message(&c, id).unwrap().unwrap().media.unwrap();
+        assert_eq!(["4", "4#01", "4#02"].map(|i| media(&hub, i).genre), [Genre::Image, Genre::Video, Genre::Image]);
+        assert!(hub.base().message(&c, "4").unwrap().unwrap().texte.is_empty());
+
+        // Adresse expirée : la bonne pièce est retrouvée.
+        let vieux = Media { reference: format!("{url}/img/expiree"), ..media(&hub, "4#02") };
+        hub.commander(Reseau::Instagram, Commande::ChargerMedia { conv: "77".into(), id: "4#02".into(), media: vieux });
+        attendre(&mut hub, "troisième image", |h, _| media(h, "4#02").fichier.is_some()).await;
+        assert_eq!(hub.medias().lire(&media(&hub, "4#02").fichier.unwrap()).unwrap(), b"GIF89a trois");
+
+        // Une réaction sur une pièce va au message entier.
+        hub.reagir(&c, "4#02", "😂").unwrap();
+        let notes = |h: &Hub, id: &str| h.base().notes(&c).unwrap().remove(id).unwrap_or_default().reactions.len();
+        attendre(&mut hub, "réaction", |h, _| (notes(h, "4"), notes(h, "4#02")) == (1, 0)).await;
+        let chez_eux = || etat.lock().unwrap().items[1]["reactions"].to_string().contains("😂");
+        attendre(&mut hub, "réaction envoyée", |_, _| chez_eux()).await;
+
+        // Retiré par l'autre : tout part.
+        etat.lock().unwrap().items.remove(1);
+        attendre(&mut hub, "retrait", |h, _| ids(h) == ["3", "5"]).await;
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -1666,6 +1805,8 @@ mod tests {
         attendre(&mut hub, "membre", |h, _| h.base().membres(&g).unwrap().contains_key("Noor")).await;
         let (adresse, photo) = hub.base().membres(&g).unwrap().remove("Noor").unwrap();
         assert_eq!(photo, None, "rien sans demande");
+        let l = hub.base().participants(&g).unwrap();
+        assert_eq!(l.iter().map(|p| (p.qui.nom.as_str(), p.qui.pseudo.as_str())).collect::<Vec<_>>(), [("Noor", "@noor")]);
         hub.commander(Reseau::Instagram, Commande::ChargerAvatar { conv: adresse });
         attendre(&mut hub, "photo", |h, _| h.base().membres(&g).unwrap()["Noor"].1.is_some()).await;
         std::fs::remove_dir_all(d).unwrap();

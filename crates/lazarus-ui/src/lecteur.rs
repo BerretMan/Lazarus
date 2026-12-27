@@ -1,4 +1,5 @@
 //! Lecture d'une vidéo MP4 : images H.264 décodées à l'avance dans un fil, son AAC dans un autre, une seule horloge.
+//! `Voix` lit de la même façon un message vocal, sans image.
 use crate::decodage::{Piste, pixels};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, Vec2, vec2};
@@ -31,8 +32,20 @@ impl Horloge {
 #[derive(Default)]
 struct Son {
     taux: f64,
-    /// Gauche et droite.
-    suite: Vec<[i16; 2]>,
+    /// Une, ou deux entrelacées.
+    voies: usize,
+    suite: Vec<i16>,
+}
+
+impl Son {
+    /// Gauche (0) ou droite (1), entre deux échantillons.
+    fn lire(&self, n: usize, reste: f32, cote: usize) -> f32 {
+        let k = cote.min(self.voies.max(1) - 1);
+        match self.suite.get((n + 1) * self.voies + k) {
+            Some(b) => (f32::from(self.suite[n * self.voies + k]) * (1.0 - reste) + f32::from(*b) * reste) / 32768.0,
+            None => 0.0,
+        }
+    }
 }
 
 struct Partage {
@@ -225,6 +238,92 @@ impl Lecteur {
     }
 }
 
+/// Message vocal en cours de lecture. S'arrête quand on le lâche.
+pub struct Voix {
+    p: Arc<Partage>,
+    /// Ce que dit le fil du son : `None`, pas encore prêt ; faux, rien à entendre.
+    pret: Arc<Mutex<Option<bool>>>,
+    duree: f64,
+    joue: bool,
+    attend: bool,
+}
+
+impl Drop for Voix {
+    fn drop(&mut self) {
+        self.p.arret.store(true, Relaxed);
+    }
+}
+
+impl Voix {
+    /// Commence à `t` secondes ; `duree` : celle du son entier.
+    pub fn ouvrir(chemin: std::path::PathBuf, t: f64, duree: f64, ctx: &egui::Context) -> Self {
+        let p = Arc::new(Partage {
+            horloge: Mutex::new(Horloge { base: t, depuis: None }),
+            saut: Mutex::default(),
+            arret: AtomicBool::new(false),
+            muet: AtomicBool::new(false),
+            sonore: AtomicBool::new(true),
+            son: Mutex::default(),
+        });
+        let pret = Arc::new(Mutex::new(None));
+        let (q, dire, ctx) = (p.clone(), pret.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let sortie = (|| {
+                let s = lazarus_vocal::lire(&std::fs::read(chemin).ok()?).ok()?;
+                *prendre(&q.son) = Son { taux: f64::from(s.taux), voies: 1, suite: s.suite };
+                haut_parleur(&q)
+            })();
+            *prendre(&dire) = Some(sortie.is_some());
+            ctx.request_repaint();
+            while sortie.is_some() && !q.arret.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        Self { p, pret, duree, joue: true, attend: true }
+    }
+
+    pub fn joue(&self) -> bool {
+        self.joue
+    }
+
+    pub fn attend(&self) -> bool {
+        self.attend
+    }
+
+    pub fn position(&self) -> f64 {
+        prendre(&self.p.horloge).position().min(self.duree)
+    }
+
+    pub fn basculer(&mut self) {
+        self.joue = !self.joue;
+        self.aller(self.position());
+    }
+
+    pub fn aller(&mut self, t: f64) {
+        let depuis = (self.joue && !self.attend).then(Instant::now);
+        *prendre(&self.p.horloge) = Horloge { base: t.clamp(0.0, self.duree), depuis };
+    }
+
+    /// À appeler à chaque passe. `Some` : fini ; faux si rien n'a pu être joué.
+    pub fn suivre(&mut self, ctx: &egui::Context) -> Option<bool> {
+        if self.attend {
+            match *prendre(&self.pret) {
+                None => return None,
+                Some(false) => return Some(false),
+                Some(true) => self.attend = false,
+            }
+            self.aller(self.position());
+        }
+        if self.joue {
+            if self.position() >= self.duree {
+                return Some(true);
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        None
+    }
+}
+
 enum Suite {
     Continuer,
     /// L'utilisateur est allé ailleurs dans la vidéo.
@@ -361,9 +460,9 @@ fn sonoriser(o: Arc<[u8]>, p: &Arc<Partage>) -> Option<()> {
         let mut b = SampleBuffer::<i16>::new(n, forme);
         b.copy_interleaved_ref(a);
         let mut s = prendre(&p.son);
-        s.taux = f64::from(forme.rate);
-        s.suite.extend(b.samples().chunks_exact(voies.max(1)).map(|v| [v[0], v[usize::from(voies > 1)]]));
-        let plein = s.suite.len() > MAX_SON * forme.rate as usize;
+        (s.taux, s.voies) = (f64::from(forme.rate), 2);
+        s.suite.extend(b.samples().chunks_exact(voies.max(1)).flat_map(|v| [v[0], v[usize::from(voies > 1)]]));
+        let plein = s.suite.len() > 2 * MAX_SON * forme.rate as usize;
         drop(s);
         if sortie.is_none() {
             sortie = Some(haut_parleur(p)?);
@@ -441,10 +540,7 @@ fn remplir<F: FnMut(f32, f32)>(p: &Partage, curseur: &mut f64, latence: f64, tau
     let muet = p.muet.load(Relaxed);
     for mut f in sortie {
         let (n, r) = (*curseur as usize, curseur.fract() as f32);
-        let v = |k: usize| match son.suite.get(n + 1) {
-            Some(b) if !muet => (f32::from(son.suite[n][k]) * (1.0 - r) + f32::from(b[k]) * r) / 32768.0,
-            _ => 0.0,
-        };
+        let v = |k: usize| if muet { 0.0 } else { son.lire(n, r, k) };
         f(v(0), v(1));
         *curseur += son.taux / taux;
     }
@@ -548,7 +644,7 @@ mod tests {
             muet: AtomicBool::new(false),
             sonore: AtomicBool::new(false),
             // Chaque échantillon vaut son rang : on lit l'instant joué.
-            son: Mutex::new(Son { taux: 1000.0, suite: (0..3000).map(|n| [n, n]).collect() }),
+            son: Mutex::new(Son { taux: 1000.0, voies: 2, suite: (0..3000).flat_map(|n| [n, n]).collect() }),
         };
         let mut c = 0.0;
         let mut tirer = |p: &Partage, n: usize| {

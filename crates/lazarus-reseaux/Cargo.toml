@@ -18,6 +18,7 @@ whatsapp = ["dep:whatsapp-rust", "dep:image", "dep:mp4", "dep:openh264"]
 lazarus-chiffre.workspace = true
 lazarus-core.workspace = true
 lazarus-synchro.workspace = true
+lazarus-vocal.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

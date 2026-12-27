@@ -2,12 +2,14 @@
 use crate::maj::Maj;
 use crate::ui::galerie::{But, Galerie, Ordre};
 use crate::ui::gifs::{self, Gifs};
-use crate::ui::{appareils, appel, comptes, emoji, fil, liste, parametres, theme};
+use crate::ui::{appareils, appel, comptes, emoji, extensions, fiche, fil, liste, parametres, polices, theme, vocal};
 use crate::{clavier, clipboard, fichiers, insets, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
+use lazarus_appel::dictee::{Dictee, Etape};
 use lazarus_appel::{Sortie, Telephone};
 use lazarus_core::base::{Contact, EtatContact};
 use lazarus_core::connecteur::Commande;
+use lazarus_core::extensions::{Extensions, Fonction};
 use lazarus_core::hub::Hub;
 use lazarus_core::invitation;
 use lazarus_core::liens::Apercu;
@@ -15,6 +17,7 @@ use lazarus_core::modele::{IdConv, Media, Message, Notes, Reseau};
 use lazarus_core::personnes::Personne;
 use lazarus_core::platform;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -37,16 +40,27 @@ pub struct App {
     notes: HashMap<String, Notes>,
     invitations: HashMap<String, fil::Invitation>,
     apercus: HashMap<String, Apercu>,
+    extensions: Extensions,
+    /// Textes des messages ouverts, là où une extension les change.
+    affiches: HashMap<String, String>,
+    /// Brouillon déjà passé aux extensions, et ce qu'elles en font.
+    partira: (String, Option<String>),
+    /// Lu par le fil du téléphone : les appels sont activés.
+    sonner: Arc<AtomicBool>,
     membres: HashMap<String, (String, Option<String>)>,
     /// Contact Lazarus de la conversation ouverte.
     contact: Option<Contact>,
     fiche: bool,
+    /// Lus quand la fiche est ouverte.
+    presents: fiche::Presents,
     /// Compte cherché dans la fiche, pour le regrouper.
     recherche: String,
     bloquer: bool,
     brouillon: String,
     /// Image prête à partir avec le prochain message.
     piece: Option<Media>,
+    /// Message vocal en cours d'enregistrement ; vrai : l'envoyer dès qu'il est prêt.
+    dictee: Option<(Dictee, bool)>,
     /// Message en cours de modification : la saisie contient son texte, le brouillon attend dans la base.
     modifie: Option<String>,
     galerie: Galerie,
@@ -79,10 +93,10 @@ fn nom_contact(noms: &Mutex<HashMap<String, String>>, id: &str) -> String {
     noms.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned().unwrap_or_else(|| "Contact Lazarus".into())
 }
 
-type Appels = (Telephone, mpsc::Receiver<Sortie>, Arc<Mutex<HashMap<String, String>>>);
+type Appels = (Telephone, mpsc::Receiver<Sortie>, Arc<Mutex<HashMap<String, String>>>, Arc<AtomicBool>);
 
 /// Les messages aux contacts et les notifications partent du fil du téléphone : la fenêtre peut être masquée.
-fn telephone(hub: &Hub, rt: tokio::runtime::Handle, deformer: bool) -> Appels {
+fn telephone(hub: &Hub, rt: tokio::runtime::Handle, deformer: bool, sonner: bool) -> Appels {
     let (tx, rx) = mpsc::channel();
     let noms = Arc::<Mutex<HashMap<String, String>>>::default();
     let (n, commander) = (noms.clone(), hub.commandeur(Reseau::Lazarus));
@@ -98,8 +112,14 @@ fn telephone(hub: &Hub, rt: tokio::runtime::Handle, deformer: bool) -> Appels {
         s => drop(tx.send(s)),
     });
     let standard = t.clone();
-    hub.ecouter_appels(move |n| standard.recevoir(n));
-    (t, rx, noms)
+    let sonner = Arc::new(AtomicBool::new(sonner));
+    let actif = sonner.clone();
+    hub.ecouter_appels(move |n| {
+        if actif.load(Relaxed) {
+            standard.recevoir(n);
+        }
+    });
+    (t, rx, noms, sonner)
 }
 
 impl App {
@@ -107,13 +127,22 @@ impl App {
     pub fn new(hub: Hub, rt: tokio::runtime::Handle) -> Self {
         let lu = |c: &str| hub.base().reglage(c).ok().flatten().unwrap_or_default();
         let (cle, th, app, sorte) = (Some(lu(gifs::CLE)), lu(parametres::THEME), lu(parametres::APPARENCE), lu(liste::SORTE));
-        let (telephone, appels, noms) = telephone(&hub, rt.clone(), lu(appel::DEFORMER) == "oui");
+        let extensions = Extensions::charger(hub.base()).unwrap_or_else(|e| {
+            log::error!("extensions : {e}");
+            Extensions::default()
+        });
+        let (telephone, appels, noms, sonner) = telephone(&hub, rt.clone(), lu(appel::DEFORMER) == "oui", extensions.a(Fonction::Appels));
         let mut a = Self {
+            extensions,
+            affiches: HashMap::new(),
+            partira: Default::default(),
+            sonner,
             telephone,
             appels,
             noms,
             galerie: Galerie::new(hub.medias().clone()),
             piece: None,
+            dictee: None,
             hub,
             personnes: vec![],
             active: None,
@@ -125,6 +154,7 @@ impl App {
             modifie: None,
             contact: None,
             fiche: false,
+            presents: HashMap::new(),
             recherche: String::new(),
             bloquer: false,
             brouillon: String::new(),
@@ -182,6 +212,19 @@ impl App {
             self.apercus = self.signaler(p);
             self.membres = self.signaler(g);
             self.invitations = self.lire_invitations();
+            self.affiches.clear();
+            for m in self.messages.iter().filter(|m| !self.invitations.contains_key(&m.id)) {
+                if let Some(t) = self.extensions.a_l_affichage(&m.texte) {
+                    self.affiches.insert(m.id.clone(), t);
+                }
+            }
+            self.presents.clear();
+            let qui = self.personnes.iter().find(|p| self.fiche && self.active.as_ref().is_some_and(|c| p.a(c)));
+            for c in qui.into_iter().flat_map(|p| p.comptes.iter().map(|c| c.cle.clone())).collect::<Vec<_>>() {
+                let l = self.hub.base().participants(&c);
+                let l = self.signaler(l);
+                self.presents.insert(c, l);
+            }
             if let Some(c) = self.active.clone().filter(|c| c.reseau.chiffre()) {
                 let k = self.hub.base().contact(&c.id);
                 self.contact = self.signaler(k);
@@ -214,6 +257,66 @@ impl App {
         if let Some(f) = self.piece.take().and_then(|p| p.fichier) {
             self.hub.medias().supprimer(&f);
         }
+    }
+
+    fn dicter(&mut self, ctx: &egui::Context, g: vocal::Geste) {
+        match g {
+            vocal::Geste::Commencer => {
+                self.galerie.vocaux.taire();
+                self.gifs.quitter();
+                emoji::fermer(ctx);
+                emoji::quitter_champ(ctx);
+                let ctx = ctx.clone();
+                self.dictee = Some((Dictee::commencer(move || ctx.request_repaint()), false));
+            }
+            vocal::Geste::Annuler => self.dictee = None,
+            vocal::Geste::Arreter | vocal::Geste::Envoyer => {
+                if let Some((d, envoyer)) = &mut self.dictee {
+                    *envoyer = g == vocal::Geste::Envoyer;
+                    d.finir();
+                }
+            }
+        }
+    }
+
+    fn suivre_dictee(&mut self, ctx: &egui::Context) {
+        let en_ligne = self.telephone.vue().is_some_and(|v| v.etape != lazarus_appel::Etape::Sonne);
+        if en_ligne {
+            self.galerie.vocaux.taire();
+        }
+        let Some((d, envoyer)) = &self.dictee else { return };
+        // Le micro l'entendrait.
+        self.galerie.vocaux.taire();
+        let etape = d.etape();
+        // Android coupe le micro d'une appli qui n'est plus devant : la suite serait muette.
+        let parti = cfg!(target_os = "android") && ctx.input(|i| i.viewport().focused == Some(false));
+        if etape == Etape::Enregistre && (en_ligne || parti || self.page != Page::Fil || self.fiche) {
+            d.finir();
+        }
+        let envoyer = *envoyer;
+        match etape {
+            Etape::Attente | Etape::Enregistre => return,
+            Etape::Echec(t) => self.avis = Some((t, 0.0)),
+            Etape::Fini(_, ms) if ms < 500 => self.avis = Some(("Trop court : rien n'a été envoyé.".into(), 0.0)),
+            Etape::Fini(o, ms) => {
+                if let Some(c) = self.active.clone() {
+                    let r = self.hub.medias().ranger(c.reseau, &o);
+                    if let Some(f) = self.signaler(r.map(Some)) {
+                        let k = Media::vocal(f, ms);
+                        if envoyer {
+                            let r = self.hub.envoyer_media(&c, "", Some(k));
+                            self.signaler(r);
+                            self.recharger();
+                        } else {
+                            self.finir_modification();
+                            self.retirer_piece();
+                            self.piece = Some(k);
+                        }
+                    }
+                }
+            }
+        }
+        self.dictee = None;
     }
 
     /// Images choisies, déposées ou collées ; demandes de téléchargement vers les réseaux.
@@ -318,6 +421,8 @@ impl App {
     fn choisir(&mut self, c: Option<IdConv>) {
         self.garder_brouillon();
         self.modifie = None;
+        // Le micro ne reste jamais ouvert hors de l'écran où l'on enregistre.
+        self.dictee = None;
         self.retirer_piece();
         self.avis = None;
         self.page = Page::Fil;
@@ -498,6 +603,7 @@ impl App {
     fn agir_maj(&mut self, ctx: &egui::Context, a: parametres::Action) {
         match a {
             parametres::Action::Appareils(a) => self.agir_appareils(a),
+            parametres::Action::Extensions(a) => self.agir_extensions(ctx, a),
             parametres::Action::Theme(i) => {
                 theme::set_theme(i);
                 let r = self.hub.base().regler(parametres::THEME, theme::THEMES[i].nom);
@@ -521,6 +627,55 @@ impl App {
                 let r = self.hub.base().regler(parametres::MAJ_AUTO, if oui { "" } else { "non" });
                 self.signaler(r);
             }
+        }
+    }
+
+    fn agir_extensions(&mut self, ctx: &egui::Context, a: extensions::Action) {
+        let (b, e, page) = (self.hub.base(), &mut self.extensions, &mut self.parametres.extensions);
+        let r = match a {
+            extensions::Action::Fonction(f, oui) => {
+                if f == Fonction::Appels {
+                    self.sonner.store(oui, Relaxed);
+                    if !oui {
+                        self.telephone.raccrocher();
+                    }
+                }
+                e.regler_fonction(b, f, oui)
+            }
+            extensions::Action::Activer(id, oui) => e.activer(b, &id, oui),
+            extensions::Action::Retirer(id) => e.retirer(b, &id),
+            extensions::Action::Choisir => {
+                page.candidate = None;
+                page.choisir(ctx);
+                Ok(())
+            }
+            extensions::Action::Annuler => {
+                page.candidate = None;
+                Ok(())
+            }
+            extensions::Action::Installer => match page.candidate.take() {
+                Some(Ok(c)) => e.installer(b, c),
+                _ => Ok(()),
+            },
+        };
+        self.signaler(r);
+        self.partira = Default::default();
+        self.recharger();
+    }
+
+    /// Ce que les extensions font du brouillon. Calculé à chaque changement, pas à chaque image.
+    fn preparer_envoi(&mut self) {
+        if self.partira.0 != self.brouillon {
+            self.partira = (self.brouillon.clone(), self.extensions.a_l_envoi(self.brouillon.trim()));
+        }
+    }
+
+    fn suivre_extensions(&mut self) {
+        self.parametres.extensions.relever(&self.extensions);
+        let r = self.extensions.pannes(self.hub.base());
+        let l = self.signaler(r);
+        if !l.is_empty() {
+            self.avis = Some((format!("{} ne répond pas bien : extension désactivée.", l.join(", ")), 0.0));
         }
     }
 
@@ -580,7 +735,12 @@ impl App {
                     ui.label(RichText::new("Paramètres").font(theme::bold(20.0)));
                 });
                 ui.add_space(6.0);
-                let c = parametres::Choix { auto: self.maj_auto(), apparence: self.apparence, deformer: self.telephone.deformee() };
+                let c = parametres::Choix {
+                    extensions: &self.extensions,
+                    auto: self.maj_auto(),
+                    apparence: self.apparence,
+                    deformer: self.telephone.deformee(),
+                };
                 if let Some(a) = self.parametres.afficher(ui, &self.hub, &self.maj, c, mobile) {
                     self.agir_maj(ui.ctx(), a);
                 }
@@ -631,7 +791,8 @@ impl App {
         };
         let mut a = fil::Actions::default();
         // Les clés Lazarus sont ici : un appareil invité ne peut pas appeler.
-        let joignable = c.cle.reseau.chiffre()
+        let joignable = self.extensions.a(Fonction::Appels)
+            && c.cle.reseau.chiffre()
             && !c.groupe
             && !self.hub.invite()
             && self.contact.as_ref().is_some_and(|k| k.etat == EtatContact::Accepte);
@@ -640,16 +801,19 @@ impl App {
         fil::onglets(ui, &c, &qui, &mut a);
         ui.separator();
         if self.fiche {
-            let f = fil::Fiche {
+            let f = fiche::Fiche {
                 c: &c,
                 contact: self.contact.as_ref(),
                 qui: &qui,
+                presents: &self.presents,
                 tous: &self.personnes,
                 recherche: &mut self.recherche,
                 bloquer: &mut self.bloquer,
             };
-            fil::fiche(ui, f, &mut a);
+            fiche::afficher(ui, f, &mut a, &mut self.galerie);
         } else {
+            self.preparer_envoi();
+            let micro = self.telephone.vue().is_none();
             let demande = self.contact.as_ref().is_some_and(|k| k.etat == EtatContact::Demande);
             egui::Panel::bottom("saisie").frame(egui::Frame::new().inner_margin(Margin::symmetric(0, 8))).show_separator_line(false).show(
                 ui,
@@ -666,6 +830,11 @@ impl App {
                             reseau: c.cle.reseau,
                             mobile,
                             gifs: &mut self.gifs,
+                            dictee: self.dictee.as_ref().map(|d| &d.0),
+                            micro,
+                            avec_gifs: self.extensions.a(Fonction::Gifs),
+                            avec_vocaux: self.extensions.a(Fonction::Vocaux),
+                            partira: self.partira.1.as_deref(),
                         },
                         &mut a,
                         &mut self.galerie,
@@ -692,16 +861,27 @@ impl App {
                 invitations: &self.invitations,
                 apercus: &self.apercus,
                 membres: &self.membres,
+                affiches: &self.affiches,
+                liens: self.extensions.a(Fonction::Liens),
                 mobile,
             };
             fil::messages(ui, &v, &self.messages, &mut a, &mut self.galerie);
         }
 
+        if let Some(g) = a.dicter {
+            self.dicter(ui.ctx(), g);
+        }
         if a.appeler {
             self.telephone.appeler(&c.cle.id);
         }
         if a.details {
             (self.fiche, self.bloquer) = (!self.fiche, false);
+            if self.fiche {
+                for x in &qui.comptes {
+                    self.hub.commander(x.cle.reseau, Commande::ChargerParticipants { conv: x.cle.id.clone() });
+                }
+                self.recharger();
+            }
         }
         if let Some(x) = a.aller {
             self.choisir(Some(x));
@@ -772,7 +952,9 @@ impl App {
             self.focus_saisie = true;
         }
         if a.envoyer && self.modifie.is_some() {
-            let texte = self.brouillon.trim().to_string();
+            // La dernière lettre a pu être tapée pendant cette image.
+            self.preparer_envoi();
+            let texte = self.partira.1.clone().unwrap_or_else(|| self.brouillon.trim().to_string());
             if let Some(id) = self.modifie.clone().filter(|_| !texte.is_empty()) {
                 if self.messages.iter().any(|m| m.id == id && m.texte != texte) {
                     self.hub.commander(c.cle.reseau, Commande::Modifier { conv: c.cle.id.clone(), id, texte });
@@ -781,7 +963,9 @@ impl App {
                 self.focus_saisie = true;
             }
         } else if a.envoyer && (self.piece.is_some() || !self.brouillon.trim().is_empty()) {
-            let r = self.hub.envoyer_media(&c.cle, &self.brouillon, self.piece.clone());
+            self.preparer_envoi();
+            let texte = self.partira.1.as_deref().unwrap_or(&self.brouillon);
+            let r = self.hub.envoyer_media(&c.cle, texte, self.piece.clone());
             let ok = r.is_ok();
             self.signaler(r);
             if ok {
@@ -863,6 +1047,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.suivre_images(&ctx);
+        self.suivre_dictee(&ctx);
+        self.suivre_extensions();
         if self.maj.a_verifier() && self.maj_auto() {
             self.maj.verifier(&ctx, false);
         }
@@ -874,6 +1060,7 @@ impl eframe::App for App {
         let ecran = ctx.content_rect();
         let mobile = ecran.width() < MOBILE;
         self.suivre_systeme(&ctx, mobile);
+        polices::suivre(&ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
             && !fil::fermer_menu(&ctx)
             && !emoji::fermer(&ctx)
@@ -881,6 +1068,8 @@ impl eframe::App for App {
         {
             if self.galerie.agrandie() {
                 self.galerie.fermer();
+            } else if self.dictee.take().is_some() {
+                // Enregistrement abandonné.
             } else if self.modifie.is_some() && self.page == Page::Fil {
                 self.finir_modification();
             } else if self.page != Page::Fil {

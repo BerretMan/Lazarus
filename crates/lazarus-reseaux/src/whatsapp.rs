@@ -12,7 +12,7 @@ use envoi::{Envoi, Quoi};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::{ecrire_prive, fichier_prive};
 use lazarus_core::invitation::numero;
-use lazarus_core::modele::{Conversation, Etat, IdConv, Message, Reseau};
+use lazarus_core::modele::{Conversation, Etat, IdConv, Message, Participant, Reseau};
 use lazarus_core::pilote::{Fin, Ordres, Session, demander};
 use registre::{Acteur, Fiche, Geste, Partage, Registre};
 use std::collections::{BTreeMap, HashMap};
@@ -173,6 +173,51 @@ fn suivi(j: &Jid) -> bool {
     j.is_group() || j.is_pn() || j.is_lid()
 }
 
+async fn cle(client: &Client, j: &Jid, autre: Option<&Jid>) -> String {
+    if !j.is_lid() {
+        return j.to_non_ad_string();
+    }
+    if let Some(a) = autre.filter(|a| a.is_pn()) {
+        return a.to_non_ad_string();
+    }
+    match client.get_lid_pn_entry(j).await {
+        Ok(Some(x)) => Jid::pn(&*x.phone_number).to_non_ad_string(),
+        _ => j.to_non_ad_string(),
+    }
+}
+
+/// Numéro d'une adresse ; vide si WhatsApp ne donne que le « LID ».
+fn numero_de(adresse: &str) -> String {
+    adresse.strip_suffix("@s.whatsapp.net").map(|n| format!("+{n}")).unwrap_or_default()
+}
+
+async fn participants(client: Arc<Client>, e: Emetteur, conv: String, noms: BTreeMap<String, String>) {
+    let Ok(j) = conv.parse::<Jid>() else { return };
+    let fiche = |adresse: String, pseudo: Option<String>| {
+        let pseudo = Some(numero_de(&adresse)).filter(|n| !n.is_empty()).or(pseudo).unwrap_or_default();
+        // Un contact sans nom porte son numéro.
+        let nom = noms.get(&adresse).filter(|n| **n != pseudo).cloned().unwrap_or_default();
+        Participant { adresse, nom, pseudo }
+    };
+    let mut liste = vec![];
+    if j.is_group() {
+        let Ok(Ok(g)) = tokio::time::timeout(DELAI, client.groups().fetch_metadata(&j)).await else {
+            log::warn!("whatsapp : participants non reçus");
+            return;
+        };
+        let miens: Vec<String> = [client.pn(), client.lid()].into_iter().flatten().map(|j| j.to_non_ad_string()).collect();
+        for p in &g.participants {
+            let adresse = cle(&client, &p.jid, p.phone_number.as_ref()).await;
+            if !miens.contains(&adresse) && !miens.contains(&p.jid.to_non_ad_string()) {
+                liste.push(fiche(adresse, p.username.as_ref().map(|u| format!("@{u}"))));
+            }
+        }
+    } else {
+        liste.push(fiche(conv.clone(), None));
+    }
+    e.emettre(Evenement::Participants { conv, liste });
+}
+
 fn distant(r: &whatsapp_rust::SendResult) -> String {
     r.message_id.as_str().to_string()
 }
@@ -273,16 +318,7 @@ fn archives(h: &wa::HistorySync) -> Vec<Archive> {
 impl Vie {
     /// Une personne a deux adresses (numéro et « LID ») : on garde le numéro quand il est connu.
     async fn cle(&self, j: &Jid, autre: Option<&Jid>) -> String {
-        if !j.is_lid() {
-            return j.to_non_ad_string();
-        }
-        if let Some(a) = autre.filter(|a| a.is_pn()) {
-            return a.to_non_ad_string();
-        }
-        match self.client.get_lid_pn_entry(j).await {
-            Ok(Some(x)) => Jid::pn(&*x.phone_number).to_non_ad_string(),
-            _ => j.to_non_ad_string(),
-        }
+        cle(&self.client, j, autre).await
     }
 
     async fn cle_source(&self, s: &MessageSource) -> String {
@@ -372,6 +408,9 @@ impl Vie {
                         let _ = self.photos.send(photos::Ordre::Voir(conv));
                     }
                     Some(Commande::MarquerLu { conv }) => self.marquer_lu(&conv),
+                    Some(Commande::ChargerParticipants { conv }) => {
+                        self.taches.spawn(participants(self.client.clone(), self.e.clone(), conv, self.noms.clone()));
+                    }
                     Some(Commande::RetrouverMedias { conv, avant }) => {
                         self.taches.spawn(retrouver::demander(self.medias.clone(), self.demandes.clone(), conv, avant));
                     }
@@ -544,6 +583,11 @@ impl Vie {
                     _ => None,
                 });
                 if let Ok(Some((l, pseudos))) = lu.await {
+                    if complement {
+                        let recus = l.iter().flat_map(|a| &a.messages);
+                        let (n, k) = recus.fold((0, 0), |(n, k), m| (n + 1, k + usize::from(m.contenu.media.is_some())));
+                        log::info!("whatsapp : {n} anciens messages rendus par le téléphone, dont {k} avec un média");
+                    }
                     for a in l {
                         self.archive(a, &pseudos, complement).await;
                     }

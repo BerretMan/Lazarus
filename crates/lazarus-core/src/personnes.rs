@@ -4,6 +4,7 @@ use crate::base::{Base, Res};
 use crate::modele::{Conversation, IdConv, Reseau};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 /// Ses conversations, une par compte, dans l'ordre des réseaux. Jamais vide ; un groupe est toujours seul.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,22 +44,14 @@ impl Personne {
 
 /// Mots d'un nom, sans casse ni accents ; ni numéros, ni initiales.
 fn mots(t: &str) -> HashSet<String> {
-    let t: String = t.to_lowercase().chars().map(sans_accent).collect();
+    let t = simple(t);
     let l = t.split(|c: char| !c.is_alphabetic()).filter(|m| m.chars().count() >= 3);
     l.map(str::to_string).collect()
 }
 
-fn sans_accent(c: char) -> char {
-    match c {
-        'à' | 'â' | 'ä' | 'á' | 'ã' => 'a',
-        'é' | 'è' | 'ê' | 'ë' => 'e',
-        'î' | 'ï' | 'í' => 'i',
-        'ô' | 'ö' | 'ó' | 'õ' => 'o',
-        'ù' | 'û' | 'ü' | 'ú' => 'u',
-        'ç' => 'c',
-        'ñ' => 'n',
-        c => c,
-    }
+/// Forme d'un texte pour chercher : ni casse, ni accents, ni lettres décorées (« 𝐌𝐚𝐫𝐢𝐧 » devient « marin »).
+pub fn simple(t: &str) -> String {
+    t.nfkd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
 }
 
 /// Nombre de mots en commun entre les noms de deux personnes : de quoi proposer, jamais de quoi décider.
@@ -212,6 +205,14 @@ mod tests {
             ("Sacha", "Camille", 0),
         ] {
             assert_eq!(ressemblance(&p(a), &p(b)), n, "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn noms_decores_retrouves() {
+        for (t, attendu) in [("𝐌𝐚𝐫𝐢𝐧", "marin"), ("Élise ÇA", "elise ca"), ("Ｍina ⓩ", "mina z"), ("Юлия", "юлия")]
+        {
+            assert_eq!(simple(t), attendu);
         }
     }
 }

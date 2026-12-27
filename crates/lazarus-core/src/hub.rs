@@ -5,7 +5,7 @@ use crate::connecteur::{Commande, Commandeur, Connecteur, Emetteur, EtatConnexio
 use crate::invitation;
 use crate::liens::Web;
 use crate::medias::Medias;
-use crate::modele::{Conversation, Etat, IdConv, Media, Message, Reseau, id_local, maintenant};
+use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau, id_local, maintenant};
 use crate::synchro::Synchro;
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
@@ -158,7 +158,9 @@ impl Hub {
         if (texte.is_empty() && media.is_none()) || !self.connecteurs.contains_key(&conv.reseau) {
             return Ok(());
         }
-        if !conv.reseau.legendes() && media.is_some() && !texte.is_empty() {
+        // Un message vocal n'a de légende sur aucun réseau.
+        let seul = !conv.reseau.legendes() || media.as_ref().is_some_and(|k| k.genre == Genre::Audio);
+        if seul && media.is_some() && !texte.is_empty() {
             let date = maintenant();
             self.envoyer_un(conv, "", media, date)?;
             return self.envoyer_un(conv, texte, None, date + 1);
@@ -443,6 +445,7 @@ impl Hub {
             Evenement::Avatar { conv, fichier } => {
                 b.changer_photo(&cle(conv), fichier.as_deref())?;
             }
+            Evenement::Participants { conv, liste } => b.noter_participants(&cle(conv), &liste)?,
             Evenement::Membre { conv, nom, adresse } => b.noter_membre(&cle(conv), &nom, &adresse)?,
             Evenement::Nom { conv, nom } => b.nommer(&cle(conv), &nom)?,
             Evenement::LuAilleurs { conv } => b.marquer_lu(&cle(conv))?,

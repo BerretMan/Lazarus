@@ -1,17 +1,42 @@
-//! Choix d'une photo ou d'une vidéo dans la galerie du système, fourni par l'hôte (Android). Ailleurs : `rfd`.
+//! Choix d'un fichier avec le sélecteur du système, fourni par l'hôte (Android). Ailleurs : `rfd`.
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-/// `videos` : les proposer aussi. Bloque jusqu'à la réponse ; `None` si rien n'est choisi. Le fichier est une copie à effacer.
-type Choisir = Box<dyn Fn(bool) -> Option<Result<PathBuf, String>> + Send + Sync>;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Quoi {
+    Images,
+    ImagesEtVideos,
+    /// N'importe quel fichier : Android ne connaît pas le type des modules WebAssembly.
+    Fichier,
+}
+
+/// Bloque jusqu'à la réponse ; `None` si rien n'est choisi. Le fichier est une copie à effacer.
+type Choisir = Box<dyn Fn(Quoi) -> Option<Result<PathBuf, String>> + Send + Sync>;
 static HOTE: OnceLock<Choisir> = OnceLock::new();
 
-pub fn set_provider(f: impl Fn(bool) -> Option<Result<PathBuf, String>> + Send + Sync + 'static) {
+pub fn set_provider(f: impl Fn(Quoi) -> Option<Result<PathBuf, String>> + Send + Sync + 'static) {
     let _ = HOTE.set(Box::new(f));
 }
 
-pub fn choisir(videos: bool) -> Option<Result<PathBuf, String>> {
-    HOTE.get().and_then(|f| f(videos))
+pub fn choisir(q: Quoi) -> Option<Result<PathBuf, String>> {
+    HOTE.get().and_then(|f| f(q))
+}
+
+/// Module d'une extension. Bloque, comme `choisir`.
+pub fn extension() -> Option<Result<Vec<u8>, String>> {
+    #[cfg(target_os = "android")]
+    let (p, copie) = match choisir(Quoi::Fichier)? {
+        Ok(p) => (p, true),
+        Err(e) => return Some(Err(e)),
+    };
+    #[cfg(not(target_os = "android"))]
+    let (p, copie) =
+        (rfd::FileDialog::new().set_title("Choisir une extension").add_filter("Extension Lazarus", &["wasm"]).pick_file()?, false);
+    let o = lazarus_core::extensions::lire_module(&p);
+    if copie {
+        let _ = std::fs::remove_file(p);
+    }
+    Some(o)
 }
 
 static DEMANDE: Mutex<Option<String>> = Mutex::new(None);

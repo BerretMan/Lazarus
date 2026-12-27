@@ -9,7 +9,7 @@ use gmessages_proto::{
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::ecrire_prive;
 use lazarus_core::medias::{MAX, MAX_ENVOI};
-use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau, maintenant};
+use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Participant, Reseau, maintenant};
 use lazarus_core::pilote::{Fin, Ordres, Session, echec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -328,11 +328,20 @@ struct Suivi {
     moi: String,
     sim: Option<SimSelector>,
     noms: HashMap<String, String>,
+    presents: Vec<Participant>,
     /// Personne dont montrer la photo ; aucune pour un groupe.
     autre: Option<String>,
     groupe: Option<String>,
     dernier: String,
     lecture_seule: bool,
+}
+
+fn participant(p: &gmessages_proto::Participant) -> Participant {
+    let numero = if p.formatted_number.is_empty() { &p.number } else { &p.formatted_number };
+    // Sans fiche dans le répertoire, le nom est le numéro : ne pas l'écrire deux fois.
+    let nom = p.display_name();
+    let nom = if nom == numero || nom == p.number { "" } else { nom };
+    Participant { adresse: format!("{PERSONNE}{}", p.id), nom: nom.into(), pseudo: numero.clone() }
 }
 
 impl Suivi {
@@ -341,6 +350,7 @@ impl Suivi {
             moi: c.our_participant_id.clone(),
             sim: c.sim_selector(),
             noms: c.participants.iter().filter(|p| !p.is_me).map(|p| (p.id.clone(), p.display_name().to_string())).collect(),
+            presents: c.participants.iter().filter(|p| !p.is_me && p.visible).map(participant).collect(),
             autre: c.other_participant().filter(|_| !c.is_group).map(|p| p.id.clone()),
             groupe: c.group_avatar_url.clone(),
             dernier: c.latest_message_id.clone(),
@@ -409,6 +419,7 @@ fn genre(m: &Piece) -> Option<Genre> {
         "image/gif" => Some(Genre::Gif),
         t if t.starts_with("image/") => Some(Genre::Image),
         t if t.starts_with("video/") => Some(Genre::Video),
+        t if t.starts_with("audio/") => Some(Genre::Audio),
         _ => None,
     }
 }
@@ -417,7 +428,7 @@ fn media(m: &Piece) -> Option<Media> {
     let genre = genre(m)?;
     let (id, cle) = match m.availability() {
         MediaAvailability::Full => (&m.media_id, &m.key),
-        MediaAvailability::PreviewOnly if genre != Genre::Video => (&m.preview_id, &m.preview_key),
+        MediaAvailability::PreviewOnly if !matches!(genre, Genre::Video | Genre::Audio) => (&m.preview_id, &m.preview_key),
         _ => return None,
     };
     let reference = serde_json::to_string(&Reference { id: id.clone(), cle: cle.clone() }).ok()?;
@@ -505,6 +516,7 @@ fn format(o: &[u8]) -> Option<(&'static str, &'static str)> {
         [0x89, b'P', b'N', b'G', ..] => ("photo.png", "image/png"),
         [b'G', b'I', b'F', b'8', ..] => ("animation.gif", "image/gif"),
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => ("video.mp4", "video/mp4"),
+        [b'O', b'g', b'g', b'S', ..] => ("vocal.ogg", "audio/ogg"),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ("photo.webp", "image/webp"),
         _ => return None,
     })
@@ -692,7 +704,8 @@ impl Vie {
         if c.id.is_empty() {
             return;
         }
-        self.fils.insert(c.id.clone(), Suivi::new(c));
+        let suivi = Suivi::new(c);
+        let avant = self.fils.insert(c.id.clone(), suivi.clone());
         // Archives, indésirables et corbeille : seulement si la conversation est déjà là.
         if c.folder() != Some(Folder::Inbox) {
             return;
@@ -717,6 +730,9 @@ impl Vie {
             (true, false) => None,
         };
         self.e.emettre(Evenement::Conversation { conv, non_lus });
+        if !suivi.presents.is_empty() && avant.is_none_or(|a| a.presents != suivi.presents) {
+            self.e.emettre(Evenement::Participants { conv: c.id.clone(), liste: suivi.presents });
+        }
     }
 
     fn message(&mut self, m: &Sms, nouveau: bool) {
@@ -895,8 +911,12 @@ mod tests {
         let k: Reference = serde_json::from_str(&l[1].media.as_ref().unwrap().reference).unwrap();
         assert_eq!((k.id.as_str(), k.cle.len()), ("b", 32));
 
+        let l = convertir(&sms("m", MessageStatus::RECEIVED, vec![piece("audio/amr", "x")]), "Noor");
+        assert_eq!((l[0].texte.as_str(), l[0].media.as_ref().unwrap().genre), ("", Genre::Audio));
+        assert_eq!(format(b"OggS\0"), Some(("vocal.ogg", "audio/ogg")));
+
         // Rien à télécharger, ou un genre que l'appli n'affiche pas : une étiquette, jamais un message vide.
-        let l = convertir(&sms("m", MessageStatus::RECEIVED, vec![piece("image/png", ""), piece("audio/ogg", "x")]), "Noor");
+        let l = convertir(&sms("m", MessageStatus::RECEIVED, vec![piece("image/png", ""), piece("audio/ogg", "")]), "Noor");
         assert_eq!(l.iter().map(|m| m.texte.as_str()).collect::<Vec<_>>(), ["[photo]", "[message vocal]"]);
         assert_eq!(convertir(&sms("m", MessageStatus::WAITING_MANUAL_DOWNLOAD, vec![]), "Noor").len(), 1);
     }

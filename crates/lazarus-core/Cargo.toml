@@ -8,16 +8,21 @@ publish.workspace = true
 description = "Lazarus : modèle, base locale et contrat des connecteurs, sans interface"
 
 [dependencies]
+extension-latex.workspace = true
+lazarus-extension.workspace = true
 base64 = "0.22"
 reqwest.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true
 getrandom.workspace = true
 log.workspace = true
+unicode-normalization = "0.1"
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Bac à sable des extensions : interpréteur en Rust pur, le même sur PC et Android.
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 dirs.workspace = true
@@ -28,3 +33,4 @@ tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+wat = "1.264.0"

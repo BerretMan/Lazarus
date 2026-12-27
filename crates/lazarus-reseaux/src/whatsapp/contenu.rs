@@ -22,6 +22,9 @@ pub struct Reference {
     pub taille: u64,
     /// Vidéo ou GIF ; sinon image ou autocollant. La clé se dérive autrement.
     pub video: bool,
+    /// Message vocal. Absent des références écrites avant la 0.5.
+    #[serde(default)]
+    pub audio: bool,
     /// Moi et l'auteur : exigés pour redemander au téléphone un média expiré.
     pub moi: bool,
     pub auteur: String,
@@ -80,10 +83,10 @@ fn copie(m: &wa::Message) -> bool {
     })
 }
 
-/// Image, vidéo, GIF et autocollant ont les mêmes champs dans des types différents.
-macro_rules! joint {
-    ($m:expr, $video:expr, $genre:expr, $moi:expr, $auteur:expr) => {{
-        let (m, genre) = ($m, $genre);
+/// Image, vidéo, son et autocollant ont les mêmes champs dans des types différents.
+macro_rules! reference {
+    ($m:expr, $video:expr, $audio:expr, $moi:expr, $auteur:expr) => {{
+        let m = $m;
         let octets32 = |b: &Option<Vec<u8>>| b.as_deref().and_then(|b| <[u8; 32]>::try_from(b).ok());
         // Une adresse, une clé ou une empreinte manque : le média est impossible à récupérer, on garde l'étiquette.
         let reference = (|| {
@@ -94,11 +97,19 @@ macro_rules! joint {
                 chiffre: octets32(&m.file_enc_sha256)?,
                 taille: m.file_length.unwrap_or(0),
                 video: $video,
+                audio: $audio,
                 moi: $moi,
                 auteur: $auteur.to_string(),
             })
         })();
-        reference.and_then(|r| serde_json::to_string(&r).ok()).map(|reference| {
+        reference.and_then(|r| serde_json::to_string(&r).ok())
+    }};
+}
+
+macro_rules! joint {
+    ($m:expr, $video:expr, $genre:expr, $moi:expr, $auteur:expr) => {{
+        let (m, genre) = ($m, $genre);
+        reference!(m, $video, false, $moi, $auteur).map(|reference| {
             let (l, h) = (m.width.unwrap_or(0), m.height.unwrap_or(0));
             let ok = (1..=COTE_MAX).contains(&l) && (1..=COTE_MAX).contains(&h);
             Media { genre, largeur: if ok { l } else { 0 }, hauteur: if ok { h } else { 0 }, reference, fichier: None }
@@ -128,6 +139,15 @@ pub fn contenu(m: &wa::Message, moi: bool, auteur: &str) -> Option<Contenu> {
     // Un autocollant Lottie est une archive d'animation vectorielle, pas une image.
     } else if let Some(sticker) = sticker.filter(|s| s.is_lottie != Some(true) && s.mimetype.as_deref() != Some("application/was")) {
         joint!(sticker, false, if sticker.is_animated == Some(true) { Genre::Gif } else { Genre::Image }, moi, auteur)
+    } else if let Some(son) = b.audio_message.as_option() {
+        let largeur = son.seconds.unwrap_or(0).saturating_mul(1000);
+        reference!(son, false, true, moi, auteur).map(|reference| Media {
+            genre: Genre::Audio,
+            largeur,
+            hauteur: 0,
+            reference,
+            fichier: None,
+        })
     } else {
         None
     };
@@ -138,6 +158,8 @@ pub fn contenu(m: &wa::Message, moi: bool, auteur: &str) -> Option<Contenu> {
     ];
     let legende = legende.into_iter().flatten().find(|t| !t.is_empty()).unwrap_or_default();
     let texte = match &media {
+        // Une musique n'est pas un message vocal : le dire.
+        Some(k) if k.genre == Genre::Audio && etiquette == "[audio]" => etiquette.into(),
         Some(_) => legende.into(),
         None if legende.is_empty() => etiquette.into(),
         None => format!("{etiquette} {legende}"),
@@ -273,6 +295,26 @@ mod tests {
     }
 
     #[test]
+    fn vocaux() {
+        let son = |ptt, cle: usize| {
+            let a = fait(|a: &mut wa::message::AudioMessage| {
+                (a.direct_path, a.media_key) = (Some("/v/a.enc".into()), Some(vec![1; cle]));
+                (a.file_sha256, a.file_enc_sha256) = (Some(vec![2; 32]), Some(vec![3; 32]));
+                (a.ptt, a.seconds) = (Some(ptt), Some(4));
+            });
+            contenu(&fait(|m: &mut wa::Message| m.audio_message = a.into()), false, "").unwrap()
+        };
+        let c = son(true, 32);
+        let m = c.media.unwrap();
+        assert_eq!((c.texte.as_str(), m.genre, m.largeur, m.hauteur), ("", Genre::Audio, 4000, 0));
+        let r = Reference::lire(&m.reference).unwrap();
+        assert!(r.audio && !r.video);
+        // Écrite par une version qui ne connaissait pas les vocaux.
+        assert!(!Reference::lire(&m.reference.replace(r#""audio":true,"#, "")).unwrap().audio);
+        assert_eq!((son(false, 32).texte.as_str(), son(true, 5)), ("[audio]", Contenu { texte: "[vocal]".into(), media: None }));
+    }
+
+    #[test]
     fn dimensions_absurdes_ignorees() {
         for (l, h) in [(None, Some(10)), (Some(0), Some(10)), (Some(u32::MAX), Some(10))] {
             let m = media(&image(|i| (i.width, i.height) = (l, h))).unwrap();
@@ -292,6 +334,7 @@ mod tests {
                 chiffre: [3; 32],
                 taille: 1234,
                 video: est_video,
+                audio: false,
                 moi: true,
                 auteur: "1@lid".into(),
             };

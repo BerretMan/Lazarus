@@ -2,7 +2,7 @@
 use crate::connecteur::{Commande, Connecteur, Emetteur, EtatConnexion, Evenement};
 use crate::invitation;
 use crate::liens::Apercu;
-use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau, id_local, maintenant};
+use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Participant, Reseau, id_local, maintenant};
 use crate::ticket::Ticket;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ impl Demo {
     fn image(&self, conv: &str, genre: Genre, date: i64) {
         let (o, l, h): (&[u8], _, _) = match genre {
             Genre::Gif => (include_bytes!("../demo/anim.gif"), 160, 120),
+            Genre::Audio => (include_bytes!("../demo/vocal.ogg"), 6000, 0),
             _ => (include_bytes!("../demo/photo.jpg"), 480, 320),
         };
         let fichier = self.e.medias().ranger(self.e.reseau, o).ok();
@@ -124,6 +125,7 @@ impl Connecteur for Demo {
                 self.recu(id, "Sacha", "Je relis la partie 2 ce soir, avec les schémas et la bibliographie au complet.", t + 60_000, true);
                 self.image(id, Genre::Image, t + 120_000);
                 self.image(id, Genre::Gif, t + 180_000);
+                self.image(id, Genre::Audio, t + 190_000);
                 self.recu(id, "Camille", "Trop bien 😂🔥 on fête ça ? 🎉👍🏽 ❤️ 🇫🇷 👩‍💻", t + 240_000, true);
                 if self.e.reseau == Reseau::Instagram {
                     self.image(id, Genre::Video, t + 200_000);
@@ -137,9 +139,27 @@ impl Connecteur for Demo {
                     self.e.avatar(id.into(), include_bytes!("../demo/profil.png"));
                 }
                 if groupe {
+                    // Des pseudos comme on en voit : lettres décorées, autres écritures.
+                    let gens = [
+                        ("camille@demo", "Camille", "+33 6 00 00 00 01"),
+                        ("33611111111@s.whatsapp.net", "Noé", "+33611111111"),
+                        ("3", "𝐌𝐚𝐫𝐢𝐧 ⛓️", ""),
+                        ("4", "𝓜𝓲𝓷𝓪 🅰🅻🅸 ⓩ", ""),
+                        ("5", "ᴊᴜʟᴇs 𝕯𝖊𝖛 ꜱ", ""),
+                        ("6", "Юлия", ""),
+                        ("7", "美咲 유나", ""),
+                        ("8", "سارة", ""),
+                        ("9", "", "+33 6 00 00 00 09"),
+                    ];
+                    let p = |(a, n, x): (&str, &str, &str)| Participant { adresse: a.into(), nom: n.into(), pseudo: x.into() };
+                    self.e.emettre(Evenement::Participants { conv: id.into(), liste: gens.map(p).into() });
                     let adresse = "camille@demo".to_string();
                     self.e.emettre(Evenement::Membre { conv: id.into(), nom: "Camille".into(), adresse: adresse.clone() });
                     self.e.avatar(adresse, include_bytes!("../demo/profil.png"));
+                }
+                if self.e.reseau == Reseau::Instagram {
+                    let p = Participant { adresse: "u/1".into(), nom: titre.into(), pseudo: "@camille.b".into() };
+                    self.e.emettre(Evenement::Participants { conv: id.into(), liste: vec![p] });
                 }
                 if self.e.reseau == Reseau::WhatsApp {
                     self.e.emettre(Evenement::Identite { nom: "Alix".into(), numero: "33600000000".into() });

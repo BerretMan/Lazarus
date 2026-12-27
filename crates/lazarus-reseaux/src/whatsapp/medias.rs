@@ -26,7 +26,11 @@ fn limites() -> DownloadLimits {
 /// `remis` : nouvelle adresse donnée par le téléphone. Le fichier y est chiffré de nouveau : son empreinte chiffrée ne
 /// vaut plus, la signature et l'empreinte en clair restent vérifiées.
 fn parametres(r: &Reference, remis: Option<String>) -> Option<DownloadParams> {
-    let genre = if r.video { MediaType::Video } else { MediaType::Image };
+    let genre = match r {
+        Reference { audio: true, .. } => MediaType::Audio,
+        Reference { video: true, .. } => MediaType::Video,
+        _ => MediaType::Image,
+    };
     match remis {
         None => DownloadParams::encrypted(r.chemin.clone(), &r.cle, &r.clair, &r.chiffre, r.taille, genre),
         Some(c) => DownloadParams::reupload(c, &r.cle, &r.clair, r.taille, genre),
@@ -156,20 +160,21 @@ mod tests {
         MediaDownloader::with_default_hosts(Arc::new(Faux(corps)), Arc::new(TokioRuntime)).download(p, limites()).await
     }
 
-    fn chiffrer(clair: &[u8], video: bool) -> (Vec<u8>, Reference) {
-        let c = encrypt_media(clair, if video { MediaType::Video } else { MediaType::Image }).unwrap();
+    fn chiffrer(clair: &[u8], genre: MediaType) -> (Vec<u8>, Reference) {
+        let c = encrypt_media(clair, genre).unwrap();
+        let (video, audio) = (genre == MediaType::Video, genre == MediaType::Audio);
         let (cle, clair_, chiffre) = (c.media_key, c.file_sha256, c.file_enc_sha256);
         let taille = clair.len() as u64;
         (
             c.data_to_upload,
-            Reference { chemin: "/v/a.enc".into(), cle, clair: clair_, chiffre, taille, video, moi: false, auteur: String::new() },
+            Reference { chemin: "/v/a.enc".into(), cle, clair: clair_, chiffre, taille, video, audio, moi: false, auteur: String::new() },
         )
     }
 
     #[tokio::test]
     async fn dechiffre_et_verifie() {
-        for video in [false, true] {
-            let (corps, r) = chiffrer(b"une image", video);
+        for genre in [MediaType::Image, MediaType::Video, MediaType::Audio] {
+            let (corps, r) = chiffrer(b"une image", genre);
             assert_eq!(passer(corps.clone(), &parametres(&r, None).unwrap()).await.unwrap(), b"une image");
             assert_eq!(passer(corps.clone(), &parametres(&r, Some("/v/b.enc".into())).unwrap()).await.unwrap(), b"une image");
             let mut abime = corps;
@@ -181,7 +186,7 @@ mod tests {
     /// Le serveur annonce petit et envoie gros : coupé en route.
     #[tokio::test]
     async fn trop_gros_coupe_pendant_le_telechargement() {
-        let (corps, mut r) = chiffrer(&vec![0; MAX + 1], false);
+        let (corps, mut r) = chiffrer(&vec![0; MAX + 1], MediaType::Image);
         r.taille = 10;
         let x = passer(corps, &parametres(&r, None).unwrap()).await.unwrap_err();
         assert!(matches!(x, MediaDownloadError::ResourcePolicy(_)));

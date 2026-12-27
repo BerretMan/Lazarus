@@ -13,6 +13,35 @@ pub const TRAME: usize = 480;
 const PAQUET: usize = 2 * TRAME;
 const DEBIT: i32 = 32_000;
 
+fn traitement(echo: bool) -> AudioProcessing {
+    let config = Config {
+        high_pass_filter: Some(HighPassFilter::default()),
+        echo_canceller: echo.then(EchoCanceller::default),
+        noise_suppression: Some(NoiseSuppression::default()),
+        gain_controller2: Some(GainController2 { adaptive_digital: Some(AdaptiveDigital::default()), ..Default::default() }),
+        ..Default::default()
+    };
+    let f = StreamConfig::new(TAUX, 1);
+    AudioProcessing::builder().config(config).capture_config(f).render_config(f).build()
+}
+
+/// Voix du micro sans bruit de fond, à un niveau confortable. Pour un enregistrement, où rien d'autre ne joue.
+pub struct Propre(AudioProcessing);
+
+impl Propre {
+    pub fn new() -> Self {
+        Self(traitement(false))
+    }
+
+    pub fn passer(&mut self, son: &[f32; TRAME]) -> [f32; TRAME] {
+        let mut net = [0.0; TRAME];
+        if self.0.process_capture_f32(&[son], &mut [&mut net]).is_err() {
+            net = *son;
+        }
+        net
+    }
+}
+
 pub struct Moteur {
     apm: AudioProcessing,
     voix: Voix,
@@ -31,17 +60,16 @@ impl Moteur {
         codeur.set_vbr(false)?;
         codeur.set_inband_fec(true)?;
         codeur.set_packet_loss_perc(10)?;
-        let config = Config {
-            high_pass_filter: Some(HighPassFilter::default()),
-            echo_canceller: Some(EchoCanceller::default()),
-            noise_suppression: Some(NoiseSuppression::default()),
-            gain_controller2: Some(GainController2 { adaptive_digital: Some(AdaptiveDigital::default()), ..Default::default() }),
-            ..Default::default()
-        };
-        let f = StreamConfig::new(TAUX, 1);
-        let apm = AudioProcessing::builder().config(config).capture_config(f).render_config(f).build();
         let decodeur = Decoder::new(TAUX, Channels::Mono)?;
-        Ok(Self { apm, voix: Voix::default(), codeur, decodeur, n: 0, attente: Vec::with_capacity(PAQUET), pret: VecDeque::new() })
+        Ok(Self {
+            apm: traitement(true),
+            voix: Voix::default(),
+            codeur,
+            decodeur,
+            n: 0,
+            attente: Vec::with_capacity(PAQUET),
+            pret: VecDeque::new(),
+        })
     }
 
     /// Une trame du micro ; rend un paquet une fois sur deux. Micro coupé : du silence part au même rythme.

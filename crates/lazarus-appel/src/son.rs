@@ -18,13 +18,13 @@ const PRISES: usize = 3;
 /// Au-delà, le fil a pris du retard : mieux vaut perdre le passé (une demi-seconde).
 const FILE: usize = 24_000;
 /// Un casque débranché : nouvel essai avec ce qui reste.
-const REPRISE: Duration = Duration::from_millis(700);
+pub(crate) const REPRISE: Duration = Duration::from_millis(700);
 
 pub(crate) fn verrou<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type File = Arc<Mutex<VecDeque<f32>>>;
+pub(crate) type File = Arc<Mutex<VecDeque<f32>>>;
 
 /// Ce que l'audio échange avec la liaison.
 pub struct Echange {
@@ -42,7 +42,7 @@ impl Drop for Fil {
     }
 }
 
-fn fil(nom: &str, f: impl FnOnce(&AtomicBool) + Send + 'static) -> Option<Fil> {
+pub(crate) fn fil(nom: &str, f: impl FnOnce(&AtomicBool) + Send + 'static) -> Option<Fil> {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     match std::thread::Builder::new().name(nom.into()).spawn(move || f(&s)) {
@@ -132,7 +132,7 @@ macro_rules! selon_format {
     };
 }
 
-fn micro(file: &File, perdu: &Arc<AtomicBool>) -> Option<cpal::Stream> {
+pub(crate) fn micro(file: &File, perdu: &Arc<AtomicBool>) -> Option<cpal::Stream> {
     let a = cpal::default_host().default_input_device()?;
     let c = a.default_input_config().ok()?;
     selon_format!(c.sample_format(), ecouter(&a, c.into(), file.clone(), perdu))

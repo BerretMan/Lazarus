@@ -1,6 +1,8 @@
 //! Appels vocaux entre contacts Lazarus. `Telephone` tient l'état d'un appel ; il ne connaît ni la base ni l'interface :
 //! l'appli lui donne ce qui arrive des contacts et exécute ce qu'il demande (`Sortie`). Il a son propre fil : une fenêtre
 //! masquée, que le système ne fait plus tourner, ne l'empêche ni de sonner ni de se raccrocher.
+//! `dictee` enregistre les messages vocaux, avec le même micro.
+pub mod dictee;
 mod ligne;
 mod moteur;
 mod son;
@@ -32,6 +34,10 @@ static MICRO: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
 /// Android : demande le droit d'utiliser le micro et attend la réponse.
 pub fn set_micro(f: impl Fn() -> bool + Send + Sync + 'static) {
     let _ = MICRO.set(Box::new(f));
+}
+
+fn micro_permis() -> bool {
+    MICRO.get().is_none_or(|f| f())
 }
 
 /// Numéro d'appel ou secret : 128 bits.
@@ -177,12 +183,11 @@ impl Telephone {
         deformer: bool,
         faire: impl Fn(Sortie) + Send + Sync + 'static,
     ) -> Self {
-        let micro = || MICRO.get().is_none_or(|f| f());
         Self::avec(
             rt,
             reveil,
             deformer,
-            Outils { local: false, micro, parler: Box::new(son::parler), sonner: son::sonner },
+            Outils { local: false, micro: micro_permis, parler: Box::new(son::parler), sonner: son::sonner },
             Box::new(faire),
         )
     }

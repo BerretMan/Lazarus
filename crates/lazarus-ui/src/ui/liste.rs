@@ -4,7 +4,7 @@ use super::{icone, theme, tronque};
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Align2, Sense, Stroke, pos2, vec2};
 use lazarus_core::modele::{Conversation, IdConv, Reseau};
-use lazarus_core::personnes::Personne;
+use lazarus_core::personnes::{Personne, simple};
 
 /// Réglage : sorte de conversations montrée.
 pub const SORTE: &str = "sorte";
@@ -43,10 +43,10 @@ pub struct Filtre {
 
 impl Filtre {
     pub fn garde(&self, c: &Conversation) -> bool {
-        let t = self.texte.trim().to_lowercase();
+        let t = simple(self.texte.trim());
         self.sorte.garde(c.groupe)
             && self.reseau.is_none_or(|r| r == c.cle.reseau)
-            && (t.is_empty() || c.titre.to_lowercase().contains(&t) || c.apercu.to_lowercase().contains(&t))
+            && (t.is_empty() || simple(&c.titre).contains(&t) || simple(&c.apercu).contains(&t))
     }
 }
 

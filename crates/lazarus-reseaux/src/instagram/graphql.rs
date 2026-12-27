@@ -265,15 +265,14 @@ fn message(n: &Value, qui: &impl Fn(&Value) -> String) -> Value {
         "SlideMessageAdminText" => "action_log",
         x @ ("SlideMessageImageContent" | "SlideMessageVideosContent" | "SlideMessageMultiMediaContent") => {
             let liste = ["attachments", "videos", "ordered_photo_video_attachments"].iter().find_map(|k| c[*k].as_array());
-            if let Some(p) = liste.and_then(|l| l.first()) {
+            let mut pieces = liste.into_iter().flatten().map(|p| {
                 let video = x == "SlideMessageVideosContent" || p["__typename"] == "XFBSlideVideoAttachment";
-                m["media"] = piece(p, video);
+                piece(p, video)
+            });
+            if let Some(p) = pieces.next() {
+                m["media"] = p;
             }
-            // Lazarus ne montre qu'une image par message : dire qu'il y en a d'autres.
-            let autres = liste.map_or(0, |l| l.len().saturating_sub(1));
-            if autres > 0 && texte(&m["text"]).is_empty() {
-                m["text"] = json!(format!("[+ {autres} à voir sur Instagram]"));
-            }
+            m["suite"] = pieces.collect();
             "media"
         }
         // Toujours une étiquette : une photo éphémère ne se garde pas.
@@ -284,7 +283,21 @@ fn message(n: &Value, qui: &impl Fn(&Value) -> String) -> Value {
                 json!({"webp": a["attachment_webp_url"], "width": a["preview_width"], "height": a["preview_height"]});
             "animated_media"
         }
-        "SlideMessageAudiosContent" => "voice_media",
+        "SlideMessageAudiosContent" => {
+            let a = &c["audio_attachments"][0];
+            // La forme qu'a ce message dans l'ancienne boîte de réception.
+            m["voice_media"]["media"]["audio"] = json!({"audio_src": a["attachment_cdn_url"], "duration": a["playable_duration_ms"]});
+            "voice_media"
+        }
+        // Boutique, avatar, découpage, IA : tous ont la même forme.
+        x if x.contains("Sticker") => {
+            m["sticker"] = json!({"url": c["preview_url"], "width": c["preview_width"], "height": c["preview_height"]});
+            let piste = &c["audio_track"];
+            m["sticker"]["musique"] = json!(
+                [&piste["title"], &piste["display_artist"]].map(texte).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+            );
+            "sticker"
+        }
         "SlideMessageXMAContent" => {
             let x = &c["xma"];
             let lien = texte(&x["target_url"]);
@@ -358,7 +371,7 @@ mod tests {
             ),
             (
                 json!({"__typename": "SlideMessageMultiMediaContent", "ordered_photo_video_attachments": [photo, photo, photo]}),
-                "[+ 2 à voir sur Instagram]",
+                "",
                 Genre::Image,
                 "https://a.fbcdn.net/grande",
             ),
@@ -367,6 +380,25 @@ mod tests {
                 "",
                 Genre::Gif,
                 "https://a.fbcdn.net/g",
+            ),
+            (
+                json!({"__typename": "SlideMessageAudiosContent", "audio_attachments": [{"attachment_cdn_url": "https://a.fbcdn.net/v", "playable_duration_ms": 900}]}),
+                "",
+                Genre::Audio,
+                "\nhttps://a.fbcdn.net/v",
+            ),
+            (
+                json!({"__typename": "SlideMessageStoreStickerContent", "alt_text": "x", "preview_url": "https://a.fbcdn.net/s.webp", "preview_width": 200, "preview_height": 180}),
+                "",
+                Genre::Image,
+                "https://a.fbcdn.net/s.webp",
+            ),
+            (
+                json!({"__typename": "SlideMessageMusicStickerXMAContent", "preview_url": "https://a.fbcdn.net/p",
+                    "audio_track": {"title": "Azur", "display_artist": "Zoé"}}),
+                "Musique : Azur, Zoé",
+                Genre::Image,
+                "https://a.fbcdn.net/p",
             ),
             (xma("https://www.instagram.com/reel/a/"), "Reel de zoe\nà la mer", Genre::Image, "https://a.cdninstagram.com/x"),
             (
@@ -385,6 +417,7 @@ mod tests {
         for (c, attendu) in [
             (json!({"__typename": "SlideMessageRavenImageContent", "view_mode": 0, "attachment": photo}), Some("[photo ou vidéo]")),
             (json!({"__typename": "SlideMessageAudiosContent"}), Some("[vocal]")),
+            (json!({"__typename": "SlideMessageAvatarStickerXMAContent"}), Some("[autocollant]")),
             (json!({"__typename": "SlideMessageAdminText"}), None),
             (json!({"__typename": "Nouveau"}), Some("[contenu à voir sur Instagram]")),
         ] {

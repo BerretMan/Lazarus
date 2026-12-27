@@ -2,14 +2,14 @@
 use super::galerie::But;
 use super::galerie::Galerie;
 use super::gifs::Gifs;
-use super::{couleur, emoji, icone, liste, theme, tronque};
-use crate::clavier;
+use super::{couleur, emoji, icone, liste, theme, tronque, vocal};
 use eframe::egui::{self, Key, Modifiers, RichText};
+use lazarus_appel::dictee::Dictee;
 use lazarus_core::appel::LIGNE;
 use lazarus_core::base::Contact;
 use lazarus_core::liens::{self, Apercu};
 use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Notes, Reseau};
-use lazarus_core::personnes::{Personne, ressemblance};
+use lazarus_core::personnes::Personne;
 use std::collections::HashMap;
 
 /// Secondes avant qu'un doigt posé ouvre le menu ; `app.rs` fixe la même durée pour qu'egui n'y voie plus un clic.
@@ -31,6 +31,7 @@ pub struct Actions {
     pub retour: bool,
     pub details: bool,
     pub appeler: bool,
+    pub dicter: Option<vocal::Geste>,
     pub accepter: bool,
     pub bloquer: bool,
     pub verifie: Option<bool>,
@@ -71,18 +72,49 @@ pub fn entete(ui: &mut egui::Ui, e: Entete<'_>, a: &mut Actions, g: &mut Galerie
         if mobile && retour(ui) {
             a.retour = true;
         }
-        if c.avatar.is_some() {
+        let boutons = if appel.is_some() { 90.0 + icone::BOUTON + 8.0 } else { 90.0 };
+        let large = (ui.available_width() - boutons).max(0.0);
+        // Tout l'en-tête ouvre la fiche ; son fond se peint sous lui, une fois sa taille connue.
+        let fond = ui.painter().add(egui::Shape::Noop);
+        let zone = ui.scope(|ui| qui(ui, c, contact, large, g)).response.rect;
+        let nom = format!("{} de {}", if c.groupe { "Membres" } else { "Profil" }, c.titre);
+        let rep = ui.interact(zone, ui.id().with("fiche"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        rep.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &nom));
+        if rep.hovered() || rep.has_focus() {
+            let bord = if rep.has_focus() { egui::Stroke::new(2.0, theme::ACCENT()) } else { egui::Stroke::NONE };
+            let r = zone.expand2(egui::vec2(6.0, 3.0));
+            ui.painter().set(fond, egui::epaint::RectShape::new(r, theme::RADIUS, theme::PRESS(), bord, egui::StrokeKind::Inside));
+        }
+        a.details |= rep.clicked();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (nom, aide) = match (fiche, c.groupe) {
+                (true, _) => ("Fermer", "Revenir aux messages"),
+                (_, true) => ("Membres", "Les personnes de ce groupe"),
+                _ => ("Profil", "Photo, réseaux et réglages de cette personne"),
+            };
+            a.details |= ui.button(nom).on_hover_text(aide).clicked();
+            if let Some(libre) = appel {
+                a.appeler |= icone::combine(ui, "Appeler", libre, false).clicked();
+            }
+        });
+    });
+}
+
+/// Photo, nom et réseau, en tête de la conversation.
+fn qui(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, large: f32, g: &mut Galerie) {
+    ui.horizontal(|ui| {
+        let photo = c.avatar.is_some();
+        if photo {
             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::hover());
             g.avatar(ui, r.center(), 40.0, c, theme::CARBON());
         }
+        let large = large - if photo { 48.0 } else { 0.0 };
         ui.vertical(|ui| {
             ui.spacing_mut().interact_size.y = 0.0;
-            let boutons = if appel.is_some() { 90.0 + icone::BOUTON + 8.0 } else { 90.0 };
-            let large = ui.available_width() - if c.groupe { 0.0 } else { boutons };
             tronque(ui.painter(), &c.titre, theme::bold(18.0), theme::TEXT(), large).afficher(ui, false);
             ui.horizontal(|ui| {
                 // Le médaillon de la photo donne déjà le réseau.
-                if c.avatar.is_none() {
+                if !photo {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                     icone::dessiner(ui.painter(), r.center(), 18.0, c.cle.reseau);
                 }
@@ -94,15 +126,6 @@ pub fn entete(ui: &mut egui::Ui, e: Entete<'_>, a: &mut Actions, g: &mut Galerie
                 ui.label(RichText::new(t).font(theme::regular(13.0)).color(couleur(c.cle.reseau)));
             });
         });
-        if !c.groupe {
-            let aide = if c.cle.reseau.chiffre() { "Numéro de sécurité, blocage et autres comptes" } else { "Regrouper ses comptes" };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                a.details |= ui.button(if fiche { "Fermer" } else { "Contact" }).on_hover_text(aide).clicked();
-                if let Some(libre) = appel {
-                    a.appeler |= icone::combine(ui, "Appeler", libre, false).clicked();
-                }
-            });
-        }
     });
 }
 
@@ -130,75 +153,6 @@ pub fn onglets(ui: &mut egui::Ui, c: &Conversation, p: &Personne, a: &mut Action
     });
 }
 
-/// Comptes proposés d'un coup : au-delà, chercher va plus vite que parcourir.
-const MAX_PROPOSES: usize = 8;
-
-/// Comptes déjà regroupés, et de quoi en ajouter un.
-fn comptes(ui: &mut egui::Ui, p: &Personne, tous: &[Personne], recherche: &mut String, a: &mut Actions) {
-    let ligne = |ui: &mut egui::Ui, l: &[Conversation], nom: &str, detail: &str, bouton: Option<&str>| {
-        ui.horizontal(|ui| {
-            let mut reseaux: Vec<Reseau> = l.iter().map(|c| c.cle.reseau).collect();
-            reseaux.dedup();
-            for r in reseaux {
-                let (z, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
-                icone::dessiner(ui.painter(), z.center(), 22.0, r);
-            }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.spacing_mut().interact_size.y = 0.0;
-                let large = ui.available_width() - 110.0;
-                tronque(ui.painter(), nom, theme::bold(15.0), theme::TEXT(), large).afficher(ui, false);
-                tronque(ui.painter(), detail, theme::regular(13.0), theme::MUTED(), large).afficher(ui, false);
-            });
-            let droite = egui::Layout::right_to_left(egui::Align::Center);
-            ui.with_layout(droite, |ui| bouton.is_some_and(|b| ui.button(b).clicked())).inner
-        })
-        .inner
-    };
-    ui.label(RichText::new("Comptes de cette personne").font(theme::bold(17.0)));
-    ui.add_space(4.0);
-    for c in &p.comptes {
-        let bouton = (p.comptes.len() > 1).then_some("Séparer");
-        if ligne(ui, std::slice::from_ref(c), &c.titre, c.cle.reseau.nom(), bouton) {
-            a.separer = Some(c.cle.clone());
-        }
-        ui.add_space(4.0);
-    }
-    ui.add_space(12.0);
-    ui.label(RichText::new("Ajouter un autre compte").font(theme::bold(15.0)));
-    ui.label(
-        RichText::new("Vérifiez que c'est bien la même personne : chacun choisit son nom. Rien n'est envoyé, et vous pourrez séparer.")
-            .color(theme::MUTED()),
-    );
-    ui.add_space(4.0);
-    let champ = egui::TextEdit::singleline(recherche).id(egui::Id::new("recherche-compte")).hint_text("Chercher un nom");
-    let rep = ui.add(champ.desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)));
-    clavier::suivre(&rep, recherche, clavier::Genre::Ligne);
-    ui.add_space(6.0);
-    let t = recherche.trim().to_lowercase();
-    let garde = |x: &&Personne| {
-        !x.comptes[0].groupe && !x.a(&p.comptes[0].cle) && (t.is_empty() || x.comptes.iter().any(|c| c.titre.to_lowercase().contains(&t)))
-    };
-    let mut l: Vec<(usize, &Personne)> = tous.iter().filter(garde).map(|x| (ressemblance(p, x), x)).collect();
-    // Tri stable : à ressemblance égale, les plus récents restent devant.
-    l.sort_by_key(|x| std::cmp::Reverse(x.0));
-    if l.is_empty() {
-        ui.label(RichText::new("Aucune autre conversation à regrouper.").color(theme::MUTED()));
-    }
-    for (proche, x) in l.iter().take(MAX_PROPOSES) {
-        let mut noms: Vec<_> = x.comptes.iter().map(|c| c.cle.reseau.nom()).collect();
-        noms.dedup();
-        let detail = format!("{}{}", noms.join(", "), if *proche > 0 { ", nom proche" } else { "" });
-        if ligne(ui, &x.comptes, x.nom(), &detail, Some("Regrouper")) {
-            a.joindre = Some(x.comptes[0].cle.clone());
-        }
-        ui.add_space(4.0);
-    }
-    if l.len() > MAX_PROPOSES {
-        ui.label(RichText::new(format!("Et {} autres : cherchez un nom.", l.len() - MAX_PROPOSES)).color(theme::MUTED()));
-    }
-}
-
 /// Remplace la saisie tant que l'inconnu n'est pas accepté.
 pub fn demande(ui: &mut egui::Ui, nom: &str, a: &mut Actions) {
     theme::card(ui, egui::Margin::same(14), |ui| {
@@ -213,69 +167,6 @@ pub fn demande(ui: &mut egui::Ui, nom: &str, a: &mut Actions) {
     });
 }
 
-/// Page du contact : ses comptes et, sur Lazarus, numéro de sécurité à comparer et blocage.
-pub fn fiche(ui: &mut egui::Ui, f: Fiche, a: &mut Actions) {
-    let Fiche { c, contact: k, qui, tous, recherche, bloquer } = f;
-    let nom = &c.titre;
-    egui::ScrollArea::vertical().id_salt("fiche").auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(ui.available_width().min(560.0));
-        ui.add_space(8.0);
-        comptes(ui, qui, tous, recherche, a);
-        ui.add_space(20.0);
-        if !c.cle.reseau.chiffre() {
-            return;
-        }
-        ui.label(RichText::new("Numéro de sécurité").font(theme::bold(17.0)));
-        match k.filter(|k| !k.securite.is_empty()) {
-            None => {
-                ui.label(RichText::new("Il apparaîtra après le premier message échangé.").color(theme::MUTED()));
-            }
-            Some(k) => {
-                ui.label(RichText::new(format!("Comparez ces chiffres avec ceux de {nom}, de vive voix ou côte à côte. S'ils sont identiques, personne ne s'est glissé entre vous.")).color(theme::MUTED()));
-                ui.add_space(8.0);
-                // Le sceau de la conversation : douze groupes de cinq chiffres, lisibles à voix haute.
-                theme::card_ex(ui, theme::sceau_fond(), egui::Stroke::new(1.0, theme::SCEAU()), 14, egui::Margin::same(16), |ui| {
-                    let groupes: Vec<&str> = (0..12).filter_map(|i| k.securite.get(i * 5..i * 5 + 5)).collect();
-                    egui::Grid::new("securite").num_columns(4).spacing([18.0, 10.0]).show(ui, |ui| {
-                        for ligne in groupes.chunks(4) {
-                            ligne.iter().for_each(|g| {
-                                ui.label(RichText::new(*g).font(theme::mono_bold(18.0)).color(theme::TEXT()));
-                            });
-                            ui.end_row();
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-                let mut v = k.verifie;
-                if theme::reglage(ui, &mut v, "Contact vérifié", Some("À activer après avoir comparé les chiffres."), theme::ACCENT()) {
-                    a.verifie = Some(v);
-                }
-            }
-        }
-        ui.add_space(20.0);
-        if !*bloquer {
-            *bloquer = theme::bouton(ui, "Bloquer ce contact…", theme::Role::Normal, theme::ACCENT(), false);
-            return;
-        }
-        ui.label(format!("Bloquer {nom} et effacer cette conversation de cet appareil ? Ses messages ne vous parviendront plus."));
-        ui.horizontal(|ui| {
-            if theme::bouton(ui, "Annuler", theme::Role::Normal, theme::ACCENT(), false) {
-                *bloquer = false;
-            }
-            a.bloquer |= theme::bouton(ui, "Bloquer", theme::Role::Destructive, theme::ACCENT(), false);
-        });
-    });
-}
-
-pub struct Fiche<'a> {
-    pub c: &'a Conversation,
-    pub contact: Option<&'a Contact>,
-    pub qui: &'a Personne,
-    pub tous: &'a [Personne],
-    pub recherche: &'a mut String,
-    pub bloquer: &'a mut bool,
-}
-
 pub struct Saisie<'a> {
     pub brouillon: &'a mut String,
     pub piece: Option<&'a Media>,
@@ -284,11 +175,23 @@ pub struct Saisie<'a> {
     pub reseau: Reseau,
     pub mobile: bool,
     pub gifs: &'a mut Gifs,
+    /// Message vocal en cours d'enregistrement.
+    pub dictee: Option<&'a Dictee>,
+    /// Le micro est libre.
+    pub micro: bool,
+    /// Boutons à montrer.
+    pub avec_gifs: bool,
+    pub avec_vocaux: bool,
+    /// Ce que les extensions font du brouillon, si elles y changent quelque chose.
+    pub partira: Option<&'a str>,
 }
 
 /// Zone de saisie : Entrée envoie, Maj+Entrée passe à la ligne (sur téléphone, le bouton envoie).
 pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) -> egui::Response {
     let Saisie { piece, modifie, reseau, mobile, .. } = s;
+    if let Some(d) = s.dictee {
+        return vocal::enregistrement(ui, d, &mut a.dicter);
+    }
     // On ne change que le texte d'un message déjà parti.
     let images = !modifie;
     if modifie {
@@ -300,13 +203,19 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
     }
     let indice = match (modifie, piece) {
         (true, _) => "Nouveau texte".to_string(),
-        (_, Some(_)) => "Ajouter une légende".to_string(),
+        (_, Some(k)) if k.genre != Genre::Audio => "Ajouter une légende".to_string(),
         // Sur téléphone, la place manque : le réseau est déjà écrit en haut.
         _ if mobile => "Message".to_string(),
         _ => format!("Message via {}", reseau.nom()),
     };
     if let Some(k) = piece {
         ui.horizontal(|ui| {
+            if k.genre == Genre::Audio {
+                let large = ui.available_width() - 90.0;
+                g.vocal(ui, k, vocal::place(large));
+                a.retirer |= ui.button("Retirer").clicked();
+                return;
+            }
             g.miniature(ui, k);
             ui.label(
                 RichText::new(match k.genre {
@@ -320,6 +229,15 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
         });
         ui.add_space(6.0);
     }
+    if let Some(t) = s.partira {
+        ui.label(RichText::new("Partira ainsi").font(theme::bold(12.0)).color(theme::MUTED()));
+        egui::ScrollArea::vertical().id_salt("partira").max_height(72.0).show(ui, |ui| {
+            let large = ui.available_width();
+            let police = egui::TextStyle::Body.resolve(ui.style());
+            emoji::texte(ui.ctx(), t, police, theme::TEXT(), egui::text::TextWrapping::wrap_at_width(large)).afficher(ui, false);
+        });
+        ui.add_space(6.0);
+    }
     let r = ui.horizontal(|ui| {
         // Place réservée d'abord, bouton posé ensuite : il s'aligne sur la saisie, dont la hauteur varie.
         let cote = if mobile { 44.0 } else { 40.0 };
@@ -329,7 +247,8 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
         }
         // Sur téléphone, la place manque : « GIF » occupe celle d'« Envoyer » tant qu'il n'y a rien à envoyer.
         let vide = piece.is_none() && s.brouillon.trim().is_empty();
-        let a_part = if images && !mobile { cote + 8.0 } else { 0.0 };
+        let boutons = s.avec_gifs as u8 + s.avec_vocaux as u8;
+        let a_part = if images && !mobile { boutons as f32 * (cote + 8.0) } else { 0.0 };
         let l = (ui.available_width() - 104.0 - emoji::cote_bouton(mobile) - 8.0 - a_part).max(80.0);
         let rep = egui::ScrollArea::vertical()
             .id_salt("saisie")
@@ -351,12 +270,24 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
             a.envoyer = true;
         }
         emoji::bouton(ui, mobile);
-        if images && mobile && vide {
-            s.gifs.bouton(ui, egui::vec2(88.0, 44.0), true);
+        if images && mobile && vide && boutons > 0 {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if s.avec_gifs {
+                s.gifs.bouton(ui, egui::Vec2::splat(44.0), true);
+            }
+            if s.avec_vocaux && ui.add_enabled_ui(s.micro, |ui| vocal::bouton(ui, 44.0)).inner {
+                a.dicter = Some(vocal::Geste::Commencer);
+            }
             return rep;
         }
         if images && !mobile {
-            s.gifs.bouton(ui, egui::Vec2::splat(cote), false);
+            if s.avec_gifs {
+                s.gifs.bouton(ui, egui::Vec2::splat(cote), false);
+            }
+            // Une pièce attend déjà : l'envoyer d'abord.
+            if s.avec_vocaux && ui.add_enabled_ui(s.micro && piece.is_none(), |ui| vocal::bouton(ui, cote)).inner {
+                a.dicter = Some(vocal::Geste::Commencer);
+            }
         }
         let b = egui::Button::new(RichText::new(if modifie { "Modifier" } else { "Envoyer" }).color(theme::ON_FILL()))
             .fill(theme::ACCENT())
@@ -365,7 +296,7 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
         rep
     });
     emoji::panneau(ui, s.brouillon, mobile);
-    if images {
+    if images && s.avec_gifs {
         s.gifs.panneau(ui, mobile);
     }
     r.inner
@@ -395,6 +326,10 @@ pub struct Vue<'a> {
     pub apercus: &'a HashMap<String, Apercu>,
     /// Nom → (adresse, photo), dans un groupe.
     pub membres: &'a super::galerie::Membres,
+    /// Textes changés par une extension, par message.
+    pub affiches: &'a HashMap<String, String>,
+    /// Montrer l'aperçu des liens.
+    pub liens: bool,
     pub mobile: bool,
 }
 
@@ -508,9 +443,9 @@ fn bulle(ui: &mut egui::Ui, v: &Vue, m: &Message, large: f32, auteur: bool, a: &
     let max = (large * 0.78).clamp(120.0, 560.0);
     let mesure = |t: &str, f: egui::FontId, c| emoji::texte(ui.ctx(), t, f, c, egui::text::TextWrapping::wrap_at_width(max));
     let invitation = v.invitations.get(&m.id);
-    let texte = invitation.map_or(&m.texte, |i| &i.texte);
+    let texte = invitation.map(|i| &i.texte).or(v.affiches.get(&m.id)).unwrap_or(&m.texte);
     let corps = mesure(texte, emoji::corps(texte, egui::TextStyle::Body.resolve(ui.style())), theme::TEXT());
-    let lien = liens::premier(&m.texte).filter(|_| invitation.is_none());
+    let lien = liens::premier(&m.texte).filter(|_| v.liens && invitation.is_none());
     let nom = if auteur { m.auteur.as_str() } else { "" };
     let place = m.media.as_ref().map(|k| g.place(k, max));
     let nom = mesure(nom, theme::bold(13.0), theme::ACCENT());

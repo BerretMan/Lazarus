@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/lazarus-appel", "crates/lazarus-chiffre", "crates/lazarus-core", "crates/lazarus-reseaux", "crates/lazarus-synchro", "crates/lazarus-ui", "apps/desktop", "apps/android"]
+members = ["crates/lazarus-appel", "crates/lazarus-chiffre", "crates/lazarus-core", "crates/lazarus-extension", "crates/lazarus-reseaux", "crates/lazarus-synchro", "crates/lazarus-ui", "crates/lazarus-vocal", "apps/desktop", "apps/android", "extensions/latex"]
 default-members = ["apps/desktop"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.96"
 license = "AGPL-3.0-only"
@@ -15,9 +15,12 @@ publish = false
 lazarus-appel = { path = "crates/lazarus-appel" }
 lazarus-chiffre = { path = "crates/lazarus-chiffre" }
 lazarus-core = { path = "crates/lazarus-core" }
+extension-latex = { path = "extensions/latex" }
+lazarus-extension = { path = "crates/lazarus-extension" }
 lazarus-reseaux = { path = "crates/lazarus-reseaux" }
 lazarus-synchro = { path = "crates/lazarus-synchro" }
 lazarus-ui = { path = "crates/lazarus-ui" }
+lazarus-vocal = { path = "crates/lazarus-vocal" }
 eframe = { version = "0.35.0", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["cookies", "rustls", "form", "json"] }
 # 0.43 et pas plus : `whatsapp-rust` impose libsqlite3-sys 0.40, et un binaire n'accepte qu'un seul SQLite.
@@ -68,6 +71,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.sonora-simd]
+opt-level = 3
+
+[profile.dev.package.wasmi]
 opt-level = 3
 
 [profile.dev.package.lazarus-appel]

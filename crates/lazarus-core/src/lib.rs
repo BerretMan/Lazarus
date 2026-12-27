@@ -4,6 +4,7 @@ pub mod base;
 pub mod connecteur;
 pub mod demo;
 pub mod dossiers;
+pub mod extensions;
 pub mod gifs;
 pub mod hub;
 pub mod invitation;

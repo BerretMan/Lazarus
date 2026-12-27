@@ -9,6 +9,7 @@ description = "Lazarus : appels vocaux chiffrés de bout en bout, voix déformé
 
 [dependencies]
 lazarus-core.workspace = true
+lazarus-vocal.workspace = true
 # Même version que lazarus-synchro.
 iroh = "1.5"
 cpal = { version = "0.18", default-features = false }

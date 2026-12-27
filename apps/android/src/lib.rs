@@ -39,7 +39,7 @@ fn android_main(app: AndroidApp) {
         }
     });
     let a = app.clone();
-    fichiers::set_provider(move |videos| saisie::choisir(&a, videos));
+    fichiers::set_provider(move |quoi| saisie::choisir(&a, quoi));
     let a = app.clone();
     platform::set_garde(move |code| {
         if let Err(e) = saisie::garder(&a, code) {
@@ -567,6 +567,7 @@ mod saisie {
     use jni::objects::{JClass, JObject, JString, JValue};
     use jni::sys::jint;
     use lazarus_ui::clavier::{self, Ordre, rang, utf16};
+    use lazarus_ui::fichiers::Quoi;
     use std::mem::ManuallyDrop;
     use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
@@ -651,12 +652,16 @@ mod saisie {
         }
     }
 
-    /// Ouvre la galerie et attend la réponse. Un choix resté ouvert est abandonné.
-    pub fn choisir(app: &AndroidApp, videos: bool) -> Choix {
+    /// Ouvre la galerie, ou les fichiers, et attend la réponse. Un choix resté ouvert est abandonné.
+    pub fn choisir(app: &AndroidApp, quoi: Quoi) -> Choix {
+        let quoi = match quoi {
+            Quoi::Images => 0,
+            Quoi::ImagesEtVideos => 1,
+            Quoi::Fichier => 2,
+        };
         let (tx, rx) = mpsc::channel();
         *CHOIX.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
-        let r =
-            avec(app, |env, a| env.call_method(a, jni::jni_str!("choisir"), jni::jni_sig!("(Z)V"), &[JValue::Bool(videos)]).map(|_| ()));
+        let r = avec(app, |env, a| env.call_method(a, jni::jni_str!("choisir"), jni::jni_sig!("(I)V"), &[JValue::Int(quoi)]).map(|_| ()));
         if let Err(e) = r {
             log::warn!("galerie : {e}");
             return Some(Err("La galerie ne s'ouvre pas.".into()));

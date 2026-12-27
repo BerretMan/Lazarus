@@ -169,13 +169,13 @@ fn document(d: Option<&tl::enums::Document>) -> Jointe {
     let Some(tl::enums::Document::Document(d)) = d else { return Jointe::Etiquette("[fichier]".into()) };
     let (mut l, mut h) = (0, 0);
     let (mut anime, mut video, mut vocal) = (false, false, false);
-    let (mut emoji, mut nom) = (None, "");
+    let (mut emoji, mut nom, mut duree) = (None, "", 0);
     for a in &d.attributes {
         match a {
             Attribut::ImageSize(t) => (l, h) = (cote(t.w), cote(t.h)),
             Attribut::Video(t) => (video, l, h) = (true, cote(t.w), cote(t.h)),
             Attribut::Animated => anime = true,
-            Attribut::Audio(t) => vocal = t.voice,
+            Attribut::Audio(t) => (vocal, duree) = (t.voice, u32::try_from(t.duration).unwrap_or(0).saturating_mul(1000)),
             Attribut::Sticker(t) => emoji = Some(t.alt.as_str()),
             Attribut::Filename(t) => nom = &t.file_name,
             _ => {}
@@ -194,13 +194,14 @@ fn document(d: Option<&tl::enums::Document>) -> Jointe {
         None if video || mime.starts_with("video/") => (Genre::Video, vignette().or_else(entier)),
         None if image && taille <= MAX as u64 => (Genre::Image, entier()),
         None if mime.starts_with("image/") => (Genre::Image, vignette()),
+        None if vocal || mime == "audio/ogg" => (Genre::Audio, (taille <= MAX as u64).then(|| (String::new(), taille, duree, 0))),
         None => (Genre::Image, None),
     };
     let Some((choisie, octets, tl, th)) = choix else {
         return Jointe::Etiquette(match emoji {
             Some("") => "[autocollant]".into(),
             Some(e) => format!("[autocollant {}]", e.chars().take(16).collect::<String>()),
-            None if vocal || mime == "audio/ogg" => "[vocal]".into(),
+            None if genre == Genre::Audio => "[vocal]".into(),
             None if mime.starts_with("audio/") => "[audio]".into(),
             None if nom.is_empty() => "[fichier]".into(),
             None => format!("[fichier] {}", nom.chars().take(80).collect::<String>()),
@@ -334,6 +335,7 @@ pub fn format(octets: &[u8], genre: Genre) -> Result<(&'static str, &'static str
         [0xff, 0xd8, 0xff, ..] => Ok(("photo.jpg", "image/jpeg")),
         [0x89, b'P', b'N', b'G', ..] => Ok(("photo.png", "image/png")),
         [b'G', b'I', b'F', b'8', ..] => Ok(("animation.gif", "image/gif")),
+        [b'O', b'g', b'g', b'S', ..] => Ok(("vocal.ogg", "audio/ogg")),
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => Ok(("video.mp4", "video/mp4")),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => match genre {
             // Il arriverait figé chez l'autre.
@@ -344,13 +346,33 @@ pub fn format(octets: &[u8], genre: Genre) -> Result<(&'static str, &'static str
     }
 }
 
-/// Décrit le fichier déjà téléversé : photo, animation muette en boucle, ou vidéo.
-pub fn piece(file: tl::enums::InputFile, (nom, mime): (&str, &str), m: &Media, octets: usize) -> InputMedia {
+/// Courbe d'un message vocal : cent valeurs de 5 bits, à la suite.
+pub fn onde(octets: &[u8]) -> Option<Vec<u8>> {
+    let v = lazarus_vocal::lire(octets).ok()?.onde(100);
+    let mut o = vec![0u8; (v.len() * 5).div_ceil(8)];
+    for (i, x) in v.iter().enumerate() {
+        let (n, bit) = ((x * 31.0) as u16, i * 5);
+        let deux = n << (bit % 8);
+        o[bit / 8] |= deux as u8;
+        if let Some(b) = o.get_mut(bit / 8 + 1) {
+            *b |= (deux >> 8) as u8;
+        }
+    }
+    Some(o)
+}
+
+/// Décrit le fichier déjà téléversé : photo, animation muette en boucle, vidéo, ou message vocal et sa courbe.
+pub fn piece(file: tl::enums::InputFile, (nom, mime): (&str, &str), m: &Media, octets: usize, onde: Option<Vec<u8>>) -> InputMedia {
     let dim = |n: u32| n.min(16_384) as i32;
     let (w, h) = (dim(m.largeur), dim(m.hauteur));
     let mut attributes: Vec<Attribut> = vec![tl::types::DocumentAttributeFilename { file_name: nom.into() }.into()];
     let anime = mime == "image/gif" || (mime == "video/mp4" && m.genre == Genre::Gif);
-    if mime == "video/mp4" {
+    if mime == "audio/ogg" {
+        // Un nom en ferait un fichier.
+        attributes.clear();
+        let duration = m.largeur.div_ceil(1000).min(i32::MAX as u32) as i32;
+        attributes.push(tl::types::DocumentAttributeAudio { voice: true, duration, title: None, performer: None, waveform: onde }.into());
+    } else if mime == "video/mp4" {
         attributes.push(
             tl::types::DocumentAttributeVideo {
                 round_message: false,
@@ -546,10 +568,28 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn vocaux() {
+        let audio =
+            |voice| Attribut::Audio(tl::types::DocumentAttributeAudio { voice, duration: 7, title: None, performer: None, waveform: None });
+        let (m, r) = media(&msg_doc("audio/ogg", 9_000, vec![audio(true)], None));
+        assert_eq!((m.genre, m.largeur, m.hauteur, r.vignette.as_str(), r.taille), (Genre::Audio, 7000, 0, "", 9_000));
+        assert_eq!(etiquette(&msg_doc("audio/ogg", MAX as i64 + 1, vec![audio(true)], None)), "[vocal]");
+
+        let o = lazarus_vocal::coder(&vec![0.5; 48_000]).unwrap();
+        let f = format(&o, Genre::Audio).unwrap();
+        let k = Media { genre: Genre::Audio, largeur: 1001, hauteur: 0, reference: String::new(), fichier: None };
+        let courbe = onde(&o).unwrap();
+        let depose = tl::types::InputFile { id: 1, parts: 1, name: "a".into(), md5_checksum: String::new() }.into();
+        assert_eq!(courbe.len(), 63);
+        let InputMedia::UploadedDocument(d) = piece(depose, f, &k, o.len(), Some(courbe)) else { panic!() };
+        let [Attribut::Audio(x)] = &d.attributes[..] else { panic!("un nom en ferait un fichier") };
+        assert!(x.voice && x.duration == 2 && x.waveform.is_some() && d.mime_type == "audio/ogg");
+    }
+
+    #[test]
     fn autres_types_en_toutes_lettres() {
         let nom = tl::types::DocumentAttributeFilename { file_name: "bail.pdf".into() }.into();
         assert_eq!(etiquette(&msg_doc("application/pdf", 5, vec![nom], None)), "[fichier] bail.pdf");
-        assert_eq!(etiquette(&msg_doc("audio/ogg", 5, vec![], None)), "[vocal]");
         assert_eq!(etiquette(&msg_doc("audio/mpeg", 5, vec![], None)), "[audio]");
         assert_eq!(jointe(None), Jointe::Rien);
     }
@@ -601,24 +641,24 @@ pub(super) mod tests {
         let fichier = || tl::types::InputFile { id: 1, parts: 1, name: "a".into(), md5_checksum: String::new() }.into();
         let m = |genre, largeur, hauteur| Media { genre, largeur, hauteur, reference: String::new(), fichier: None };
         let jpeg = format(&[0xff, 0xd8, 0xff, 0xe0], Genre::Image).unwrap();
-        assert!(matches!(piece(fichier(), jpeg, &m(Genre::Image, 800, 600), 4), InputMedia::UploadedPhoto(_)));
+        assert!(matches!(piece(fichier(), jpeg, &m(Genre::Image, 800, 600), 4, None), InputMedia::UploadedPhoto(_)));
         // Hors des limites d'une photo : document, avec ses dimensions.
         let doc = |p| match p {
             InputMedia::UploadedDocument(d) => d,
             _ => panic!("document attendu"),
         };
-        let d = doc(piece(fichier(), jpeg, &m(Genre::Image, 9_000, 9_000), 4));
+        let d = doc(piece(fichier(), jpeg, &m(Genre::Image, 9_000, 9_000), 4, None));
         assert!(d.attributes.contains(&image(9_000, 9_000)) && !d.attributes.contains(&Attribut::Animated));
-        doc(piece(fichier(), jpeg, &m(Genre::Image, 800, 600), MAX_PHOTO + 1));
+        doc(piece(fichier(), jpeg, &m(Genre::Image, 800, 600), MAX_PHOTO + 1, None));
 
-        let d = doc(piece(fichier(), format(b"GIF89a", Genre::Gif).unwrap(), &m(Genre::Gif, 9, 8), 6));
+        let d = doc(piece(fichier(), format(b"GIF89a", Genre::Gif).unwrap(), &m(Genre::Gif, 9, 8), 6, None));
         assert_eq!(d.mime_type, "image/gif");
         assert!(d.attributes.contains(&Attribut::Animated) && !d.force_file);
         let mp4 = format(b"\0\0\0\x18ftypmp42", Genre::Gif).unwrap();
-        let d = doc(piece(fichier(), mp4, &m(Genre::Gif, 9, 8), 12));
+        let d = doc(piece(fichier(), mp4, &m(Genre::Gif, 9, 8), 12, None));
         assert!(d.attributes.contains(&Attribut::Animated) && !d.nosound_video);
         assert!(d.attributes.iter().any(|a| matches!(a, Attribut::Video(v) if v.nosound && (v.w, v.h) == (9, 8))));
-        let d = doc(piece(fichier(), mp4, &m(Genre::Video, 9, 8), 12));
+        let d = doc(piece(fichier(), mp4, &m(Genre::Video, 9, 8), 12, None));
         assert!(!d.attributes.contains(&Attribut::Animated));
 
         assert!(format(b"RIFF\0\0\0\0WEBPVP8X", Genre::Gif).is_err());

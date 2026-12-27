@@ -190,13 +190,26 @@ fn cache(ctx: &Context) -> Arc<Mutex<Cache>> {
 }
 
 fn composer(t: &str, police: &FontId, couleur: Color32, coupe: TextWrapping) -> (LayoutJob, Vec<(Range<usize>, u16)>) {
+    super::polices::voir(t);
     let mut job = LayoutJob { wrap: coupe, ..Default::default() };
     let format = |famille: FontFamily| TextFormat::simple(FontId::new(police.size, famille), couleur);
+    let ecrire = |job: &mut LayoutJob, mut t: &str| {
+        while let Some(r) = super::polices::marquee(t) {
+            if r.start > 0 {
+                job.append(&t[..r.start], 0.0, format(police.family.clone()));
+            }
+            job.append(&t[r.clone()], 0.0, format(FontFamily::Name(super::polices::MARQUES.into())));
+            t = &t[r.end..];
+        }
+        if !t.is_empty() {
+            job.append(t, 0.0, format(police.family.clone()));
+        }
+    };
     let (mut emojis, mut octet, mut rang) = (vec![], 0, 0);
     for m in decouper(t) {
         let avant = &t[octet..m.octets.start];
         if !avant.is_empty() {
-            job.append(avant, 0.0, format(police.family.clone()));
+            ecrire(&mut job, avant);
         }
         // Le premier caractère prend toute la place, les suivants aucune.
         let suite = &t[m.octets.clone()];
@@ -211,9 +224,10 @@ fn composer(t: &str, police: &FontId, couleur: Color32, coupe: TextWrapping) -> 
         rang += n;
         octet = m.octets.end;
     }
-    if octet < t.len() || t.is_empty() {
-        job.append(&t[octet..], 0.0, format(police.family.clone()));
+    if t.is_empty() {
+        job.append("", 0.0, format(police.family.clone()));
     }
+    ecrire(&mut job, &t[octet..]);
     (job, emojis)
 }
 

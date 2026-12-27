@@ -264,6 +264,33 @@ fn suppression_modification_et_reactions() {
 
 /// Une version sans médias n'a gardé que « [photo] » : l'ouverture redemande ces messages, et la réponse les complète.
 #[test]
+fn vocal_a_part_du_texte() {
+    let (h, l) = hub();
+    let c = IdConv::new(Reseau::Telegram, "a");
+    let f = h.medias().ranger(c.reseau, b"OggS").unwrap();
+    h.envoyer_media(&c, "avec un mot", Some(Media::vocal(f, 2500))).unwrap();
+    let envois: Vec<_> = l
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|x| match x {
+            Commande::Envoyer { texte, media, .. } => (texte.clone(), media.as_ref().map(|k| (k.genre, k.largeur))),
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(envois, [(String::new(), Some((Genre::Audio, 2500))), ("avec un mot".into(), None)]);
+    // Gardé par une version qui n'en montrait que l'étiquette : à redemander.
+    let vieux = |id: &str, texte: &str| Message { texte: texte.into(), ..msg(id, false, 5) };
+    let (mut h, _) = hub();
+    for m in [vieux("1", "[vocal]"), vieux("2", "[vocal] à vue unique, à ouvrir sur le téléphone")] {
+        h.emetteur(c.reseau).emettre(Evenement::Message { msg: m, nouveau: false });
+    }
+    h.relever();
+    let ids: Vec<_> = h.base().medias_perdus(&c, 1, 9).unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, ["1"]);
+}
+
+#[test]
 fn photos_gardees_sans_media_redemandees() {
     let (mut h, l) = hub();
     h.ajouter(Box::new(Faux(Reseau::WhatsApp, l.clone())));
@@ -338,4 +365,23 @@ fn apercus_ranges_et_effaces() {
     h.relever();
     assert!(h.base().apercus(&c).unwrap().is_empty());
     assert!(h.medias().lire(&film).is_err() && h.medias().lire(&image).is_err());
+}
+
+#[test]
+fn mention_des_autres_images_effacee() {
+    let (mut h, _) = hub();
+    let c = IdConv::new(Reseau::Instagram, "a");
+    let e = h.emetteur(c.reseau);
+    let recu = |texte: &str| {
+        let k = Media { genre: Genre::Image, largeur: 4, hauteur: 3, reference: "r".into(), fichier: None };
+        let m = Message { conv: c.clone(), texte: texte.into(), media: Some(k), ..msg("1", false, 5) };
+        e.emettre(Evenement::Message { msg: m, nouveau: false });
+    };
+    recu("[+ 7 à voir sur Instagram]");
+    // L'image est déjà sur le disque : elle y reste.
+    e.emettre(Evenement::MediaPret { conv: "a".into(), id: "1".into(), fichier: "f".into() });
+    recu("");
+    h.relever();
+    let m = h.base().message(&c, "1").unwrap().unwrap();
+    assert_eq!((m.texte.as_str(), m.media.unwrap().fichier.as_deref()), ("", Some("f")));
 }

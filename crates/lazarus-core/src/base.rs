@@ -1,6 +1,6 @@
 //! Base locale SQLite. Toutes les écritures sont idempotentes : rejouer un événement ne change rien.
 use crate::medias::Medias;
-use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Notes, Repere, Reseau};
+use crate::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Notes, Participant, Repere, Reseau};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,8 +43,15 @@ CREATE TRIGGER IF NOT EXISTS apercus_suivi AFTER UPDATE OF id ON messages
 -- Qui se cache derrière un nom dans un groupe. Adresse vide : deux personnes y portent ce nom.
 CREATE TABLE IF NOT EXISTS membres(
   reseau TEXT NOT NULL, conv TEXT NOT NULL, nom TEXT NOT NULL, adresse TEXT NOT NULL, PRIMARY KEY(reseau, conv, nom)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS participants(
+  reseau TEXT NOT NULL, conv TEXT NOT NULL, adresse TEXT NOT NULL, nom TEXT NOT NULL, pseudo TEXT NOT NULL,
+  PRIMARY KEY(reseau, conv, adresse)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS participants_adresse ON participants(reseau, adresse);
+CREATE TRIGGER IF NOT EXISTS participants_oubli AFTER DELETE ON conversations
+  BEGIN DELETE FROM participants WHERE reseau=OLD.reseau AND conv=OLD.id; END;
 CREATE TABLE IF NOT EXISTS visages(
   reseau TEXT NOT NULL, adresse TEXT NOT NULL, fichier TEXT NOT NULL DEFAULT '', PRIMARY KEY(reseau, adresse)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS extensions(id TEXT PRIMARY KEY, module BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS reglages(cle TEXT PRIMARY KEY, valeur TEXT NOT NULL) WITHOUT ROWID;
 ";
 
@@ -100,6 +107,15 @@ pub struct Contact {
     pub verifie: bool,
     /// Numéro de sécurité (60 chiffres) ; vide tant que la clé du contact n'est pas connue.
     pub securite: String,
+}
+
+/// Participant d'une conversation, tel que la fiche le montre.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Present {
+    pub qui: Participant,
+    pub photo: Option<String>,
+    /// Ma conversation à deux avec cette personne.
+    pub conv: Option<String>,
 }
 
 pub struct Base {
@@ -196,7 +212,8 @@ impl Base {
     pub fn medias_perdus(&self, c: &IdConv, page: usize, max: usize) -> Res<Vec<Repere>> {
         let mut s = self.cx.prepare_cached(
             "SELECT id,moi,date,m_genre=0 AND texte NOT LIKE '%à vue unique%'
-               AND (texte LIKE '[photo]%' OR texte LIKE '[vidéo]%' OR texte LIKE '[autocollant]%')
+               AND (texte LIKE '[photo]%' OR texte LIKE '[vidéo]%' OR texte LIKE '[autocollant]%'
+                    OR texte LIKE '[vocal]%' OR texte LIKE '[audio]%')
              FROM messages WHERE reseau=?1 AND conv=?2 AND id NOT LIKE 'local:%' ORDER BY date DESC, id DESC",
         )?;
         let l: Vec<(Repere, bool)> = s
@@ -383,6 +400,39 @@ impl Base {
         self.cx.prepare_cached(sql)?.query_map([c.reseau.cle(), &c.id], ligne)?.collect()
     }
 
+    /// Remplace la liste des participants : ceux qui sont partis n'y restent pas.
+    pub fn noter_participants(&self, c: &IdConv, l: &[Participant]) -> Res<()> {
+        let r = c.reseau.cle();
+        self.cx.execute("DELETE FROM participants WHERE reseau=?1 AND conv=?2", [r, &c.id])?;
+        let mut s = self.cx.prepare_cached("INSERT OR IGNORE INTO participants VALUES(?1,?2,?3,?4,?5)")?;
+        let mut v = self.cx.prepare_cached("INSERT OR IGNORE INTO visages(reseau,adresse) VALUES(?1,?2)")?;
+        for p in l.iter().filter(|p| !p.adresse.is_empty()) {
+            s.execute([r, &c.id, &p.adresse, &p.nom, &p.pseudo])?;
+            v.execute([r, &p.adresse])?;
+        }
+        Ok(())
+    }
+
+    /// Par ordre alphabétique, ceux dont on ignore le nom à la fin.
+    pub fn participants(&self, c: &IdConv) -> Res<Vec<Present>> {
+        // L'adresse est celle de notre conversation à deux, ou bien cette conversation a la même personne pour participant.
+        let sql = "SELECT p.adresse, p.nom, p.pseudo, coalesce(nullif(v.fichier,''), k.avatar, ''), coalesce(k.id,'') FROM participants p
+            LEFT JOIN visages v ON v.reseau=p.reseau AND v.adresse=p.adresse
+            LEFT JOIN conversations k ON k.reseau=p.reseau AND k.groupe=0 AND k.id=coalesce(
+                (SELECT id FROM conversations WHERE reseau=p.reseau AND id=p.adresse AND groupe=0),
+                (SELECT q.conv FROM participants q JOIN conversations d ON d.reseau=q.reseau AND d.id=q.conv AND d.groupe=0
+                 WHERE q.reseau=p.reseau AND q.adresse=p.adresse LIMIT 1))
+            WHERE p.reseau=?1 AND p.conv=?2";
+        let plein = |t: String| Some(t).filter(|t| !t.is_empty());
+        let ligne = |r: &Row| {
+            let qui = Participant { adresse: r.get(0)?, nom: r.get(1)?, pseudo: r.get(2)? };
+            Ok(Present { qui, photo: plein(r.get(3)?), conv: plein(r.get(4)?) })
+        };
+        let mut l: Vec<Present> = self.cx.prepare_cached(sql)?.query_map([c.reseau.cle(), &c.id], ligne)?.collect::<Res<_>>()?;
+        l.sort_by_cached_key(|p| (p.qui.nom.is_empty(), crate::personnes::simple(&p.qui.nom), p.qui.pseudo.clone()));
+        Ok(l)
+    }
+
     /// Photo d'une conversation ou d'une personne. Efface les fichiers qui ne servent plus.
     pub fn changer_photo(&self, c: &IdConv, fichier: Option<&str>) -> Res<()> {
         let f = fichier.unwrap_or_default();
@@ -432,6 +482,7 @@ impl Base {
             "DELETE FROM conversations WHERE reseau=?1",
             "DELETE FROM morts WHERE reseau=?1",
             "DELETE FROM membres WHERE reseau=?1",
+            "DELETE FROM participants WHERE reseau=?1",
             "DELETE FROM visages WHERE reseau=?1",
             "DELETE FROM journal WHERE reseau=?1",
             "DELETE FROM partages WHERE cle LIKE 'brouillon/'||?1||'/%'",
@@ -447,6 +498,19 @@ impl Base {
 
     pub fn reglage(&self, cle: &str) -> Res<Option<String>> {
         self.cx.query_row("SELECT valeur FROM reglages WHERE cle=?1", [cle], |r| r.get(0)).optional()
+    }
+
+    /// Modules WebAssembly installés, par ordre de nom.
+    pub fn extensions(&self) -> Res<Vec<(String, Vec<u8>)>> {
+        self.cx.prepare("SELECT id,module FROM extensions ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    pub fn ranger_extension(&self, id: &str, module: &[u8]) -> Res<()> {
+        self.cx.execute("INSERT INTO extensions VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET module=?2", params![id, module]).map(drop)
+    }
+
+    pub fn retirer_extension(&self, id: &str) -> Res<()> {
+        self.cx.execute("DELETE FROM extensions WHERE id=?1", [id]).map(drop)
     }
 
     pub fn regler(&self, cle: &str, v: &str) -> Res<()> {
@@ -509,6 +573,11 @@ pub fn enregistrer_message(cx: &Connection, m: &Message, compter: bool) -> Res<b
              WHERE reseau=?1 AND conv=?2 AND id=?3 AND m_fichier='' AND ?8<>''",
             params![r, m.conv.id, m.id, m.texte, genre, large, haut, reference],
         )?;
+        // Les autres images de ce message arrivent désormais aussi : l'ancienne mention n'a plus lieu d'être.
+        cx.execute(
+            "UPDATE messages SET texte=?4 WHERE reseau=?1 AND conv=?2 AND id=?3 AND texte LIKE '[+ % à voir sur Instagram]' AND ?5<>''",
+            params![r, m.conv.id, m.id, m.texte, reference],
+        )?;
         // Son image est déjà là, mais c'était une vidéo : de quoi la charger.
         if k.is_some_and(|k| k.genre == Genre::Video) {
             cx.execute(
@@ -567,6 +636,8 @@ fn apercu_message(t: &str, g: Option<Genre>) -> String {
     match (g, apercu(t)) {
         (None, t) => t,
         (Some(g), t) if t.is_empty() => g.nom().into(),
+        // Le nom d'une musique : ce n'est pas un message vocal.
+        (Some(Genre::Audio), t) => t,
         (Some(g), t) => format!("{} : {t}", g.nom()),
     }
 }
@@ -601,5 +672,28 @@ mod tests {
         assert_eq!(photo("Alix"), None);
         b.oublier_reseau(r).unwrap();
         assert!(b.membres(&g).unwrap().is_empty());
+    }
+
+    #[test]
+    fn participants_d_un_groupe() {
+        let b = Base::memoire().unwrap();
+        let r = Reseau::Instagram;
+        let conv = |id: &str, groupe| {
+            let sql = "INSERT INTO conversations(reseau,id,titre,groupe) VALUES('instagram',?1,'x',?2)";
+            b.cx.execute(sql, params![id, groupe]).unwrap();
+            IdConv::new(r, id)
+        };
+        let (g, seul) = (conv("g", true), conv("7", false));
+        let p = |adresse: &str, nom: &str| Participant { adresse: adresse.into(), nom: nom.into(), pseudo: format!("@{adresse}") };
+        b.noter_participants(&g, &[p("u/3", ""), p("u/2", "zoé"), p("u/1", "Élise"), p("u/4", "Parti")]).unwrap();
+        b.noter_participants(&g, &[p("u/3", ""), p("u/2", "zoé"), p("u/1", "Élise")]).unwrap();
+        b.noter_participants(&seul, &[p("u/2", "zoé")]).unwrap();
+        let vus = |c| b.participants(c).unwrap().into_iter().map(|x| (x.qui.nom, x.conv)).collect::<Vec<_>>();
+        assert_eq!(vus(&g), [("Élise".into(), None), ("zoé".into(), Some("7".into())), (String::new(), None)]);
+        let f = b.medias.ranger(r, b"image").unwrap();
+        b.changer_photo(&IdConv::new(r, "u/1"), Some(&f)).unwrap();
+        assert_eq!(b.participants(&g).unwrap()[0].photo, Some(f));
+        b.cx.execute("DELETE FROM conversations WHERE id='g'", []).unwrap();
+        assert!(b.participants(&g).unwrap().is_empty());
     }
 }

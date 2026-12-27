@@ -1,8 +1,9 @@
 //! Page « Paramètres » : apparence, version, mises à jour, crédits.
-use super::appareils;
 use super::theme::{self, Role};
+use super::{appareils, extensions};
 use crate::maj::{Etat, Maj};
 use eframe::egui::{self, Color32, Margin, RichText, TextureHandle, vec2};
+use lazarus_core::extensions::{Extensions, Fonction};
 use lazarus_core::hub::Hub;
 use lazarus_core::maj::{DEPOT, VERSION, publiee};
 
@@ -36,6 +37,7 @@ pub enum Action {
     /// Rang dans `APPARENCES`.
     Apparence(usize),
     Appareils(appareils::Action),
+    Extensions(extensions::Action),
     Verifier,
     Installer,
     Redemarrer,
@@ -46,7 +48,8 @@ pub enum Action {
 
 /// Réglages actuels.
 #[derive(Clone, Copy)]
-pub struct Choix {
+pub struct Choix<'a> {
+    pub extensions: &'a Extensions,
     /// Mises à jour automatiques.
     pub auto: bool,
     /// Rang dans `APPARENCES`.
@@ -59,6 +62,7 @@ pub struct Choix {
 pub struct Parametres {
     portraits: Vec<TextureHandle>,
     pub appareils: appareils::Appareils,
+    pub extensions: extensions::Page,
 }
 
 /// En haut de la liste, seulement quand l'utilisateur a quelque chose à faire.
@@ -93,16 +97,25 @@ impl Parametres {
                     style(ui, c.apparence)
                 });
                 ui.add_space(8.0);
+                let x = theme::card(ui, Margin::same(16), |ui| {
+                    ui.set_width(ui.available_width());
+                    self.extensions.afficher(ui, c.extensions).map(Action::Extensions)
+                });
+                ui.add_space(8.0);
                 let d = theme::card(ui, Margin::same(16), |ui| {
                     ui.set_width(ui.available_width());
                     self.appareils.afficher(ui, hub, mobile).map(Action::Appareils)
                 });
                 ui.add_space(8.0);
-                let v = theme::card(ui, Margin::same(16), |ui| {
-                    ui.set_width(ui.available_width());
-                    appels(ui, c.deformer)
+                // Rien à régler d'une fonction désactivée.
+                let v = c.extensions.a(Fonction::Appels).then(|| {
+                    let v = theme::card(ui, Margin::same(16), |ui| {
+                        ui.set_width(ui.available_width());
+                        appels(ui, c.deformer)
+                    });
+                    ui.add_space(8.0);
+                    v.inner
                 });
-                ui.add_space(8.0);
                 let a = theme::card(ui, Margin::same(16), |ui| {
                     ui.set_width(ui.available_width());
                     mise_a_jour(ui, m, c.auto)
@@ -113,7 +126,7 @@ impl Parametres {
                     self.credits(ui);
                 });
                 ui.add_space(12.0);
-                t.inner.or(d.inner).or(v.inner).or(a.inner)
+                t.inner.or(x.inner).or(d.inner).or(v.flatten()).or(a.inner)
             })
             .inner
     }
@@ -166,10 +179,13 @@ fn style(ui: &mut egui::Ui, apparence: usize) -> Option<Action> {
     ui.label(RichText::new("Thème").font(theme::bold(13.0)));
     // Autant d'échantillons par ligne que possible, tous de la même largeur.
     let (l, ecart) = (ui.available_width(), 10.0);
-    let n = (((l + ecart) / (104.0 + ecart)) as usize).clamp(2, theme::THEMES.len());
+    let tous = theme::THEMES.len();
+    let place = (((l + ecart) / (104.0 + ecart)) as usize).clamp(2, tous);
+    // Des rangées pleines quand le compte tombe juste.
+    let n = (2..=place).rev().find(|n| tous.is_multiple_of(*n)).unwrap_or(place);
     let large = ((l - ecart * (n - 1) as f32) / n as f32).floor().min(140.0);
     egui::Grid::new("themes").spacing(vec2(ecart, 8.0)).min_col_width(0.0).show(ui, |ui| {
-        for i in 0..theme::THEMES.len() {
+        for i in 0..tous {
             if theme::echantillon(ui, i, vec2(large, 96.0)) {
                 action = Some(Action::Theme(i));
             }

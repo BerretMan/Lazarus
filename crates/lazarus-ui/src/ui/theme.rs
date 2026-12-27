@@ -69,9 +69,9 @@ pub struct Theme {
     accent: (u32, u32),
 }
 
-/// Le premier est celui de départ. Lagune, Sapin et Cuivre en reprennent les clartés (OKLCH) : mêmes contrastes, autre teinte.
-/// Aucun ne s'approche de la teinte du sceau.
-pub static THEMES: [Theme; 5] = [
+/// Le premier est celui de départ. Les autres en reprennent les clartés (OKLCH) : mêmes contrastes, autre teinte. Kraft et
+/// Minuit en mêlent deux : le papier d'une enveloppe et l'encre bleue, la nuit et la lune. Aucun ne s'approche de la teinte du sceau.
+pub static THEMES: [Theme; 12] = [
     Theme {
         nom: "Carte postale",
         fond: (0x12171C, 0xF1F4F6),
@@ -141,6 +141,104 @@ pub static THEMES: [Theme; 5] = [
         pale: (0xA0A0A0, 0x636363),
         voile: (0x333333, 0xDEDEDE),
         accent: (0xE6E6E6, 0x262626),
+    },
+    Theme {
+        nom: "Kraft",
+        fond: (0x1E1507, 0xFBF2E6),
+        panneau: (0x251A0A, 0xFFF9F1),
+        carte: (0x33240E, 0xFFFFFF),
+        survol: (0x402D11, 0xF8E8D3),
+        trait_: (0x4F3A1B, 0xE3C69F),
+        trait_leger: (0x382912, 0xF2DFC6),
+        appui: (0x4C3718, 0xF3DBBB),
+        discret: (0xC5B49C, 0x5D4C34),
+        pale: (0xB3A087, 0x6E5D45),
+        voile: (0x1B304A, 0xDBEAFD),
+        accent: (0x81B7FC, 0x0155A8),
+    },
+    Theme {
+        nom: "Minuit",
+        fond: (0x0D152B, 0xF0F4FC),
+        panneau: (0x121A35, 0xF8FAFE),
+        carte: (0x192448, 0xFFFFFF),
+        survol: (0x1F2D5A, 0xE4EAF9),
+        trait_: (0x2A3B6D, 0xBFCAE6),
+        trait_leger: (0x1D294E, 0xDBE2F4),
+        appui: (0x27386A, 0xD5DFF5),
+        discret: (0xACB6D0, 0x454E67),
+        pale: (0x98A3BE, 0x555F78),
+        voile: (0x1A2A61, 0xDFE8FE),
+        accent: (0xBFB488, 0x62572F),
+    },
+    Theme {
+        nom: "Océan",
+        fond: (0x001A23, 0xEAF6FB),
+        panneau: (0x00202C, 0xF4FBFE),
+        carte: (0x002C3A, 0xFFFFFF),
+        survol: (0x013747, 0xDAEEF7),
+        trait_: (0x01465A, 0xACD2E2),
+        trait_leger: (0x003141, 0xCEE7F1),
+        appui: (0x004256, 0xC6E5F2),
+        discret: (0x9DBCC9, 0x345461),
+        pale: (0x88A9B7, 0x466572),
+        voile: (0x00373C, 0xC6F2F7),
+        accent: (0x35C9D8, 0x01646C),
+    },
+    Theme {
+        nom: "Lavande",
+        fond: (0x171421, 0xF3F2FB),
+        panneau: (0x1C1A29, 0xFAF9FE),
+        carte: (0x272438, 0xFFFFFF),
+        survol: (0x312D46, 0xEAE8F7),
+        trait_: (0x3F3A57, 0xCBC7E1),
+        trait_leger: (0x2C283E, 0xE2E0F1),
+        appui: (0x3C3754, 0xDFDCF2),
+        discret: (0xB6B3CD, 0x4F4B65),
+        pale: (0xA39FBC, 0x605C76),
+        voile: (0x312556, 0xE8E5FE),
+        accent: (0xB6A4FE, 0x5F35B6),
+    },
+    Theme {
+        nom: "Olive",
+        fond: (0x15180C, 0xF3F5EC),
+        panneau: (0x1B1E0F, 0xF9FAF5),
+        carte: (0x252916, 0xFFFFFF),
+        survol: (0x2F341B, 0xE9ECDE),
+        trait_: (0x3C4226, 0xC8CEB4),
+        trait_leger: (0x2A2E1A, 0xE0E5D3),
+        appui: (0x393F23, 0xDDE2CC),
+        discret: (0xB4BA9F, 0x4D5237),
+        pale: (0xA1A78A, 0x5D6348),
+        voile: (0x2D330B, 0xE4EEC5),
+        accent: (0xACBF4E, 0x535F01),
+    },
+    Theme {
+        nom: "Menthe",
+        fond: (0x141716, 0xF2F4F3),
+        panneau: (0x191D1B, 0xF9FAF9),
+        carte: (0x232926, 0xFFFFFF),
+        survol: (0x2C332F, 0xE8EBE9),
+        trait_: (0x39413D, 0xC6CCC9),
+        trait_leger: (0x282D2B, 0xDFE3E1),
+        appui: (0x363E3A, 0xDBE0DE),
+        discret: (0xB1B9B5, 0x49514D),
+        pale: (0x9DA6A1, 0x5A625E),
+        voile: (0x093826, 0xCFF2DF),
+        accent: (0x4DCF98, 0x016846),
+    },
+    Theme {
+        nom: "Brume",
+        fond: (0x13171A, 0xF1F4F7),
+        panneau: (0x191D21, 0xF8FAFC),
+        carte: (0x22282D, 0xFFFFFF),
+        survol: (0x2B3239, 0xE6EBF0),
+        trait_: (0x383F48, 0xC3CCD5),
+        trait_leger: (0x272C33, 0xDDE3E9),
+        appui: (0x353C45, 0xD9E0E7),
+        discret: (0xB0B7C0, 0x45505C),
+        pale: (0x9CA4AD, 0x56616D),
+        voile: (0x24313E, 0xE0E9F4),
+        accent: (0xA3B6CA, 0x47596D),
     },
 ];
 static THEME: AtomicUsize = AtomicUsize::new(0);
@@ -280,7 +378,7 @@ pub fn mono_bold(size: f32) -> FontId {
     FontId::new(size.max(min_text()), FontFamily::Name("monobold".into()))
 }
 
-fn install_fonts(ctx: &egui::Context) {
+pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let fb_prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let fb_mono = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
@@ -303,6 +401,7 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("bold".into()), chain("sg-bold", &fb_prop));
     fonts.families.insert(FontFamily::Monospace, chain("jbm-regular", &fb_mono));
     fonts.families.insert(FontFamily::Name("monobold".into()), chain("jbm-bold", &fb_mono));
+    super::polices::completer(&mut fonts);
     super::emoji::polices(&mut fonts);
     ctx.set_fonts(fonts);
 }

@@ -34,7 +34,7 @@ impl Reseau {
             Reseau::WhatsApp => "WhatsApp",
             Reseau::Telegram => "Telegram",
             Reseau::Instagram => "Instagram",
-            Reseau::GoogleMessages => "Google Messages",
+            Reseau::GoogleMessages => "SMS",
         }
     }
 
@@ -126,6 +126,8 @@ pub enum Genre {
     Gif = 2,
     /// `fichier` peut n'être que son image fixe (Telegram, Instagram) : `Commande::ChargerFilm` va chercher la vidéo.
     Video = 3,
+    /// Message vocal, ou autre son. `Media::largeur` est alors sa durée en millisecondes.
+    Audio = 4,
 }
 
 impl Genre {
@@ -134,6 +136,7 @@ impl Genre {
             1 => Some(Genre::Image),
             2 => Some(Genre::Gif),
             3 => Some(Genre::Video),
+            4 => Some(Genre::Audio),
             _ => None,
         }
     }
@@ -143,6 +146,7 @@ impl Genre {
             Genre::Image => "Photo",
             Genre::Gif => "GIF",
             Genre::Video => "Vidéo",
+            Genre::Audio => "Message vocal",
         }
     }
 }
@@ -151,13 +155,31 @@ impl Genre {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Media {
     pub genre: Genre,
-    /// Taille en pixels, 0 si inconnue : elle réserve la place avant le téléchargement.
+    /// Taille en pixels, 0 si inconnue : elle réserve la place avant le téléchargement. Pour un son, voir `Genre::Audio`.
     pub largeur: u32,
     pub hauteur: u32,
     /// De quoi le retélécharger. Opaque : seul le connecteur qui l'a écrit la relit. Peut contenir une clé.
     pub reference: String,
     /// Nom donné par `Medias::ranger` ; `None` tant qu'il n'est pas sur le disque.
     pub fichier: Option<String>,
+}
+
+impl Media {
+    /// Message vocal à envoyer, déjà rangé.
+    pub fn vocal(fichier: String, millisecondes: u32) -> Self {
+        Self { genre: Genre::Audio, largeur: millisecondes, hauteur: 0, reference: String::new(), fichier: Some(fichier) }
+    }
+}
+
+/// Quelqu'un d'autre que moi dans une conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Participant {
+    /// Se donne à `ChargerAvatar` pour avoir sa photo.
+    pub adresse: String,
+    /// Vide : le réseau ne le donne pas.
+    pub nom: String,
+    /// « @pseudo » ou numéro, tel qu'on le lit sur le réseau ; vide s'il est inconnu.
+    pub pseudo: String,
 }
 
 /// Message connu d'où remonter dans l'historique.
