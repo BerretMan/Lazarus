@@ -7,10 +7,11 @@ pub enum Reseau {
     WhatsApp,
     Telegram,
     Instagram,
+    GoogleMessages,
 }
 
 impl Reseau {
-    pub const TOUS: [Reseau; 4] = [Reseau::Lazarus, Reseau::WhatsApp, Reseau::Telegram, Reseau::Instagram];
+    pub const TOUS: [Reseau; 5] = [Reseau::Lazarus, Reseau::WhatsApp, Reseau::Telegram, Reseau::Instagram, Reseau::GoogleMessages];
 
     /// Clé stable en base : ne jamais la changer.
     pub fn cle(self) -> &'static str {
@@ -19,6 +20,7 @@ impl Reseau {
             Reseau::WhatsApp => "whatsapp",
             Reseau::Telegram => "telegram",
             Reseau::Instagram => "instagram",
+            Reseau::GoogleMessages => "google-messages",
         }
     }
 
@@ -32,6 +34,7 @@ impl Reseau {
             Reseau::WhatsApp => "WhatsApp",
             Reseau::Telegram => "Telegram",
             Reseau::Instagram => "Instagram",
+            Reseau::GoogleMessages => "Google Messages",
         }
     }
 
@@ -47,12 +50,17 @@ impl Reseau {
 
     /// Lazarus sait y modifier un message déjà parti.
     pub fn modifie(self) -> bool {
-        self != Reseau::Instagram
+        !matches!(self, Reseau::Instagram | Reseau::GoogleMessages)
     }
 
     /// Âge maximal, en millisecondes, d'un message encore modifiable. WhatsApp ignore les changements plus tardifs.
     pub fn delai_modifier(self) -> Option<i64> {
         (self == Reseau::WhatsApp).then_some(15 * 60_000)
+    }
+
+    /// Un SMS parti ne se retire plus.
+    pub fn supprime(self) -> bool {
+        self != Reseau::GoogleMessages
     }
 
     /// Âge maximal, en millisecondes, d'un message encore supprimable chez les autres.

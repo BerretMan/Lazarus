@@ -1,8 +1,10 @@
 //! Cœur de Lazarus : aucune interface, aucune hypothèse sur le système.
+pub mod appel;
 pub mod base;
 pub mod connecteur;
 pub mod demo;
 pub mod dossiers;
+pub mod gifs;
 pub mod hub;
 pub mod invitation;
 pub mod liens;

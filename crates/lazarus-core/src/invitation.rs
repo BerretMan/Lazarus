@@ -44,7 +44,11 @@ pub fn numero(saisie: &str, mien: &str) -> Option<String> {
     let s: String = s.chars().filter(|c| !c.is_whitespace() && !".-()/".contains(*c)).collect();
     let pays = indicatif(mien);
     let n = if let Some(n) = s.strip_prefix('+').or_else(|| s.strip_prefix("00")) {
-        n.to_string()
+        // « +33 06… » : ce zéro ne s'écrit qu'à l'intérieur du pays.
+        match n.get(..2) {
+            Some(p @ ("31" | "32" | "33" | "41" | "44" | "49")) if n[2..].starts_with('0') => format!("{p}{}", &n[3..]),
+            _ => n.to_string(),
+        }
     } else if let Some(n) = s.strip_prefix('0').filter(|_| !pays.is_empty()) {
         // L'Italie garde son zéro.
         if pays == "39" { format!("39{s}") } else { format!("{pays}{n}") }
@@ -83,6 +87,8 @@ mod tests {
             ("06 12 34 56 78", "33600000000", Some("33612345678")),
             ("+33 (0)6.12.34.56.78", "", Some("33612345678")),
             ("0033612345678", "", Some("33612345678")),
+            ("+33 06 12 34 56 78", "", Some("33612345678")),
+            ("+39 06 1234 5678", "", Some("390612345678")),
             ("+1 (415) 555-0100", "33600000000", Some("14155550100")),
             ("415 555 0100", "14155550199", Some("14155550100")),
             ("0470 12 34 56", "32470000000", Some("32470123456")),

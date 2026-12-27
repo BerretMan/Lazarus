@@ -1,8 +1,9 @@
 //! Contrat entre l'appli et un réseau. L'interface ne connaît que ces types.
+use crate::appel::{self, Signal};
 use crate::liens::Apercu;
 use crate::medias::Medias;
 use crate::modele::{Conversation, Etat, IdConv, Media, Message, Repere, Reseau};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 
 /// Ordre donné à un connecteur. Jamais bloquant : la réponse arrive sous forme d'`Evenement`.
 #[derive(Clone, PartialEq, Eq)]
@@ -33,7 +34,7 @@ pub enum Commande {
         id: String,
         media: Media,
     },
-    /// La conversation est visible et sa photo de profil inconnue ; réponse : `Avatar`.
+    /// Une conversation, ou une personne (`Evenement::Membre`), est visible et sa photo inconnue ; réponse : `Avatar`.
     ChargerAvatar {
         conv: String,
     },
@@ -79,6 +80,11 @@ pub enum Commande {
     BloquerContact {
         conv: String,
     },
+    /// Lazarus : ouvre ou ferme un appel. Une offre qui ne part pas donne `appel::Nouvelle::NonParti`.
+    Signaler {
+        conv: String,
+        signal: Signal,
+    },
     /// Ferme la session et efface les identifiants enregistrés.
     Deconnecter,
 }
@@ -104,6 +110,7 @@ impl std::fmt::Debug for Commande {
             Commande::ChercherNumero(_) => "ChercherNumero(…)",
             Commande::AccepterContact { .. } => "AccepterContact",
             Commande::BloquerContact { .. } => "BloquerContact",
+            Commande::Signaler { .. } => "Signaler(…)",
             Commande::ParNavigateur => "ParNavigateur",
             Commande::Deconnecter => "Deconnecter",
         })
@@ -159,6 +166,12 @@ pub enum Evenement {
     Conversation {
         conv: Conversation,
         non_lus: Option<u32>,
+    },
+    /// Dans ce groupe, `nom` est cette personne. `adresse` se donne à `ChargerAvatar` pour avoir sa photo.
+    Membre {
+        conv: String,
+        nom: String,
+        adresse: String,
     },
     /// Nom appris après coup ; sans effet si la conversation n'existe pas encore.
     Nom {
@@ -260,14 +273,26 @@ pub enum Evenement {
         conv: String,
         id: i64,
     },
+    /// Va droit au `Standard`.
+    Appel(appel::Nouvelle),
     /// Problème ponctuel à montrer sans couper la connexion.
     Avis(String),
 }
 
+pub type Commandeur = Box<dyn Fn(Commande) + Send + Sync>;
+
 pub trait Connecteur: Send {
     fn reseau(&self) -> Reseau;
     fn commander(&self, c: Commande);
+    /// De quoi commander d'un autre fil que celui de l'interface.
+    fn commandeur(&self) -> Option<Commandeur> {
+        None
+    }
 }
+
+/// Celui qui écoute les appels. Ils ne passent pas par `Hub::relever` : une fenêtre masquée ne le ferait pas tourner, et un
+/// appel doit sonner quand même.
+pub type Standard = Arc<OnceLock<Box<dyn Fn(appel::Nouvelle) + Send + Sync>>>;
 
 /// Bout d'envoi donné à chaque connecteur ; réveille l'interface à chaque événement.
 #[derive(Clone)]
@@ -276,6 +301,7 @@ pub struct Emetteur {
     tx: mpsc::Sender<(Reseau, Evenement)>,
     medias: Arc<Medias>,
     reveil: Arc<dyn Fn() + Send + Sync>,
+    standard: Standard,
 }
 
 impl Emetteur {
@@ -290,7 +316,11 @@ impl Emetteur {
         medias: Arc<Medias>,
         reveil: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        Self { reseau, tx, medias, reveil }
+        Self { reseau, tx, medias, reveil, standard: Standard::default() }
+    }
+
+    pub(crate) fn au_standard(self, standard: Standard) -> Self {
+        Self { standard, ..self }
     }
 
     pub fn medias(&self) -> &Arc<Medias> {
@@ -316,6 +346,13 @@ impl Emetteur {
     }
 
     pub fn emettre(&self, e: Evenement) {
+        // Seul Lazarus sait appeler.
+        if let Evenement::Appel(n) = e {
+            if let Some(f) = self.standard.get().filter(|_| self.reseau == Reseau::Lazarus) {
+                f(n);
+            }
+            return;
+        }
         if self.tx.send((self.reseau, e)).is_ok() {
             (self.reveil)();
         }

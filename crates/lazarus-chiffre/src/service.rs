@@ -3,6 +3,7 @@ use crate::coffre::{Action, Coffre, Compte, Depot, Erreur, MAX_PHOTO, Quoi, Recu
 use crate::piece::{MORCEAU, Piece};
 use crate::relais::{Panne, RELAIS_PUBLIC, Relais};
 use futures_util::{SinkExt, StreamExt};
+use lazarus_core::appel::{Nouvelle, Signal};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::modele::{Etat, Media};
 use lazarus_core::pilote::{Fin, Ordres, Session, demander, echec};
@@ -132,6 +133,13 @@ impl Session for Lazarus {
                     Ok((conv, _)) => Evenement::Relie { conv, origine: origine.clone() },
                     Err(x) => Evenement::Avis(x.to_string()),
                 });
+                return None;
+            }
+            // La fin d'un appel attend dans la file ; une offre, non : elle n'aurait plus de sens plus tard.
+            Commande::Signaler { conv, signal } if signal.offre.is_none() => {
+                if let Err(x) = self.c().chiffrer(conv, Quoi::Appel(signal), None, None) {
+                    log::info!("fin d'appel non envoyée : {x}");
+                }
                 return None;
             }
             Commande::Reagir { conv, id, emoji } => (conv, id, Action::Reagir(emoji)),
@@ -366,6 +374,7 @@ impl Vie {
             }
             Commande::Supprimer { conv, id } => self.changer(moi, &conv, &id, Action::Supprimer).await?,
             Commande::Modifier { conv, id, texte } => self.changer(moi, &conv, &id, Action::Modifier(&texte)).await?,
+            Commande::Signaler { conv, signal } => self.signaler(moi, &conv, &signal).await?,
             Commande::MarquerLu { conv } => {
                 self.accuser(&conv).await?;
                 self.vider(moi).await?;
@@ -402,6 +411,17 @@ impl Vie {
             _ => {}
         }
         Ok(())
+    }
+
+    async fn signaler(&self, moi: &Compte, conv: &str, s: &Signal) -> Result<(), Stop> {
+        if let Err(x) = self.chiffrer(conv, Quoi::Appel(s), None).await {
+            if s.offre.is_some() {
+                self.e.emettre(Evenement::Appel(Nouvelle::NonParti { id: s.id.clone() }));
+                self.e.emettre(Evenement::Avis(x.to_string()));
+            }
+            return Ok(());
+        }
+        self.vider(moi).await
     }
 
     async fn saluer(&self, moi: &Compte, id: &str) -> Result<(), Stop> {
@@ -535,6 +555,8 @@ impl Vie {
                     Err(Panne::Refus(s)) => {
                         if x.geste {
                             self.e.emettre(Evenement::Avis("Le relais du contact a refusé ce changement.".into()));
+                        } else if x.appel {
+                            self.e.emettre(Evenement::Avis("Le relais du contact a refusé l'appel.".into()));
                         } else if !x.discret {
                             self.avis_refus(s);
                         }
@@ -699,6 +721,10 @@ impl Vie {
                     }
                     Ok(Recu::SansPhoto(ancienne)) => {
                         ancienne.iter().for_each(|f| self.e.medias().supprimer(f));
+                        self.e.emettre(Evenement::Rafraichir);
+                    }
+                    Ok(Recu::Appel(conv, signal, age)) => {
+                        self.e.emettre(Evenement::Appel(Nouvelle::Recu { conv, signal, age }));
                         self.e.emettre(Evenement::Rafraichir);
                     }
                     Ok(Recu::Rien) => self.e.emettre(Evenement::Rafraichir),

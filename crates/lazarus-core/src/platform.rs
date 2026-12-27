@@ -41,6 +41,36 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
+type Garde = Box<dyn Fn(Option<&str>) + Send + Sync>;
+static GARDE: OnceLock<Garde> = OnceLock::new();
+
+/// Fourni par Android, qui coupe sinon les connexions d'une appli passée à l'arrière-plan.
+pub fn set_garde(f: impl Fn(Option<&str>) + Send + Sync + 'static) {
+    let _ = GARDE.set(Box::new(f));
+}
+
+/// Reste actif pendant que l'utilisateur recopie ce code dans une autre appli ; `None` : c'est fini.
+pub fn garder_actif(code: Option<&str>) {
+    if let Some(f) = GARDE.get() {
+        f(code);
+    }
+}
+
+type Micro = Box<dyn Fn(bool) + Send + Sync>;
+static MICRO: OnceLock<Micro> = OnceLock::new();
+
+/// Fourni par Android, qui coupe sinon le micro d'une appli passée à l'arrière-plan.
+pub fn set_garde_micro(f: impl Fn(bool) + Send + Sync + 'static) {
+    let _ = MICRO.set(Box::new(f));
+}
+
+/// Un appel commence (vrai) ou se termine.
+pub fn garder_micro(oui: bool) {
+    if let Some(f) = MICRO.get() {
+        f(oui);
+    }
+}
+
 /// Dossier Téléchargements de l'utilisateur ; aucun sur Android.
 pub fn telechargements() -> Option<PathBuf> {
     #[cfg(not(target_os = "android"))]

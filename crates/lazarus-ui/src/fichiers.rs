@@ -14,6 +14,17 @@ pub fn choisir(videos: bool) -> Option<Result<PathBuf, String>> {
     HOTE.get().and_then(|f| f(videos))
 }
 
+static DEMANDE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Demande de liaison d'un autre appareil, ouverte depuis l'appareil photo du téléphone.
+pub fn recevoir_demande(t: String) {
+    *DEMANDE.lock().unwrap_or_else(PoisonError::into_inner) = Some(t);
+}
+
+pub fn demande() -> Option<String> {
+    DEMANDE.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 type Recus = Vec<Result<PathBuf, String>>;
 static RECUS: Mutex<Recus> = Mutex::new(vec![]);
 

@@ -617,3 +617,38 @@ fn ajout_par_numero() {
     a.hub.relever();
     assert!(ta.envoye().is_none());
 }
+
+/// Une offre d'appel passe par le vrai relais, et un appel hors ligne échoue tout de suite.
+#[test]
+fn appel_annonce_au_contact() {
+    use lazarus_core::appel::{Nouvelle, Offre, Signal};
+    let d = dossier();
+    let r = Relais::lancer(0, &d.0.join("relais.db"));
+    let (mut a, b) = amis(&d.0, &r.1);
+    // Sans `relever` : les appels n'attendent pas l'interface.
+    let [chez_a, chez_b] = [&a, &b].map(|x| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        x.hub.ecouter_appels(move |n| drop(tx.send(n)));
+        rx
+    });
+    let suivant = |x: &std::sync::mpsc::Receiver<Nouvelle>| x.recv_timeout(Duration::from_secs(20)).expect("aucune nouvelle d'appel");
+    let commander = a.hub.commandeur(Reseau::Lazarus).unwrap();
+    let conv = a.conv().unwrap().id;
+    let offre = Signal { id: "a".repeat(32), offre: Some(Offre { adresse: "{}".into(), secret: "b".repeat(32) }), occupe: false };
+    for s in [offre.clone(), Signal::fin(&offre.id)] {
+        commander(Commande::Signaler { conv: conv.clone(), signal: s.clone() });
+        match suivant(&chez_b) {
+            Nouvelle::Recu { conv, signal, age } => assert!(conv == b.conv().unwrap().id && signal == s && age < 10_000),
+            n => panic!("{n:?}"),
+        }
+    }
+    b.hub.noter_appel(&b.conv().unwrap(), &offre.id, false, "Appel manqué", 5, true).unwrap();
+    assert_eq!(b.message("Appel manqué").auteur, "NOM-CLAIR-ALICE");
+
+    drop(r);
+    a.attendre("coupure", |a| matches!(a.hub.etat(Reseau::Lazarus), EtatConnexion::HorsLigne(_)));
+    a.hub.commander(Reseau::Lazarus, Commande::Signaler { conv, signal: offre.clone() });
+    assert_eq!(suivant(&chez_a), Nouvelle::NonParti { id: offre.id });
+    a.arreter();
+    b.arreter();
+}

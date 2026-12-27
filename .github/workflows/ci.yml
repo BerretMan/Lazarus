@@ -180,6 +180,7 @@ jobs:
           LAZARUS_PUBLIEE: "1"
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          KLIPY_CLE: ${{ secrets.KLIPY_CLE }}
         run: |
           [ -n "$TELEGRAM_API_ID" ] || echo "::warning::Secret TELEGRAM_API_ID absent : Telegram ne marchera pas dans cette version."
           scripts/version.sh "$V"
@@ -238,6 +239,7 @@ jobs:
           LAZARUS_PUBLIEE: "1"
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          KLIPY_CLE: ${{ secrets.KLIPY_CLE }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           LAZARUS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
         run: |

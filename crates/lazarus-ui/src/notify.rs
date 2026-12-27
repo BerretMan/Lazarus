@@ -15,6 +15,9 @@ pub fn disponible() -> bool {
     NOTIFIER.get().is_some()
 }
 
+/// Texte d'un appel qui sonne. Android ne le montre pas quand l'appli est à l'écran.
+pub const APPEL: &str = "Appel vocal entrant";
+
 pub fn notifier(titre: &str, texte: &str) {
     if let Some(f) = NOTIFIER.get() {
         f(titre, texte);

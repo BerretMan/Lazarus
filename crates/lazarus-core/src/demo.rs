@@ -107,6 +107,7 @@ impl Connecteur for Demo {
                     Reseau::WhatsApp => ("projet", "Projet S2, groupe du mardi après-midi", true, 3),
                     Reseau::Telegram => ("sacha", "Sacha", false, 26),
                     Reseau::Instagram => ("camille.b", "camille.b", false, 60),
+                    Reseau::GoogleMessages => ("maman", "Maman", false, 80),
                 };
                 let conv = Conversation {
                     cle: IdConv::new(self.e.reseau, id),
@@ -134,6 +135,11 @@ impl Connecteur for Demo {
                 self.emoji_demo(id);
                 if self.e.reseau != Reseau::Telegram {
                     self.e.avatar(id.into(), include_bytes!("../demo/profil.png"));
+                }
+                if groupe {
+                    let adresse = "camille@demo".to_string();
+                    self.e.emettre(Evenement::Membre { conv: id.into(), nom: "Camille".into(), adresse: adresse.clone() });
+                    self.e.avatar(adresse, include_bytes!("../demo/profil.png"));
                 }
                 if self.e.reseau == Reseau::WhatsApp {
                     self.e.emettre(Evenement::Identite { nom: "Alix".into(), numero: "33600000000".into() });

@@ -1,4 +1,5 @@
 //! Paramètres, « Appareils » : relier son téléphone et son PC, voir et retirer les appareils reliés.
+use super::qr;
 use super::theme::{self, Role};
 use crate::clavier;
 use eframe::egui::{self, Margin, RichText};
@@ -13,6 +14,8 @@ pub enum Action {
     /// Demande collée à la main.
     Lire(String),
     Oublier(String),
+    /// Fermer le compte Lazarus d'ici au profit de celui de l'autre appareil.
+    Adopter,
 }
 
 #[derive(Default)]
@@ -21,7 +24,16 @@ pub struct Appareils {
     collee: String,
     refusee: bool,
     retirer: Option<String>,
+    adopter: bool,
     copie: Option<f64>,
+}
+
+const TELEPHONE: bool = cfg!(target_os = "android");
+
+/// Le code à six chiffres, tapé là où va la demande.
+fn est_un_code(t: &str) -> bool {
+    let t = t.trim();
+    t.chars().all(|c| c.is_ascii_digit() || c == ' ') && t.chars().filter(char::is_ascii_digit).count() == 6
 }
 
 fn gris(ui: &mut egui::Ui, t: &str) {
@@ -105,6 +117,10 @@ impl Appareils {
             }
             ui.add_space(8.0);
         }
+        match hub.double_compte() {
+            Some(nom) => action = self.double(ui, nom).or(action),
+            None => self.adopter = false,
+        }
         if !hub.appareils().is_empty() {
             gris(
                 ui,
@@ -140,20 +156,66 @@ impl Appareils {
         a.or(action)
     }
 
-    /// Ma demande est partie : montrer le code à taper sur l'autre appareil.
-    fn attente(&mut self, ui: &mut egui::Ui, texte: &str, code: &str, par_whatsapp: bool) -> Option<Action> {
-        ui.label(RichText::new("Tapez ce code sur l'autre appareil").font(theme::bold(15.0)));
-        let lisible = format!("{} {}", &code[..code.len() / 2], &code[code.len() / 2..]);
-        ui.label(RichText::new(lisible).font(theme::bold(32.0)));
+    /// Chaque appareil a créé son propre compte Lazarus : proposer de n'en garder qu'un.
+    fn double(&mut self, ui: &mut egui::Ui, nom: &str) -> Option<Action> {
+        let mut action = None;
+        ui.label(RichText::new("Vous avez deux comptes Lazarus").font(theme::bold(15.0)).color(theme::WARN()));
         gris(
             ui,
-            if par_whatsapp {
-                "Lazarus vient d'y afficher votre demande. Gardez les deux ouverts. Valable dix minutes."
-            } else {
-                "Copiez cette demande, puis collez-la sur l'autre appareil, dans Paramètres, « Relier sans WhatsApp ». Elle vaut \
-                 dix minutes. Ne l'envoyez à personne d'autre."
-            },
+            &format!(
+                "Un ici, un sur « {nom} ». Vos contacts vous voient en double et ces conversations ne se synchronisent pas. Gardez \
+                 celui où sont les bonnes conversations. Pour garder celui d'ici, faites ceci sur « {nom} »."
+            ),
         );
+        if !self.adopter {
+            self.adopter = bouton(ui, &format!("Garder le compte de « {nom} »…"), Role::Normal, true);
+        } else {
+            gris(
+                ui,
+                "Les conversations Lazarus de cet appareil seront effacées, sans retour possible, et remplacées par celles de l'autre. \
+                 WhatsApp, Telegram et Instagram ne changent pas.",
+            );
+            ui.horizontal(|ui| {
+                if bouton(ui, "Annuler", Role::Normal, true) {
+                    self.adopter = false;
+                }
+                if bouton(ui, "Effacer et remplacer", Role::Destructive, true) {
+                    self.adopter = false;
+                    action = Some(Action::Adopter);
+                }
+            });
+        }
+        ui.add_space(8.0);
+        action
+    }
+
+    /// Ma demande est partie : montrer le code à taper sur l'autre appareil.
+    fn attente(&mut self, ui: &mut egui::Ui, texte: &str, code: &str, par_whatsapp: bool) -> Option<Action> {
+        let lisible = format!("{} {}", &code[..code.len() / 2], &code[code.len() / 2..]);
+        let etape = |ui: &mut egui::Ui, t: &str| ui.add(egui::Label::new(RichText::new(t).font(theme::bold(15.0))).wrap());
+        if par_whatsapp {
+            etape(ui, "Tapez ce code sur l'autre appareil");
+            ui.label(RichText::new(lisible).font(theme::bold(32.0)));
+            gris(ui, "Lazarus vient d'y afficher votre demande. Gardez les deux ouverts. Valable dix minutes.");
+        } else {
+            if TELEPHONE {
+                etape(ui, "1. Copiez la demande et collez-la sur l'autre appareil");
+                gris(ui, "Là-bas : Paramètres, « Relier sans WhatsApp ».");
+            } else {
+                etape(ui, "1. Scannez ceci avec l'appareil photo du téléphone, puis ouvrez Lazarus");
+                ui.add_space(4.0);
+                qr::dessiner(ui, texte, ui.available_width().min(380.0));
+                ui.add_space(4.0);
+                gris(
+                    ui,
+                    "Si le scan n'ouvre pas Lazarus : copiez la demande et collez-la sur le téléphone, dans Paramètres, « Relier sans WhatsApp ».",
+                );
+            }
+            ui.add_space(8.0);
+            etape(ui, "2. Tapez ce code sur l'autre appareil, quand il le demande");
+            ui.label(RichText::new(lisible).font(theme::bold(32.0)));
+            gris(ui, "Valable dix minutes. Ne donnez la demande à personne d'autre.");
+        }
         let t = ui.input(|i| i.time);
         let copie = self.copie.is_some_and(|c| t - c < 2.0);
         ui.horizontal(|ui| {
@@ -167,26 +229,53 @@ impl Appareils {
     }
 
     fn a_la_main(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        gris(ui, "Sur un appareil, créez une demande. Sur l'autre, collez-la ici.");
+        gris(
+            ui,
+            if TELEPHONE {
+                "Le plus simple : sur le PC, touchez « Créer une demande », puis scannez le QR code affiché avec l'appareil photo du téléphone."
+            } else {
+                "Créez une demande ici, puis scannez-la avec le téléphone."
+            },
+        );
         if bouton(ui, "Créer une demande", Role::Normal, true) {
             return Some(Action::Chercher(false));
         }
         ui.add_space(8.0);
+        gris(ui, "Ou collez ici la demande créée sur l'autre appareil. Le code à six chiffres se tape juste après.");
         let champ = egui::TextEdit::singleline(&mut self.collee).hint_text("Demande de l'autre appareil").desired_width(320.0);
         let rep = ui.add(champ.margin(egui::vec2(10.0, 8.0)));
         clavier::suivre(&rep, &self.collee, clavier::Genre::Ligne);
         if rep.changed() {
             self.refusee = false;
         }
-        if self.refusee {
-            ui.label(RichText::new("Demande illisible ou expirée. Créez-en une nouvelle.").color(theme::WARN()));
+        let code_seul = est_un_code(&self.collee);
+        if code_seul || self.refusee {
+            let t = if !code_seul {
+                "Demande illisible ou expirée. Créez-en une nouvelle."
+            } else if TELEPHONE {
+                "Ce code vient en second. Scannez d'abord le QR code du PC, ou collez ici sa demande : Lazarus demandera le code ensuite."
+            } else {
+                "Ce code vient en second. Collez d'abord ici la demande de l'autre appareil : Lazarus demandera le code ensuite."
+            };
+            ui.add(egui::Label::new(RichText::new(t).color(theme::WARN())).wrap());
         }
-        let ok = !self.collee.trim().is_empty();
+        let ok = !code_seul && !self.collee.trim().is_empty();
         bouton(ui, "Continuer", Role::Primary, ok).then(|| Action::Lire(std::mem::take(&mut self.collee)))
     }
 
     /// Réponse à `Action::Lire`.
     pub fn lue(&mut self, ok: bool) {
         self.refusee = !ok;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::est_un_code;
+
+    #[test]
+    fn code_ou_demande() {
+        assert!(est_un_code("965 164") && est_un_code(" 965164 "));
+        assert!(!est_un_code("") && !est_un_code("96516") && !est_un_code("lazarus-appareil1:965164"));
     }
 }

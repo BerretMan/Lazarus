@@ -4,6 +4,7 @@ use crate::magasin::{self, DERNIER, EC, KYBER, Magasin, SIGNEE, adresse, emprein
 use crate::piece::Piece;
 use crate::{hasard, hex};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use lazarus_core::appel::Signal;
 use lazarus_core::base::{self, Base, EtatContact};
 use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Reseau, maintenant};
 use lazarus_core::ticket::{Ticket, nettoyer_nom};
@@ -34,6 +35,7 @@ const MESSAGE: i64 = 0;
 const PHOTO: i64 = 1;
 const ACCUSE: i64 = 2;
 const GESTE: i64 = 3;
+const APPEL: i64 = 4;
 /// Genres de gestes (`lz_gestes_*.genre`).
 const REAGIR: i64 = 1;
 const MODIFIER: i64 = 2;
@@ -113,6 +115,8 @@ pub struct Envoi {
     pub discret: bool,
     /// Réaction, modification ou suppression.
     pub geste: bool,
+    /// Ouverture ou fermeture d'un appel.
+    pub appel: bool,
 }
 
 /// Fichier à déposer sur le relais avant son enveloppe.
@@ -149,6 +153,8 @@ pub enum Quoi<'a> {
     },
     /// Accusé de lecture de tout ce qui a été lu et pas encore accusé.
     Lus,
+    /// Ouvre ou ferme un appel.
+    Appel(&'a Signal),
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +197,8 @@ pub enum Recu {
     Demande(String),
     /// Un contact a retiré sa photo ; nom du fichier devenu inutile.
     SansPhoto(Option<String>),
+    /// D'un contact accepté ; le nombre est l'âge en millisecondes.
+    Appel(String, Signal, i64),
     /// Déjà vu, bloqué ou sans rien à montrer.
     Rien,
 }
@@ -233,6 +241,8 @@ struct Contenu {
     lus: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     geste: Option<Geste>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    appel: Option<Signal>,
 }
 
 /// `id` est le `Contenu::id` du message visé : les deux côtés le connaissent depuis la première version.
@@ -566,6 +576,8 @@ impl Coffre {
                 Quoi::Fichier { legende, media, .. } => {
                     Some(format!("{legende}\n[{} : mettez Lazarus à jour pour l'ouvrir]", media.genre.nom()).trim().into())
                 }
+                // Lu, lui aussi, par une version qui ne connaît pas les appels.
+                Quoi::Appel(s) if s.offre.is_some() => Some("[appel vocal : mettez Lazarus à jour pour répondre]".into()),
                 _ => None,
             },
             ticket: if connu { None } else { Some(ticket(&tx)?.ecrire()) },
@@ -585,6 +597,7 @@ impl Coffre {
             },
             lus: lus.iter().filter_map(|l| l.strip_prefix("r:")).map(str::to_string).collect(),
             geste: geste.as_ref().map(|(_, g)| Geste { id: g.id.clone(), valeur: g.valeur.clone(), ..*g }),
+            appel: if let Quoi::Appel(s) = quoi { Some(s.clone()) } else { None },
         };
         let clair = serde_json::to_vec(&c).map_err(|e| Erreur::Refus(e.to_string()))?;
         let Some(clair) = completer(clair) else { return refus("Message trop long. Coupez-le en plusieurs parties.") };
@@ -595,6 +608,7 @@ impl Coffre {
             Quoi::Photo { .. } => PHOTO,
             Quoi::Lus => ACCUSE,
             Quoi::Geste { .. } => GESTE,
+            Quoi::Appel(_) => APPEL,
             _ => MESSAGE,
         };
         tx.execute(
@@ -645,6 +659,7 @@ impl Coffre {
                 adresse: Adresse { relais: r.get(5)?, boite: r.get(6)?, depot: r.get(7)? },
                 discret: matches!(r.get(8)?, PHOTO | ACCUSE),
                 geste: r.get::<_, i64>(8)? == GESTE,
+                appel: r.get::<_, i64>(8)? == APPEL,
             })
         })?;
         Ok(l.collect::<rusqlite::Result<_>>()?)
@@ -1029,6 +1044,12 @@ impl Coffre {
                     recu = Recu::SansPhoto(changer_avatar(&tx, &de, "")?);
                 }
             }
+        }
+        // Un inconnu ne fait pas sonner. Le texte d'un appel ne s'adresse qu'aux anciennes versions.
+        if let Some(s) = c.appel {
+            tx.commit()?;
+            let sonne = avant == Some(EtatContact::Accepte) && s.valide();
+            return Ok(if sonne { Recu::Appel(de, s, maintenant() - c.date) } else { recu });
         }
         // Un genre inconnu vient d'une version plus récente : `texte` dit alors quoi faire.
         let joint = c.fichier.and_then(|j| Some((Genre::depuis(j.genre)?, j))).filter(|(_, j)| j.piece.valide());

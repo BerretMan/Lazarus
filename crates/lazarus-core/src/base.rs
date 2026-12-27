@@ -40,6 +40,11 @@ CREATE TRIGGER IF NOT EXISTS apercus_oubli AFTER DELETE ON messages
   BEGIN DELETE FROM apercus WHERE reseau=OLD.reseau AND conv=OLD.conv AND message=OLD.id; END;
 CREATE TRIGGER IF NOT EXISTS apercus_suivi AFTER UPDATE OF id ON messages
   BEGIN UPDATE OR REPLACE apercus SET message=NEW.id WHERE reseau=OLD.reseau AND conv=OLD.conv AND message=OLD.id; END;
+-- Qui se cache derrière un nom dans un groupe. Adresse vide : deux personnes y portent ce nom.
+CREATE TABLE IF NOT EXISTS membres(
+  reseau TEXT NOT NULL, conv TEXT NOT NULL, nom TEXT NOT NULL, adresse TEXT NOT NULL, PRIMARY KEY(reseau, conv, nom)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS visages(
+  reseau TEXT NOT NULL, adresse TEXT NOT NULL, fichier TEXT NOT NULL DEFAULT '', PRIMARY KEY(reseau, adresse)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS reglages(cle TEXT PRIMARY KEY, valeur TEXT NOT NULL) WITHOUT ROWID;
 ";
 
@@ -356,6 +361,43 @@ impl Base {
         Ok(avant.filter(|a| !a.is_empty() && a != f))
     }
 
+    /// Deux personnes du même nom dans un groupe : on ne sait plus laquelle écrit, donc plus de photo.
+    pub fn noter_membre(&self, c: &IdConv, nom: &str, adresse: &str) -> Res<()> {
+        if nom.is_empty() || adresse.is_empty() {
+            return Ok(());
+        }
+        let sql = "INSERT INTO membres VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET adresse='' WHERE adresse<>excluded.adresse";
+        self.cx.prepare_cached(sql)?.execute(params![c.reseau.cle(), c.id, nom, adresse])?;
+        let sql = "INSERT OR IGNORE INTO visages(reseau,adresse) VALUES(?1,?2)";
+        self.cx.prepare_cached(sql)?.execute([c.reseau.cle(), adresse]).map(drop)
+    }
+
+    /// Nom → (adresse, photo) pour les membres reconnus d'un groupe.
+    pub fn membres(&self, c: &IdConv) -> Res<HashMap<String, (String, Option<String>)>> {
+        // Une conversation à deux avec la même personne a peut-être déjà sa photo.
+        let sql = "SELECT m.nom, m.adresse, coalesce(nullif(v.fichier,''), c.avatar, '') FROM membres m
+            LEFT JOIN visages v ON v.reseau=m.reseau AND v.adresse=m.adresse
+            LEFT JOIN conversations c ON c.reseau=m.reseau AND c.id=m.adresse AND c.groupe=0
+            WHERE m.reseau=?1 AND m.conv=?2 AND m.adresse<>''";
+        let ligne = |r: &rusqlite::Row| Ok((r.get(0)?, (r.get(1)?, Some(r.get::<_, String>(2)?).filter(|f| !f.is_empty()))));
+        self.cx.prepare_cached(sql)?.query_map([c.reseau.cle(), &c.id], ligne)?.collect()
+    }
+
+    /// Photo d'une conversation ou d'une personne. Efface les fichiers qui ne servent plus.
+    pub fn changer_photo(&self, c: &IdConv, fichier: Option<&str>) -> Res<()> {
+        let f = fichier.unwrap_or_default();
+        let cle = [c.reseau.cle(), &c.id];
+        let sql =
+            "SELECT avatar FROM conversations WHERE reseau=?1 AND id=?2 UNION SELECT fichier FROM visages WHERE reseau=?1 AND adresse=?2";
+        let anciens: Vec<String> = self.cx.prepare_cached(sql)?.query_map(cle, |r| r.get(0))?.collect::<Res<_>>()?;
+        self.changer_avatar(c, fichier)?;
+        self.cx.execute("UPDATE visages SET fichier=?3 WHERE reseau=?1 AND adresse=?2", [cle[0], cle[1], f])?;
+        // Ni conversation ni personne à cette adresse : le nouveau fichier ne sert à rien non plus.
+        let inutile = if anciens.is_empty() { fichier.map(str::to_string) } else { None };
+        anciens.into_iter().filter(|a| !a.is_empty() && a != f).chain(inutile).for_each(|a| self.medias.supprimer(&a));
+        Ok(())
+    }
+
     pub fn nommer(&self, c: &IdConv, nom: &str) -> Res<()> {
         self.cx.execute("UPDATE conversations SET titre=?3 WHERE reseau=?1 AND id=?2", params![c.reseau.cle(), c.id, nom]).map(drop)
     }
@@ -389,6 +431,8 @@ impl Base {
             "DELETE FROM messages WHERE reseau=?1",
             "DELETE FROM conversations WHERE reseau=?1",
             "DELETE FROM morts WHERE reseau=?1",
+            "DELETE FROM membres WHERE reseau=?1",
+            "DELETE FROM visages WHERE reseau=?1",
             "DELETE FROM journal WHERE reseau=?1",
             "DELETE FROM partages WHERE cle LIKE 'brouillon/'||?1||'/%'",
         ] {
@@ -524,5 +568,38 @@ fn apercu_message(t: &str, g: Option<Genre>) -> String {
         (None, t) => t,
         (Some(g), t) if t.is_empty() => g.nom().into(),
         (Some(g), t) => format!("{} : {t}", g.nom()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photos_des_membres_d_un_groupe() {
+        let b = Base::memoire().unwrap();
+        let r = Reseau::Instagram;
+        let (g, alix) = (IdConv::new(r, "g"), IdConv::new(r, "u/1"));
+        let image = || b.medias.ranger(r, b"image").unwrap();
+        let photo = |nom: &str| b.membres(&g).unwrap().remove(nom);
+        for _ in 0..2 {
+            b.noter_membre(&g, "Alix", "u/1").unwrap();
+        }
+        assert_eq!(photo("Alix"), Some(("u/1".into(), None)));
+        let (f1, f2) = (image(), image());
+        b.changer_photo(&alix, Some(&f1)).unwrap();
+        assert_eq!(photo("Alix").unwrap().1.as_ref(), Some(&f1));
+        b.changer_photo(&alix, Some(&f2)).unwrap();
+        assert!(b.medias.lire(&f1).is_err() && b.medias.lire(&f2).is_ok(), "l'ancienne est effacée");
+        // Personne à cette adresse : rien ne reste sur le disque.
+        let f3 = image();
+        b.changer_photo(&IdConv::new(r, "u/9"), Some(&f3)).unwrap();
+        assert!(b.medias.lire(&f3).is_err());
+        // Un homonyme : on ne montre pas la photo de l'un pour l'autre.
+        b.noter_membre(&g, "Alix", "u/2").unwrap();
+        b.noter_membre(&g, "Alix", "u/1").unwrap();
+        assert_eq!(photo("Alix"), None);
+        b.oublier_reseau(r).unwrap();
+        assert!(b.membres(&g).unwrap().is_empty());
     }
 }

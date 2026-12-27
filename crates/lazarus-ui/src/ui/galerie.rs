@@ -74,6 +74,9 @@ pub enum But {
     Profil,
 }
 
+/// Nom → (adresse, photo) dans un groupe.
+pub type Membres = HashMap<String, (String, Option<String>)>;
+
 type Travail = Box<dyn FnOnce() + Send>;
 
 pub struct Galerie {
@@ -210,6 +213,11 @@ impl Galerie {
         }
     }
 
+    /// Pièce préparée ailleurs, à joindre au message.
+    pub fn poser(&self, p: Result<Piece, String>) {
+        let _ = self.pieces_tx.send((But::Message, p));
+    }
+
     /// Une autre conversation est affichée : une vidéo qui finit d'arriver ne doit plus s'ouvrir seule.
     pub fn quitter(&mut self) {
         self.attendu = None;
@@ -341,12 +349,16 @@ impl Galerie {
     }
 
     fn demander_avatar(&mut self, c: &Conversation) {
-        let r = c.cle.reseau;
-        if c.avatar.is_some() {
+        self.demander_photo(&c.cle, c.avatar.is_some());
+    }
+
+    /// `cle` : une conversation, ou une personne d'un groupe.
+    fn demander_photo(&mut self, cle: &IdConv, connue: bool) {
+        if connue {
             // Si elle disparaît plus tard (changée ou retirée), on la redemandera une fois.
-            self.avatars.remove(&c.cle);
-        } else if self.relies.contains(&r) && self.avatars.insert(c.cle.clone()) {
-            self.ordres.push(Ordre::Connecteur(r, Commande::ChargerAvatar { conv: c.cle.id.clone() }));
+            self.avatars.remove(cle);
+        } else if self.relies.contains(&cle.reseau) && self.avatars.insert(cle.clone()) {
+            self.ordres.push(Ordre::Connecteur(cle.reseau, Commande::ChargerAvatar { conv: cle.id.clone() }));
         }
     }
 
@@ -354,7 +366,7 @@ impl Galerie {
     fn visage(&mut self, ui: &egui::Ui, centre: egui::Pos2, d: f32, c: &Conversation, medaillon: Option<Color32>) {
         self.demander_avatar(c);
         let r = c.cle.reseau;
-        if !self.photo(ui, centre, d, c) {
+        if !self.photo(ui, centre, d, c.avatar.as_deref()) {
             return icone::dessiner(ui.painter(), centre, d, r);
         }
         let Some(fond) = medaillon else { return };
@@ -364,13 +376,19 @@ impl Galerie {
         icone::dessiner(ui.painter(), p, b, r);
     }
 
-    /// Qui a écrit ce message : sa photo, ou ses initiales. Dans un groupe on ne connaît que les noms.
-    pub fn auteur(&mut self, ui: &egui::Ui, centre: egui::Pos2, d: f32, c: &Conversation, m: &Message) {
-        if !c.groupe {
+    /// Qui a écrit ce message : sa photo, ou ses initiales.
+    pub fn auteur(&mut self, ui: &egui::Ui, centre: egui::Pos2, d: f32, c: &Conversation, m: &Message, membres: &Membres) {
+        let photo = if !c.groupe {
             self.demander_avatar(c);
-            if self.photo(ui, centre, d, c) {
-                return;
-            }
+            c.avatar.as_deref()
+        } else if let Some((adresse, photo)) = membres.get(&m.auteur) {
+            self.demander_photo(&IdConv::new(c.cle.reseau, adresse.as_str()), photo.is_some());
+            photo.as_deref()
+        } else {
+            None
+        };
+        if self.photo(ui, centre, d, photo) {
+            return;
         }
         let nom = if c.groupe { &m.auteur } else { &c.titre };
         ui.painter().circle_filled(centre, d / 2.0, teinte(nom));
@@ -378,8 +396,8 @@ impl Galerie {
     }
 
     /// Faux : pas de photo, ou pas encore prête.
-    fn photo(&mut self, ui: &egui::Ui, centre: egui::Pos2, d: f32, c: &Conversation) -> bool {
-        let vue = c.avatar.as_deref().and_then(|a| self.trame(ui.ctx(), a, Taille::Avatar));
+    fn photo(&mut self, ui: &egui::Ui, centre: egui::Pos2, d: f32, fichier: Option<&str>) -> bool {
+        let vue = fichier.and_then(|a| self.trame(ui.ctx(), a, Taille::Avatar));
         let Some((id, t)) = vue else { return false };
         // Recadrage centré : une photo n'est pas toujours carrée.
         let m = Vec2::splat(t.x.min(t.y) / 2.0) / t;

@@ -2,6 +2,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use lazarus_chiffre::coffre::{Action, Coffre, Erreur, Paquet, Quoi, Recu};
 use lazarus_chiffre::piece::Piece;
+use lazarus_core::appel::{Offre, Signal};
 use lazarus_core::base::{self, Base, EtatContact};
 use lazarus_core::modele::{Etat, Genre, IdConv, Media, Message, Reseau};
 use serde_json::{Value, json};
@@ -585,4 +586,29 @@ fn supprimer_efface_le_fichier_partout() {
     let retraits: Vec<_> = a.c.retraits().unwrap().into_iter().map(|r| r.1).collect();
     assert_eq!(retraits, ids);
     assert!(a.c.prochain_depot(&HashSet::new()).unwrap().is_none() && a.c.envois().unwrap().is_empty());
+}
+
+#[test]
+fn appel_reserve_aux_contacts_acceptes() {
+    let h = |c: char| c.to_string().repeat(32);
+    let offre = Signal { id: h('a'), offre: Some(Offre { adresse: "ADRESSE-CLAIRE".into(), secret: h('b') }), occupe: false };
+    let (mut a, mut b) = amis();
+    for s in [offre.clone(), Signal::fin(&h('a'))] {
+        assert!(a.envoyer(&mut b, Quoi::Appel(&s), None));
+        let env = a.sortir();
+        assert!(!env.windows(14).any(|w| w == b"ADRESSE-CLAIRE"));
+        match b.c.recevoir(&env).unwrap() {
+            Recu::Appel(de, recu, age) => assert!(de == a.id() && recu == s && (0..10_000).contains(&age)),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(b.c.recevoir(&env).unwrap(), Recu::Rien, "une offre rejouée ne sonne pas");
+    }
+    assert!(b.messages(&a.id()).iter().all(|m| !m.texte.contains("appel")), "le texte est pour les anciennes versions");
+
+    // Un inconnu, même avec mon ticket, ne fait rien sonner.
+    let mut c = pers("Carole", 9);
+    c.c.ajouter(&b.ticket()).unwrap();
+    c.envoyer(&mut b, Quoi::Appel(&offre), None);
+    let env = c.sortir();
+    assert!(!matches!(b.c.recevoir(&env).unwrap(), Recu::Appel(..)));
 }

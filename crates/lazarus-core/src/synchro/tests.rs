@@ -315,6 +315,27 @@ fn deux_comptes_lazarus_restent_separes() {
 }
 
 #[test]
+fn deux_comptes_lazarus_n_en_font_plus_qu_un() {
+    let mut a = Poste::new("pc").compte_lazarus().relier(L, "a");
+    let mut b = Poste::new("tel").compte_lazarus().relier(L, "b");
+    a.recevoir(L, "c", "1", 1);
+    b.recevoir(L, "c", "perdu", 1);
+    joindre(&mut a, &mut b);
+    assert_eq!((a.h.double_compte(), b.h.double_compte()), (Some("tel"), Some("pc")));
+    b.h.adopter_compte().unwrap();
+    assert!(matches!(b.commandes()[..], [Commande::Deconnecter]));
+    // Clés effacées, fermeture pas encore annoncée : trop tôt.
+    b.h.base().cx.execute("DELETE FROM lz_compte", []).unwrap();
+    echanger(&mut a, &mut b);
+    assert!(!b.h.invite());
+    b.h.emetteur(L).etat(EtatConnexion::Absent);
+    echanger(&mut a, &mut b);
+    assert!(b.h.invite() && !a.h.invite());
+    assert_eq!((b.ids(L, "c"), a.ids(L, "c")), (vec!["1".to_string()], vec!["1".to_string()]));
+    assert_eq!((a.h.double_compte(), b.h.double_compte()), (None, None));
+}
+
+#[test]
 fn appareil_inconnu_ou_sujet_non_demande() {
     let (mut a, mut b) = deux();
     joindre(&mut a, &mut b);

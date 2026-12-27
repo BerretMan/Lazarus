@@ -1,8 +1,10 @@
 pub mod appareils;
+pub mod appel;
 pub mod comptes;
 pub mod emoji;
 pub mod fil;
 pub mod galerie;
+pub mod gifs;
 pub mod icone;
 pub mod liste;
 pub mod motion;

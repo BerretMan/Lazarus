@@ -6,11 +6,11 @@ use eframe::egui::{
     Stroke, TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 // ---- Apparence : sombre (identité « instrument ») ou claire, selon le réglage du système ----
-// HIG `dark-mode.md` : pas de réglage propre à l'appli, on suit l'apparence du système (et son
-// option « contraste élevé », `color.md › Best practices`).
+// HIG `dark-mode.md` : par défaut, on suit l'apparence du système. L'utilisateur peut en décider autrement dans les
+// paramètres ; l'option « contraste élevé » du système, elle, s'applique toujours (`color.md › Best practices`).
 static LIGHT: AtomicBool = AtomicBool::new(false);
 static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 static MOBILE: AtomicBool = AtomicBool::new(false);
@@ -53,37 +53,143 @@ fn pick(dark: u32, light: u32) -> Color32 {
     rgb(if is_light() { light } else { dark })
 }
 
+/// Couleurs d'un thème : (sombre, clair). Le sceau, les alertes et les réseaux gardent les leurs partout.
+pub struct Theme {
+    pub nom: &'static str,
+    fond: (u32, u32),
+    panneau: (u32, u32),
+    carte: (u32, u32),
+    survol: (u32, u32),
+    trait_: (u32, u32),
+    trait_leger: (u32, u32),
+    appui: (u32, u32),
+    discret: (u32, u32),
+    pale: (u32, u32),
+    voile: (u32, u32),
+    accent: (u32, u32),
+}
+
+/// Le premier est celui de départ. Lagune, Sapin et Cuivre en reprennent les clartés (OKLCH) : mêmes contrastes, autre teinte.
+/// Aucun ne s'approche de la teinte du sceau.
+pub static THEMES: [Theme; 5] = [
+    Theme {
+        nom: "Carte postale",
+        fond: (0x12171C, 0xF1F4F6),
+        panneau: (0x171D23, 0xF8FAFB),
+        carte: (0x202830, 0xFFFFFF),
+        survol: (0x28323C, 0xE6EBEF),
+        trait_: (0x34404B, 0xC3CCD4),
+        trait_leger: (0x242D35, 0xDDE3E8),
+        appui: (0x313D48, 0xD8E0E6),
+        discret: (0xA9B5C0, 0x4A5661),
+        pale: (0x95A2AE, 0x5B6772),
+        voile: (0x20364D, 0xDCEAF9),
+        accent: (0x7DB7FF, 0x0B5CAD),
+    },
+    Theme {
+        nom: "Lagune",
+        fond: (0x101818, 0xF1F4F4),
+        panneau: (0x141F1E, 0xF8FAFA),
+        carte: (0x1C2A2A, 0xFFFFFF),
+        survol: (0x233534, 0xE5ECEC),
+        trait_: (0x2F4342, 0xC0CECE),
+        trait_leger: (0x212F2F, 0xDBE4E4),
+        appui: (0x2C403F, 0xD6E1E1),
+        discret: (0xA5B8B7, 0x465958),
+        pale: (0x90A5A5, 0x576A69),
+        voile: (0x0B3C3C, 0xD6EEED),
+        accent: (0x34CBCB, 0x066B6B),
+    },
+    Theme {
+        nom: "Sapin",
+        fond: (0x121813, 0xF2F4F2),
+        panneau: (0x181E19, 0xF8FAF9),
+        carte: (0x212A22, 0xFFFFFF),
+        survol: (0x29342B, 0xE7ECE8),
+        trait_: (0x354238, 0xC4CEC6),
+        trait_leger: (0x252F27, 0xDEE4DF),
+        appui: (0x323F35, 0xD9E1DB),
+        discret: (0xABB7AC, 0x4B584E),
+        pale: (0x97A499, 0x5C695F),
+        voile: (0x213C27, 0xDDEDDF),
+        accent: (0x78C98A, 0x037032),
+    },
+    Theme {
+        nom: "Cuivre",
+        fond: (0x1B1511, 0xF6F3F1),
+        panneau: (0x221A16, 0xFBF9F8),
+        carte: (0x2F251F, 0xFFFFFF),
+        survol: (0x3A2E26, 0xEFE9E6),
+        trait_: (0x493B33, 0xD3C8C2),
+        trait_leger: (0x342923, 0xE8E1DD),
+        appui: (0x463830, 0xE6DDD8),
+        discret: (0xBFB0A8, 0x5F5149),
+        pale: (0xAC9D93, 0x71625A),
+        voile: (0x492D1B, 0xF7E4D9),
+        accent: (0xF09D69, 0x914400),
+    },
+    Theme {
+        nom: "Encre",
+        fond: (0x000000, 0xF4F4F4),
+        panneau: (0x0B0B0B, 0xFAFAFA),
+        carte: (0x171717, 0xFFFFFF),
+        survol: (0x242424, 0xEAEAEA),
+        trait_: (0x3A3A3A, 0xCBCBCB),
+        trait_leger: (0x232323, 0xE2E2E2),
+        appui: (0x303030, 0xDEDEDE),
+        discret: (0xB4B4B4, 0x525252),
+        pale: (0xA0A0A0, 0x636363),
+        voile: (0x333333, 0xDEDEDE),
+        accent: (0xE6E6E6, 0x262626),
+    },
+];
+static THEME: AtomicUsize = AtomicUsize::new(0);
+
+/// Change de thème ; renvoie `true` si quelque chose a changé.
+pub fn set_theme(i: usize) -> bool {
+    let i = if i < THEMES.len() { i } else { 0 };
+    THEME.swap(i, Ordering::Relaxed) != i
+}
+
+pub fn theme() -> usize {
+    THEME.load(Ordering::Relaxed)
+}
+
+fn teinte(f: impl Fn(&Theme) -> (u32, u32)) -> Color32 {
+    let (sombre, clair) = f(&THEMES[theme()]);
+    pick(sombre, clair)
+}
+
 // Surfaces (mates, sans transparence). Les noms restent en capitales : ce sont d'anciennes constantes.
 #[allow(non_snake_case)]
 pub fn CARBON() -> Color32 {
-    pick(0x12171C, 0xF1F4F6)
+    teinte(|t| t.fond)
 }
 /// Fond des panneaux : transparent pour laisser voir la grille à points.
 pub const BG: Color32 = Color32::TRANSPARENT;
 #[allow(non_snake_case)]
 pub fn PANEL() -> Color32 {
-    pick(0x171D23, 0xF8FAFB)
+    teinte(|t| t.panneau)
 }
 #[allow(non_snake_case)]
 pub fn CARD() -> Color32 {
-    pick(0x202830, 0xFFFFFF)
+    teinte(|t| t.carte)
 }
 #[allow(non_snake_case)]
 pub fn CARD_HOVER() -> Color32 {
-    pick(0x28323C, 0xE6EBEF)
+    teinte(|t| t.survol)
 }
 #[allow(non_snake_case)]
 pub fn LINE() -> Color32 {
     match (is_light(), hc()) {
-        (false, false) => rgb(0x34404B),
         (false, true) => rgb(0x70707E),
-        (true, false) => rgb(0xC3CCD4),
         (true, true) => rgb(0x6E6E7A),
+        (_, false) => teinte(|t| t.trait_),
     }
 }
 #[allow(non_snake_case)]
 pub fn LINE_FAINT() -> Color32 {
-    if hc() { LINE() } else { pick(0x242D35, 0xDDE3E8) }
+    if hc() { LINE() } else { teinte(|t| t.trait_leger) }
 }
 #[allow(non_snake_case)]
 pub fn WINDOW() -> Color32 {
@@ -101,17 +207,17 @@ pub fn TEXT() -> Color32 {
 }
 #[allow(non_snake_case)]
 pub fn MUTED() -> Color32 {
-    if hc() { TEXT() } else { pick(0xA9B5C0, 0x4A5661) }
+    if hc() { TEXT() } else { teinte(|t| t.discret) }
 }
 /// 5,28:1 sur CARD en sombre (0x71717A ne donnait que 3,73:1, sous le seuil de 4,5:1 pour du texte de 10 px).
 #[allow(non_snake_case)]
 pub fn DIM() -> Color32 {
-    if hc() { pick(0xC4C4CC, 0x3E3E48) } else { pick(0x95A2AE, 0x5B6772) }
+    if hc() { pick(0xC4C4CC, 0x3E3E48) } else { teinte(|t| t.pale) }
 }
 /// Fond d'un élément pressé.
 #[allow(non_snake_case)]
 pub fn PRESS() -> Color32 {
-    pick(0x313D48, 0xD8E0E6)
+    teinte(|t| t.appui)
 }
 /// Texte posé sur un aplat de couleur vive (bouton principal, jour sélectionné…).
 #[allow(non_snake_case)]
@@ -120,13 +226,13 @@ pub fn ON_FILL() -> Color32 {
 }
 /// Fond de sélection / d'élément actif, teinté d'ACCENT.
 pub fn accent_wash() -> Color32 {
-    pick(0x20364D, 0xDCEAF9)
+    teinte(|t| t.voile)
 }
 
 // Accents « touches de synthé » : en clair, variantes assombries (≥ 4,5:1 sur blanc).
 #[allow(non_snake_case)]
 pub fn ACCENT() -> Color32 {
-    pick(0x7DB7FF, 0x0B5CAD) // cyan technique
+    teinte(|t| t.accent)
 }
 #[allow(non_snake_case)]
 pub fn NOW() -> Color32 {
@@ -408,8 +514,9 @@ pub fn segments(ui: &mut egui::Ui, sel: &mut usize, labels: &[&str], tint: Color
     let sw = rect.width() / n;
     for (i, l) in labels.iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + sw * i as f32, rect.top()), vec2(sw, h));
-        let resp = ui.interact(r, ui.id().with(("seg", i, *l)), egui::Sense::click());
+        let resp = ui.interact(r, ui.id().with(("seg", labels.len(), i)), egui::Sense::click());
         let on = *sel == i;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *l));
         let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
         if on {
             ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(7), tint.gamma_multiply(0.25 + 0.0 * t));
@@ -422,11 +529,51 @@ pub fn segments(ui: &mut egui::Ui, sel: &mut usize, labels: &[&str], tint: Color
         } else if resp.hovered() {
             ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(7), tint.gamma_multiply(0.10));
         }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(r, CornerRadius::same(9), Stroke::new(2.0, ACCENT()), egui::StrokeKind::Inside);
+        }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, bold(12.5), if on { TEXT() } else { MUTED() });
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *sel = i;
         }
     }
+}
+
+/// Échantillon d'un thème : une petite conversation dans ses couleurs, et son nom. Vrai si on le choisit.
+pub fn echantillon(ui: &mut egui::Ui, i: usize, taille: Vec2) -> bool {
+    let (t, choisi) = (&THEMES[i], theme() == i);
+    let (r, rep) = ui.allocate_exact_size(taille, egui::Sense::click());
+    rep.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, choisi, t.nom));
+    let c = |(sombre, clair): (u32, u32)| pick(sombre, clair);
+    let vue = Rect::from_min_max(r.min, pos2(r.max.x, r.max.y - 24.0)).shrink(3.0);
+    let p = ui.painter();
+    p.rect_filled(vue, RADIUS, c(t.fond));
+    let bulle = |x: f32, y: f32, l: f32, f: Color32| {
+        p.rect_filled(
+            Rect::from_min_size(vue.min + vec2(x * vue.width(), y * vue.height()), vec2(l * vue.width(), 0.22 * vue.height())),
+            5.0,
+            f,
+        );
+    };
+    bulle(0.08, 0.13, 0.52, c(t.appui));
+    bulle(0.34, 0.41, 0.58, c(t.voile));
+    bulle(0.56, 0.69, 0.36, c(t.accent));
+    let (e, trait_) = if choisi || rep.has_focus() { (2.0, ACCENT()) } else { (1.0, if rep.hovered() { MUTED() } else { LINE() }) };
+    p.rect_stroke(vue, RADIUS, Stroke::new(e, trait_), egui::StrokeKind::Outside);
+    if rep.has_focus() {
+        p.rect_stroke(vue.expand(3.0), RADIUS + 2, Stroke::new(1.5, ACCENT()), egui::StrokeKind::Outside);
+    }
+    let (police, ton) = if choisi { (bold(12.5), TEXT()) } else { (regular(12.5), MUTED()) };
+    let g = p.layout_no_wrap(t.nom.into(), police, ton);
+    let coche = if choisi { 14.0 } else { 0.0 };
+    let x = r.center().x - (g.size().x + coche) / 2.0;
+    let y = r.max.y - 11.0;
+    if choisi {
+        // Une coche : le choix ne se lit pas qu'à la couleur.
+        p.line(vec![pos2(x, y), pos2(x + 3.5, y + 3.5), pos2(x + 9.0, y - 4.0)], Stroke::new(2.0, ACCENT()));
+    }
+    p.galley(pos2(x + coche, y - g.size().y / 2.0), g, ton);
+    rep.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// Hachures diagonales à 45° (limitées à `rect`).
@@ -600,9 +747,10 @@ mod tests {
     /// en sombre, en clair et en contraste élevé (un seul test : l'apparence est globale).
     #[test]
     fn contrastes_des_deux_apparences() {
-        for (light, hc) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (th, light, hc) in (0..THEMES.len()).flat_map(|t| [(t, false, false), (t, true, false), (t, false, true), (t, true, true)]) {
+            set_theme(th);
             set_appearance(light, hc);
-            let mode = format!("clair={light} contraste={hc}");
+            let mode = format!("{} clair={light} contraste={hc}", THEMES[th].nom);
             for fond in [CARD(), CARBON(), CARD_HOVER()] {
                 for (nom, c) in [("TEXT", TEXT()), ("MUTED", MUTED()), ("DIM", DIM())] {
                     let r = ratio(c, fond);
@@ -629,6 +777,7 @@ mod tests {
             }
             assert!(ratio(ON_FILL(), SCEAU()) >= 4.5, "cadenas sur sceau ({mode})");
         }
+        set_theme(0);
         set_appearance(false, false);
     }
 }

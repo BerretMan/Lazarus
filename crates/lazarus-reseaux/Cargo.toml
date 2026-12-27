@@ -8,7 +8,8 @@ publish.workspace = true
 description = "Lazarus : connecteurs des messageries externes"
 
 [features]
-default = ["telegram", "whatsapp", "instagram"]
+default = ["telegram", "whatsapp", "instagram", "google"]
+google = ["dep:gmessages-proto", "dep:secret-service", "dep:aes", "dep:cbc", "dep:rusqlite", "dep:reqwest", "dep:tokio-websockets", "dep:futures-util"]
 telegram = ["dep:grammers-client", "dep:grammers-session", "dep:grammers-mtsender"]
 instagram = ["dep:reqwest", "dep:aes", "dep:cbc", "dep:rusqlite"]
 whatsapp = ["dep:whatsapp-rust", "dep:image", "dep:mp4", "dep:openh264"]
@@ -28,7 +29,7 @@ grammers-mtsender = { version = "0.12", optional = true }
 grammers-session = { version = "0.12", default-features = false, features = ["serde"], optional = true }
 reqwest = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
-# Relire les cookies de la fenêtre de connexion Instagram (bureau seulement).
+# Relire les cookies de la fenêtre de connexion, Instagram ou Google (bureau seulement).
 aes = { version = "0.9", optional = true }
 cbc = { version = "0.2", optional = true }
 # WhatsApp attend du JPEG et une vignette. Seulement les formats qu'on sait convertir.
@@ -37,3 +38,12 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 mp4 = { version = "0.14", optional = true }
 openh264 = { version = "0.9", optional = true }
 whatsapp-rust = { version = "0.9", optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# SMS et RCS. Figée : bibliothèque jeune, relue avant chaque changement de version.
+gmessages-proto = { version = "=0.1.1", optional = true }
+# Cookies Google dans le trousseau du système. Pas « rt-tokio » : il changerait aussi le zbus d'egui, qui tourne hors de tokio.
+# Dialogue local avec la fenêtre de connexion.
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
+tokio-websockets = { version = "0.13", features = ["client", "getrandom", "sha1_smol"], optional = true }
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"], optional = true }

@@ -1,8 +1,15 @@
 //! Connecteurs des messageries externes. Chacun implémente `lazarus_core::pilote::Session` ; le pilote gère le reste.
+/// SMS et RCS du téléphone : sans objet sur le téléphone lui-même.
+#[cfg(all(feature = "google", not(target_os = "android")))]
+pub mod google;
 #[cfg(feature = "instagram")]
 pub mod instagram;
+#[cfg(all(any(feature = "instagram", feature = "google"), not(target_os = "android")))]
+mod navigateur;
 #[cfg(feature = "telegram")]
 pub mod telegram;
+#[cfg(all(feature = "google", not(target_os = "android")))]
+mod trousseau;
 #[cfg(feature = "instagram")]
 mod web;
 #[cfg(feature = "whatsapp")]
@@ -24,6 +31,8 @@ pub fn brancher(hub: &mut Hub, dossier: &Path, rt: &tokio::runtime::Handle) -> R
     hub.ajouter(Box::new(Pilote::new(telegram::Telegram::new(dossier), hub.emetteur(Reseau::Telegram), rt)));
     #[cfg(feature = "instagram")]
     hub.ajouter(Box::new(Pilote::new(instagram::Instagram::new(dossier), hub.emetteur(Reseau::Instagram), rt)));
+    #[cfg(all(feature = "google", not(target_os = "android")))]
+    hub.ajouter(Box::new(Pilote::new(google::GoogleMessages::new(dossier, rt), hub.emetteur(Reseau::GoogleMessages), rt)));
     #[cfg(feature = "instagram")]
     hub.naviguer(Box::new(web::Service::new(rt)?));
     Ok(())
@@ -72,7 +81,7 @@ impl lazarus_core::synchro::Comptes for Sessions {
     }
 }
 
-/// Conversations factices sur les quatre réseaux, pour essayer l'interface sans compte.
+/// Conversations factices sur tous les réseaux, pour essayer l'interface sans compte.
 pub fn demonstration(hub: &mut Hub, rt: &tokio::runtime::Handle) {
     for r in Reseau::TOUS {
         let d = lazarus_core::demo::Demo::new(hub.emetteur(r), rt.clone());

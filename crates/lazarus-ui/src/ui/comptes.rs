@@ -46,6 +46,10 @@ fn risque(r: Reseau) -> Option<&'static str> {
             "Lazarus n'est pas un client officiel. Ce réseau peut suspendre votre compte s'il le détecte. \
              Mieux vaut commencer avec un compte secondaire.",
         ),
+        Reseau::GoogleMessages => Some(
+            "Lazarus n'est pas un client officiel : Google peut fermer cette liaison. Les SMS partent du téléphone, \
+             qui doit rester allumé et connecté. La connexion à votre compte Google est gardée dans le trousseau du système.",
+        ),
         _ => None,
     }
 }
@@ -91,9 +95,15 @@ impl Comptes {
             }
             EtatConnexion::Code { code, aide } => {
                 ui.label(aide);
-                // Groupé par quatre et en grand : il se recopie d'un écran à l'autre.
-                let lisible = code.as_bytes().chunks(4).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" ");
-                ui.add(egui::Label::new(RichText::new(lisible).font(theme::bold(28.0)).color(theme::TEXT())).selectable(true));
+                if code.is_ascii() {
+                    // Groupé par quatre et en grand : il se recopie d'un écran à l'autre.
+                    let lisible = code.as_bytes().chunks(4).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" ");
+                    ui.add(egui::Label::new(RichText::new(lisible).font(theme::bold(28.0)).color(theme::TEXT())).selectable(true));
+                } else {
+                    // Emoji à retrouver sur le téléphone.
+                    let coupe = egui::text::TextWrapping::default();
+                    super::emoji::texte(ui.ctx(), code, theme::bold(48.0), theme::TEXT(), coupe).afficher(ui, false);
+                }
             }
             EtatConnexion::Attend(d) => {
                 ui.label(RichText::new(&d.titre).font(theme::bold(14.0)));

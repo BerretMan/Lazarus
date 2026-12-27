@@ -1,8 +1,10 @@
 package fr.lazarus.app;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.ImageDecoder;
@@ -11,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
 import android.provider.MediaStore;
+import android.util.Log;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
@@ -26,6 +29,7 @@ import java.io.OutputStream;
  */
 public class Fenetre extends NativeActivity {
     private static final int CHOIX = 11;
+    private static final int MICRO = 12;
     /** Comme `medias::MAX_ENVOI`. */
     private static final long MAX = 100L * 1024 * 1024;
 
@@ -47,6 +51,12 @@ public class Fenetre extends NativeActivity {
     /** Image donnée par le clavier : fichier copié dans le cache, ou `null` avec la raison. */
     static native void recu(String chemin, String erreur);
 
+    /** Demande de liaison lue dans un QR code. */
+    static native void demande(String texte);
+
+    /** Réponse à la demande d'utiliser le micro. */
+    static native void micro(boolean permis);
+
     private interface Reponse {
         void dire(String chemin, String erreur);
     }
@@ -54,6 +64,10 @@ public class Fenetre extends NativeActivity {
     private Champ champ;
     /** Bas de la fenêtre pendant que le clavier glisse, -1 sinon. */
     volatile int basEnMouvement = -1;
+    /** Un appel a besoin du micro. */
+    private boolean appel;
+    /** L'appli est à l'écran. */
+    static volatile boolean devant;
 
     @Override
     protected void onCreate(Bundle etat) {
@@ -66,6 +80,30 @@ public class Fenetre extends NativeActivity {
             return v.onApplyWindowInsets(i);
         });
         if (Build.VERSION.SDK_INT >= 30) Glissement.suivre(this, racine);
+        ouvrir(getIntent());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        devant = true;
+    }
+
+    @Override
+    protected void onPause() {
+        devant = false;
+        super.onPause();
+    }
+
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        ouvrir(i);
+    }
+
+    private static void ouvrir(Intent i) {
+        String t = i != null && Intent.ACTION_VIEW.equals(i.getAction()) ? i.getDataString() : null;
+        if (t != null && t.length() < 4096) demande(t);
     }
 
     /**
@@ -98,6 +136,51 @@ public class Fenetre extends NativeActivity {
 
     public void cacherClavier() {
         runOnUiThread(() -> champ.cacher());
+    }
+
+    /** Reste actif le temps de recopier ce code dans une autre appli ; `null` : c'est fini. */
+    public void garder(String code) {
+        runOnUiThread(() -> {
+            Intent i = new Intent(this, Garde.class);
+            try {
+                if (code == null) stopService(i);
+                else startForegroundService(i.putExtra("code", code));
+            } catch (RuntimeException e) {
+                // Android refuse depuis l'arrière-plan : le code reste affiché dans l'appli.
+                Log.w("lazarus", "liaison : appli non gardée active");
+            }
+        });
+    }
+
+    /** Vrai si le micro est déjà permis ; sinon le demande, et la réponse arrive par `micro`. */
+    public boolean demanderMicro() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) return true;
+        runOnUiThread(() -> requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, MICRO));
+        return false;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int demande, String[] noms, int[] reponses) {
+        super.onRequestPermissionsResult(demande, noms, reponses);
+        // Relu plutôt que déduit : une demande interrompue revient sans réponse.
+        if (demande != MICRO) return;
+        micro(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED);
+        // Au premier appel, le service attendait cet accord pour démarrer.
+        if (appel) garderMicro(true);
+    }
+
+    /** Un appel commence ou se termine. */
+    public void garderMicro(boolean oui) {
+        runOnUiThread(() -> {
+            appel = oui;
+            Intent i = new Intent(this, Ligne.class);
+            try {
+                if (!oui) stopService(i);
+                else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startForegroundService(i);
+            } catch (RuntimeException e) {
+                Log.w("lazarus", "appel : appli non gardée active");
+            }
+        });
     }
 
     public void choisir(boolean videos) {

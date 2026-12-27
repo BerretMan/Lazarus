@@ -1,6 +1,7 @@
 //! Relie les connecteurs à la base : seul point d'entrée de l'interface.
+use crate::appel;
 use crate::base::{self, Base, Res};
-use crate::connecteur::{Commande, Connecteur, Emetteur, EtatConnexion, Evenement};
+use crate::connecteur::{Commande, Commandeur, Connecteur, Emetteur, EtatConnexion, Evenement, Standard};
 use crate::invitation;
 use crate::liens::Web;
 use crate::medias::Medias;
@@ -47,6 +48,7 @@ pub struct Hub {
     rx: mpsc::Receiver<(Reseau, Evenement)>,
     pub(crate) reveil: Arc<dyn Fn() + Send + Sync>,
     pub(crate) synchro: Synchro,
+    standard: Standard,
 }
 
 impl Hub {
@@ -66,6 +68,7 @@ impl Hub {
             rx,
             reveil,
             synchro: Synchro::default(),
+            standard: Standard::default(),
         })
     }
 
@@ -75,7 +78,16 @@ impl Hub {
     }
 
     pub fn emetteur(&self, r: Reseau) -> Emetteur {
-        Emetteur::avec_medias(r, self.tx.clone(), self.base.medias.clone(), self.reveil.clone())
+        Emetteur::avec_medias(r, self.tx.clone(), self.base.medias.clone(), self.reveil.clone()).au_standard(self.standard.clone())
+    }
+
+    /// `f` : reçoit les nouvelles des appels, depuis un fil réseau. Une seule fois.
+    pub fn ecouter_appels(&self, f: impl Fn(appel::Nouvelle) + Send + Sync + 'static) {
+        let _ = self.standard.set(Box::new(f));
+    }
+
+    pub fn commandeur(&self, r: Reseau) -> Option<Commandeur> {
+        self.connecteurs.get(&r)?.commandeur()
     }
 
     pub fn medias(&self) -> &Arc<Medias> {
@@ -176,6 +188,15 @@ impl Hub {
         self.base.supprimer_message(conv, id)?;
         self.retirer_chez_principal(conv, id)?;
         self.envoyer_media(conv, &m.texte, m.media)
+    }
+
+    /// Garde une trace d'un appel dans la conversation. `manque` : il compte parmi les non-lus.
+    pub fn noter_appel(&self, conv: &IdConv, id: &str, moi: bool, texte: &str, date: i64, manque: bool) -> Res<()> {
+        let auteur = if moi { String::new() } else { self.base.contact(&conv.id)?.map(|c| c.nom).unwrap_or_default() };
+        let id = format!("{}{id}", appel::LIGNE);
+        let m = Message { conv: conv.clone(), id, auteur, moi, texte: texte.into(), date, etat: Etat::Envoye, media: None };
+        base::enregistrer_message(&self.base.cx, &m, manque)?;
+        Ok(())
     }
 
     /// Réagit tout de suite à l'écran ; le connecteur corrige en cas d'échec.
@@ -346,8 +367,8 @@ impl Hub {
                 }
                 match &s {
                     EtatConnexion::Absent => self.noter_compte(r, "")?,
-                    // WhatsApp : c'est le numéro qui compte, voir `Identite`.
-                    EtatConnexion::Connecte { compte } if !matches!(r, Reseau::WhatsApp | Reseau::Lazarus) => {
+                    // WhatsApp : c'est le numéro qui compte, voir `Identite`. Google Messages ne dit pas quel téléphone il relie.
+                    EtatConnexion::Connecte { compte } if !matches!(r, Reseau::WhatsApp | Reseau::Lazarus | Reseau::GoogleMessages) => {
                         self.noter_compte(r, compte)?
                     }
                     _ => {}
@@ -420,13 +441,13 @@ impl Hub {
             Evenement::Film { conv, id, fichier: Some(f) } => b.garder_film(&cle(conv), &id, &f)?,
             Evenement::Apercu { conv, id, .. } | Evenement::Film { conv, id, .. } => rel.medias_echec.push((cle(conv), id)),
             Evenement::Avatar { conv, fichier } => {
-                if let Some(ancien) = b.changer_avatar(&cle(conv), fichier.as_deref())? {
-                    b.medias.supprimer(&ancien);
-                }
+                b.changer_photo(&cle(conv), fichier.as_deref())?;
             }
+            Evenement::Membre { conv, nom, adresse } => b.noter_membre(&cle(conv), &nom, &adresse)?,
             Evenement::Nom { conv, nom } => b.nommer(&cle(conv), &nom)?,
             Evenement::LuAilleurs { conv } => b.marquer_lu(&cle(conv))?,
             Evenement::LusJusqua { conv, id } => b.lus_jusqua(&cle(conv), id)?,
+            Evenement::Appel(_) => {}
             Evenement::Avis(t) => rel.avis.push((r, t)),
         }
         Ok(())

@@ -156,6 +156,10 @@ fn ecrire(ctx: &Context, e: Etat) {
     ctx.data_mut(|d| d.insert_temp(id_etat(), e));
 }
 
+pub fn ouvert(ctx: &Context) -> bool {
+    lire(ctx).ouvert
+}
+
 /// Échap et Retour : ferme le sélecteur et rend le clavier au message. Faux s'il n'était pas ouvert.
 pub fn fermer(ctx: &Context) -> bool {
     let mut e = lire(ctx);

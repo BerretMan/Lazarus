@@ -5,9 +5,9 @@ mod acces;
 mod contenu;
 mod graphql;
 pub(crate) mod medias;
-#[cfg(not(target_os = "android"))]
-mod navigateur;
 
+#[cfg(not(target_os = "android"))]
+use crate::navigateur;
 use crate::web::{self, NAVIGATEUR, Toile};
 use acces::Acces;
 use contenu::{Film, contenu, reactions};
@@ -413,32 +413,12 @@ impl Instagram {
     /// `None` : l'utilisateur renonce.
     #[cfg(not(target_os = "android"))]
     async fn par_navigateur(&self, programme: &Path, ordres: &mut Ordres, e: &Emetteur) -> Result<Option<Acces>, String> {
-        let mut f = navigateur::Fenetre::ouvrir(programme, self.fichier.with_file_name("instagram-navigateur"))?;
+        const SITES: [&str; 3] = ["instagram.com", ".instagram.com", "www.instagram.com"];
+        let page = "https://www.instagram.com/accounts/login/";
         let aide = "Connectez-vous dans la fenêtre qui vient de s'ouvrir, sur le site d'Instagram. Lazarus prendra la suite \
                     en une minute au plus. Pour aller plus vite, fermez cette fenêtre une fois connecté.";
-        e.etat(EtatConnexion::Ailleurs { aide: aide.into() });
-        let r = loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                    // L'ordre compte : à la fermeture, le navigateur écrit ses derniers cookies puis s'arrête.
-                    let fermee = f.fermee();
-                    if let Some(a) = f.acces() {
-                        break Ok(Some(a));
-                    }
-                    if fermee {
-                        break Err("La fenêtre s'est fermée avant la connexion.".to_string());
-                    }
-                }
-                c = ordres.recv() => match c {
-                    None | Some(Commande::Deconnecter) => break Ok(None),
-                    Some(Commande::Envoyer { conv, local, .. }) => echec(e, conv, local),
-                    Some(_) => {}
-                }
-            }
-        };
-        f.finir().await;
-        e.etat(EtatConnexion::EnCours);
-        r
+        let profil = self.fichier.with_file_name("instagram-navigateur");
+        navigateur::se_connecter((programme, profil, page), aide, ordres, e, |f| Acces::new(f.cookies(&SITES).ok()?, f.agent())).await
     }
 }
 
@@ -1079,6 +1059,12 @@ impl Vie {
             u => Some(texte(&u["profile_pic_url"])),
         };
         self.voir_photo(&conv, photo);
+        for u in f["users"].as_array().into_iter().flatten().filter(|_| groupe) {
+            let (pk, adresse) = (texte(&u["pk"]), format!("u/{}", texte(&u["pk"])));
+            let Some(nom) = gens.get(&pk).cloned() else { continue };
+            self.e.emettre(Evenement::Membre { conv: conv.clone(), nom, adresse: adresse.clone() });
+            self.voir_photo(&adresse, (u["has_anonymous_profile_picture"] != true).then(|| texte(&u["profile_pic_url"])));
+        }
 
         // Reçus du plus récent au plus ancien.
         let items: Vec<&Value> = f["items"].as_array().into_iter().flatten().collect();
@@ -1170,6 +1156,7 @@ mod tests {
     /// État du faux site, que le test fait évoluer.
     #[derive(Default)]
     struct Site {
+        groupe: bool,
         items: Vec<Value>,
         bloque: bool,
         /// Requêtes que le site renvoie vers la page de connexion, et requêtes sans réponse utile.
@@ -1301,7 +1288,7 @@ mod tests {
             "page_info": {"has_next_page": suite, "end_cursor": "c1"}})
         };
         let fil = |l: Vec<Value>| {
-            json!({"id": "77", "thread_fbid": "77", "thread_id": "3402", "thread_title": "noor", "is_group": false, "viewer_id": "1000",
+            json!({"id": "77", "thread_fbid": "77", "thread_id": "3402", "thread_title": "noor", "is_group": e.groupe, "viewer_id": "1000",
                 "viewer": {"id": "1000", "interop_messaging_user_fbid": "91"},
                 "users": [{"id": "2000", "interop_messaging_user_fbid": "92", "username": "noor", "full_name": "Noor",
                     "profile_pic_url": if e.photo.is_empty() { String::new() } else { format!("{ici}/img/{}?signature={}", e.photo, e.vues.len()) }}],
@@ -1666,6 +1653,21 @@ mod tests {
         hub.deconnecter(Reseau::Instagram).unwrap();
         attendre(&mut hub, "déconnexion", |h, _| h.etat(Reseau::Instagram) == EtatConnexion::Absent).await;
         assert!(!d.join("instagram-photos.json").exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn photo_d_un_membre_de_groupe() {
+        let images = (0..200).map(|i| format!("a.jpg?signature={i}")).collect();
+        let items = vec![recu("1", 1000, "a")];
+        let etat = Arc::new(Mutex::new(Site { images, photo: "a.jpg".into(), groupe: true, items, ..Default::default() }));
+        let (mut hub, d) = relier(&site(etat).await).await;
+        let g = IdConv::new(Reseau::Instagram, "77");
+        attendre(&mut hub, "membre", |h, _| h.base().membres(&g).unwrap().contains_key("Noor")).await;
+        let (adresse, photo) = hub.base().membres(&g).unwrap().remove("Noor").unwrap();
+        assert_eq!(photo, None, "rien sans demande");
+        hub.commander(Reseau::Instagram, Commande::ChargerAvatar { conv: adresse });
+        attendre(&mut hub, "photo", |h, _| h.base().membres(&g).unwrap()["Noor"].1.is_some()).await;
         std::fs::remove_dir_all(d).unwrap();
     }
 

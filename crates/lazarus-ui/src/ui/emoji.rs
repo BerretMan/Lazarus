@@ -4,7 +4,7 @@
 mod dessin;
 mod selecteur;
 
-pub use selecteur::{a_garder, bouton, charger, choisir, cote_bouton, fermer, panneau};
+pub use selecteur::{a_garder, bouton, charger, choisir, cote_bouton, fermer, ouvert, panneau};
 
 use crate::clavier;
 use eframe::egui::text::{CCursor, CCursorRange, CharIndex, LayoutJob, TextFormat, TextWrapping};
@@ -349,6 +349,20 @@ fn image(p: &Painter, id: u16, c: Pos2, cote: f32) {
 // ------------------------------------------------------------------ saisie
 
 /// Champ de saisie du message : le sélecteur y insère, d'où un identifiant fixe.
+/// Rend le clavier au message.
+pub fn viser(ctx: &Context) {
+    ctx.memory_mut(|m| m.request_focus(id_champ()));
+}
+
+pub fn quitter_champ(ctx: &Context) {
+    ctx.memory_mut(|m| m.surrender_focus(id_champ()));
+}
+
+/// Le message a le clavier, ou les emojis sont ouverts.
+pub fn occupe(ctx: &Context) -> bool {
+    ouvert(ctx) || ctx.memory(|m| m.has_focus(id_champ()))
+}
+
 fn id_champ() -> egui::Id {
     egui::Id::new("champ-message")
 }

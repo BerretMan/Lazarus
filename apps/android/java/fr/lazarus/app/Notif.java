@@ -17,6 +17,8 @@ public class Notif extends BroadcastReceiver {
         String titre = i.getStringExtra("titre");
         String texte = i.getStringExtra("texte");
         if (titre == null || texte == null) return;
+        // À l'écran, la barre d'appel suffit, et la notification recouvrirait « Répondre ».
+        if (Fenetre.devant && i.getBooleanExtra("sonne", false)) return;
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CANAL, "Messages", NotificationManager.IMPORTANCE_HIGH));
         Intent ouvrir = c.getPackageManager().getLaunchIntentForPackage(c.getPackageName());

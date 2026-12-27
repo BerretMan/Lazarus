@@ -810,6 +810,18 @@ impl Hub {
         if self.synchro.ticket.as_ref().is_some_and(|(t, _)| maintenant() - t.date > VALIDITE) {
             self.annuler_recherche();
         }
+        // Le compte d'ici vient d'être fermé (`adopter_compte`) : celui de l'autre appareil prend sa place. On attend
+        // qu'il le soit vraiment, sinon sa fermeture effacerait ce que l'autre envoie déjà.
+        if !self.invite()
+            && self.etat(Reseau::Lazarus) == EtatConnexion::Absent
+            && !self.synchro.pairs.is_empty()
+            && !self.base().a_les_cles()
+        {
+            let pair = self.synchro.pairs.iter().find(|(_, p)| p.recu.as_ref().is_some_and(|b| b.lazarus)).map(|x| x.0.clone());
+            if let Some(pair) = pair {
+                self.devenir_invite(&pair)?;
+            }
+        }
         let etat = self.etat_invite();
         if etat != self.synchro.etat_vu {
             // L'interface ne demande les images manquantes que d'un compte relié.
@@ -1085,11 +1097,8 @@ impl Hub {
             self.base().cx.execute("DELETE FROM reglages WHERE cle LIKE ?1", [format!("synchro/{pair}/%")])?;
         }
         self.base().regler(&cle, &b.base)?;
-        let refuse = |b: &Base, r: Reseau| b.reglage(&format!("synchro:refus:{}", r.cle())).ok().flatten().is_some_and(|v| v == "1");
-        let l = Reseau::Lazarus;
-        if b.lazarus && !self.base().a_les_cles() && !self.invite() && !refuse(self.base(), l) {
-            self.base().regler(PRINCIPAL, pair)?;
-            self.synchro.principal = Some(pair.into());
+        if b.lazarus && !self.base().a_les_cles() && !self.invite() {
+            self.devenir_invite(pair)?;
         } else if !b.lazarus && self.synchro.principal.as_deref() == Some(pair) {
             // Le compte a été fermé là-bas.
             self.quitter_principal()?;
@@ -1098,9 +1107,8 @@ impl Hub {
             self.ticket.clone_from(&b.ticket);
         }
         let ig = Reseau::Instagram;
-        let demander = b.comptes.iter().any(|r| r.0 == ig.cle())
-            && !refuse(self.base(), ig)
-            && self.synchro.comptes.as_ref().is_some_and(|c| !c.possede(ig));
+        let demander =
+            b.comptes.iter().any(|r| r.0 == ig.cle()) && !self.refuse(ig) && self.synchro.comptes.as_ref().is_some_and(|c| !c.possede(ig));
         let mut a_demander = false;
         if let Some(p) = self.synchro.pairs.get_mut(pair) {
             a_demander = demander && !p.compte_demande;
@@ -1111,6 +1119,40 @@ impl Hub {
             self.dire(pair, &Envoi::Compte(ig.cle().into()), vec![]);
         }
         Ok(())
+    }
+
+    fn refuse(&self, r: Reseau) -> bool {
+        self.base().reglage(&format!("synchro:refus:{}", r.cle())).ok().flatten().is_some_and(|v| v == "1")
+    }
+
+    /// Passe par `pair` pour Lazarus, sauf si l'utilisateur a voulu s'en déconnecter ici.
+    fn devenir_invite(&mut self, pair: &str) -> Res<()> {
+        if self.refuse(Reseau::Lazarus) {
+            return Ok(());
+        }
+        self.base().regler(PRINCIPAL, pair)?;
+        self.synchro.principal = Some(pair.into());
+        self.ticket = self.synchro.pairs.get(pair).and_then(|p| p.recu.as_ref()).and_then(|b| b.ticket.clone());
+        Ok(())
+    }
+
+    /// Un autre de mes appareils a son propre compte Lazarus : son nom. Mes contacts me voient alors en double.
+    pub fn double_compte(&self) -> Option<&str> {
+        let a = self
+            .synchro
+            .appareils
+            .iter()
+            .find(|a| self.synchro.pairs.get(&a.id).and_then(|p| p.recu.as_ref()).is_some_and(|b| b.lazarus))?;
+        self.base().a_les_cles().then_some(a.nom.as_str())
+    }
+
+    /// Ferme le compte Lazarus d'ici, conversations comprises, pour utiliser celui de l'autre appareil.
+    pub fn adopter_compte(&mut self) -> Res<()> {
+        if self.double_compte().is_none() {
+            return Ok(());
+        }
+        self.deconnecter(Reseau::Lazarus)?;
+        self.refuser_compte(Reseau::Lazarus, false)
     }
 
     /// Photo d'un contact Lazarus : redemandée quand son fichier a changé là-bas.

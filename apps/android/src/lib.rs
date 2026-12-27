@@ -40,10 +40,24 @@ fn android_main(app: AndroidApp) {
     });
     let a = app.clone();
     fichiers::set_provider(move |videos| saisie::choisir(&a, videos));
+    let a = app.clone();
+    platform::set_garde(move |code| {
+        if let Err(e) = saisie::garder(&a, code) {
+            log::warn!("liaison : {e}");
+        }
+    });
+    let a = app.clone();
+    platform::set_garde_micro(move |oui| {
+        if let Err(e) = saisie::garder_micro(&a, oui) {
+            log::warn!("appel : {e}");
+        }
+    });
+    let a = app.clone();
+    lazarus_appel::set_micro(move || saisie::micro_permis(&a));
     // Notifications : diffusion interne vers `Notif` (récepteur non exporté).
     let a = app.clone();
     notify::set_notifier(move |titre, texte| {
-        if broadcast(&a, "fr.lazarus.app.NOTIFIER", &[("titre", titre), ("texte", texte)], &[]).is_err() {
+        if broadcast(&a, "fr.lazarus.app.NOTIFIER", &[("titre", titre), ("texte", texte)], &[("sonne", texte == notify::APPEL)]).is_err() {
             log::warn!("notification : envoi impossible");
         }
     });
@@ -560,6 +574,7 @@ mod saisie {
     type Choix = Option<Result<PathBuf, String>>;
     static CTX: OnceLock<egui::Context> = OnceLock::new();
     static CHOIX: Mutex<Option<mpsc::Sender<Choix>>> = Mutex::new(None);
+    static MICRO: Mutex<Option<mpsc::Sender<bool>>> = Mutex::new(None);
 
     pub fn brancher(ctx: egui::Context) {
         let _ = CTX.set(ctx);
@@ -605,6 +620,35 @@ mod saisie {
             };
             Ok(())
         })
+    }
+
+    pub fn garder(app: &AndroidApp, code: Option<&str>) -> jni::errors::Result<()> {
+        avec(app, |env, a| {
+            let code = match code {
+                Some(c) => JString::from_str(env, c)?.into(),
+                None => JObject::null(),
+            };
+            env.call_method(a, jni::jni_str!("garder"), jni::jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&code)]).map(|_| ())
+        })
+    }
+
+    pub fn garder_micro(app: &AndroidApp, oui: bool) -> jni::errors::Result<()> {
+        avec(app, |env, a| env.call_method(a, jni::jni_str!("garderMicro"), jni::jni_sig!("(Z)V"), &[JValue::Bool(oui)]).map(|_| ()))
+    }
+
+    /// Attend la réponse de l'utilisateur s'il faut lui demander le micro.
+    pub fn micro_permis(app: &AndroidApp) -> bool {
+        let (tx, rx) = mpsc::channel();
+        *MICRO.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+        match avec(app, |env, a| env.call_method(a, jni::jni_str!("demanderMicro"), jni::jni_sig!("()Z"), &[])?.z()) {
+            Ok(true) => true,
+            // Au-delà d'une minute, l'appel n'a plus lieu d'être.
+            Ok(false) => rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or(false),
+            Err(e) => {
+                log::warn!("micro : {e}");
+                false
+            }
+        }
     }
 
     /// Ouvre la galerie et attend la réponse. Un choix resté ouvert est abandonné.
@@ -655,12 +699,31 @@ mod saisie {
         redessiner();
     }
 
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_fr_lazarus_app_Fenetre_micro(_: EnvUnowned, _: JClass, permis: jni::sys::jboolean) {
+        if let Some(tx) = MICRO.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = tx.send(permis);
+        }
+    }
+
     fn fichier(env: &mut jni::Env, chemin: &JString, erreur: &JString) -> jni::errors::Result<Choix> {
         Ok(match (texte(env, chemin)?, texte(env, erreur)?) {
             (Some(c), _) => Some(Ok(c.into())),
             (None, Some(e)) => Some(Err(e)),
             _ => None,
         })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_fr_lazarus_app_Fenetre_demande(mut env: EnvUnowned, _: JClass, t: JString) {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            if let Some(t) = texte(env, &t)? {
+                lazarus_ui::fichiers::recevoir_demande(t);
+                redessiner();
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
     }
 
     #[unsafe(no_mangle)]

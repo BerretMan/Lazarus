@@ -11,13 +11,14 @@ use contenu::{Contenu, Effet, contenu, effet};
 use envoi::{Envoi, Quoi};
 use lazarus_core::connecteur::{Commande, Emetteur, EtatConnexion, Evenement};
 use lazarus_core::dossiers::{ecrire_prive, fichier_prive};
+use lazarus_core::invitation::numero;
 use lazarus_core::modele::{Conversation, Etat, IdConv, Message, Reseau};
 use lazarus_core::pilote::{Fin, Ordres, Session, demander};
 use registre::{Acteur, Fiche, Geste, Partage, Registre};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use whatsapp_rust::pair_code::PairCodeOptions;
@@ -31,6 +32,11 @@ use whatsapp_rust::{Client, Jid};
 
 const MAX_HISTORIQUE: usize = 60;
 const DELAI: Duration = Duration::from_secs(30);
+/// Au-delà, WhatsApp finit par refuser d'en donner d'autres.
+const MAX_CODES: u32 = 5;
+/// Entre le code recopié et la réponse de WhatsApp.
+const GRACE: Duration = Duration::from_secs(60);
+const EXPIRE: &str = "Le code a expiré. Recommencez quand le téléphone est prêt.";
 
 pub struct WhatsApp {
     base: PathBuf,
@@ -78,8 +84,12 @@ impl Session for WhatsApp {
             // Sur le téléphone, impossible de scanner son propre écran : on passe par un code.
             if cfg!(target_os = "android") {
                 let aide = "Celui de votre compte WhatsApp, avec l'indicatif, par exemple +33 6 12 34 56 78.";
-                let Some(n) = demander(&mut ordres, &e, "Numéro de téléphone", aide, false).await else { return Ok(Fin::Deconnecte) };
-                numero = Some(n.chars().filter(char::is_ascii_digit).collect::<String>());
+                let mut titre = "Numéro de téléphone";
+                while numero.is_none() {
+                    let Some(n) = demander(&mut ordres, &e, titre, aide, false).await else { return Ok(Fin::Deconnecte) };
+                    numero = international(&n);
+                    titre = "Numéro incomplet : ajoutez l'indicatif du pays";
+                }
             }
         }
         fichier_prive(&self.base).map_err(|x| x.to_string())?;
@@ -107,7 +117,7 @@ impl Session for WhatsApp {
             noms,
             noms_modifies: false,
             a_lire: HashMap::new(),
-            par_code: numero.is_some(),
+            appairage: numero.map(|numero| Appairage { numero, codes: 0, expire: None }),
             medias,
             demandes: Arc::default(),
             envois,
@@ -116,6 +126,7 @@ impl Session for WhatsApp {
             taches,
         };
         let r = v.boucle(evts, &mut ordres).await;
+        lazarus_core::platform::garder_actif(None);
         v.sauver_noms();
         // Avant l'arrêt du client : un envoi interrompu est marqué en échec, plus aucun fichier n'est écrit.
         v.taches.shutdown().await;
@@ -127,6 +138,18 @@ impl Session for WhatsApp {
     }
 }
 
+struct Appairage {
+    numero: String,
+    codes: u32,
+    expire: Option<Instant>,
+}
+
+/// Le numéro doit être complet : WhatsApp donnerait sinon un code qui ne mène à aucun compte.
+fn international(saisie: &str) -> Option<String> {
+    let s = saisie.trim();
+    numero(s, "").or_else(|| (!s.starts_with(['0', '+'])).then(|| numero(&format!("+{s}"), ""))?)
+}
+
 struct Vie {
     client: Arc<Client>,
     e: Emetteur,
@@ -135,7 +158,8 @@ struct Vie {
     noms_modifies: bool,
     /// Messages reçus dont l'accusé de lecture n'est pas parti : (auteur, identifiant).
     a_lire: HashMap<String, Vec<(Jid, String)>>,
-    par_code: bool,
+    /// Liaison par code en cours.
+    appairage: Option<Appairage>,
     medias: Arc<medias::Medias>,
     demandes: Arc<retrouver::Demandes>,
     envois: mpsc::UnboundedSender<Envoi>,
@@ -324,6 +348,9 @@ impl Vie {
                     self.sauver_noms();
                     self.registre.prendre().ecrire();
                     while self.taches.try_join_next().is_some() {}
+                    if self.appairage.as_ref().and_then(|a| a.expire).is_some_and(|t| Instant::now() > t) {
+                        return Ok(Fin::Arret { raison: EXPIRE.into(), efface: true });
+                    }
                 }
                 c = ordres.recv() => match c {
                     None => return Err("appli fermée".into()),
@@ -368,6 +395,26 @@ impl Vie {
         }
     }
 
+    /// Un code ne survit pas à la connexion qui l'a donné : l'ancien laisserait WhatsApp attendre sans fin.
+    fn autre_code(&mut self) -> Option<Fin> {
+        let a = self.appairage.as_mut().filter(|a| a.codes > 0)?;
+        if a.codes >= MAX_CODES {
+            return Some(Fin::Arret { raison: "La liaison n'aboutit pas. Réessayez dans quelques minutes.".into(), efface: true });
+        }
+        a.expire = None;
+        self.e.etat(EtatConnexion::EnCours);
+        let (client, e) = (self.client.clone(), self.e.clone());
+        let o = PairCodeOptions { phone_number: a.numero.clone(), ..Default::default() };
+        self.taches.spawn(async move {
+            while client.wait_for_socket_ready(DELAI).await.is_err() {
+                e.etat(EtatConnexion::HorsLigne("Pas de connexion".into()));
+            }
+            // Un échec revient par `PairingCodeError`.
+            let _ = client.pair_with_code(o).await;
+        });
+        None
+    }
+
     fn expedier(&self, conv: String, quoi: Quoi) {
         let _ = self.envois.send(Envoi::new(self.e.clone(), conv, quoi));
     }
@@ -391,18 +438,36 @@ impl Vie {
     async fn evenement(&mut self, x: Arc<Event>) -> Option<Fin> {
         let arret = |raison: String, efface| Some(Fin::Arret { raison, efface });
         match &*x {
-            Event::PairingQrCode(q) if !self.par_code => self.e.etat(EtatConnexion::Qr {
+            Event::PairingQrCode(q) if self.appairage.is_none() => self.e.etat(EtatConnexion::Qr {
                 contenu: q.code.clone(),
                 aide: "Sur votre téléphone : WhatsApp, Appareils connectés, Connecter un appareil, puis scannez ce code.".into(),
             }),
-            Event::PairingCode(c) => self.e.etat(EtatConnexion::Code {
-                code: c.code.clone(),
-                aide: "Dans WhatsApp : Appareils connectés, Connecter un appareil, Connecter avec un numéro, puis recopiez ce code.".into(),
-            }),
+            Event::PairingCode(c) => {
+                let mut aide =
+                    "Dans WhatsApp : Appareils connectés, Connecter un appareil, Connecter avec un numéro, puis recopiez ce code. \
+                     Il vaut trois minutes."
+                        .to_string();
+                if let Some(a) = &mut self.appairage {
+                    if a.codes > 0 {
+                        aide.insert_str(0, "Nouveau code, l'ancien ne marche plus. ");
+                    }
+                    a.codes += 1;
+                    a.expire = Some(Instant::now() + c.timeout + GRACE);
+                }
+                lazarus_core::platform::garder_actif(Some(&c.code));
+                self.e.etat(EtatConnexion::Code { code: c.code.clone(), aide });
+            }
+            Event::PairingCodeRefresh(_) => return self.autre_code(),
             Event::PairingCodeError(_) => return arret("WhatsApp n'a pas donné de code. Vérifiez le numéro et recommencez.".into(), true),
-            Event::PairingQrCodesExhausted(_) => return arret("Le code a expiré. Recommencez quand le téléphone est prêt.".into(), true),
-            Event::PairSuccess(_) => self.e.etat(EtatConnexion::EnCours),
+            // Les codes QR s'épuisent avant le code à recopier, qui tient sur la même connexion.
+            Event::PairingQrCodesExhausted(x) if x.disconnected => return arret(EXPIRE.into(), true),
+            Event::PairSuccess(_) => {
+                self.appairage = None;
+                self.e.etat(EtatConnexion::EnCours);
+            }
             Event::Connected(_) => {
+                self.appairage = None;
+                lazarus_core::platform::garder_actif(None);
                 self.noms_modifies = true; // crée le témoin « compte relié »
                 self.sauver_noms();
                 if let Some(j) = self.client.pn() {
@@ -421,6 +486,7 @@ impl Vie {
                 }
             }
             Event::Disconnected(_) if self.fichier.exists() => self.e.etat(EtatConnexion::HorsLigne(String::new())),
+            Event::Disconnected(_) => return self.autre_code(),
             Event::LoggedOut(_) => return arret("WhatsApp a délié cet appareil. Reliez le compte à nouveau.".into(), true),
             Event::TemporaryBan(b) => {
                 let h = b.expire.as_secs().div_ceil(3600);
@@ -527,7 +593,11 @@ impl Vie {
         } else {
             self.a_lire.entry(conv.clone()).or_default().push((s.sender.to_non_ad(), id.clone()));
             let cle = self.cle(&s.sender, s.sender_alt.as_ref()).await;
-            self.noms.get(&cle).cloned().unwrap_or_else(|| m.info.push_name.to_string())
+            let nom = self.noms.get(&cle).cloned().unwrap_or_else(|| m.info.push_name.to_string());
+            if s.is_group {
+                self.e.emettre(Evenement::Membre { conv: conv.clone(), nom: nom.clone(), adresse: cle });
+            }
+            nom
         };
         self.e.emettre(Evenement::Message {
             msg: Message {
@@ -617,6 +687,9 @@ impl Vie {
                 Ok(_) if !moi => self.noms.get(&personne).or(pseudos.get(&brut)).or(pseudos.get(&personne)).cloned().unwrap_or_default(),
                 _ => String::new(),
             };
+            if j.is_group() && !moi {
+                self.e.emettre(Evenement::Membre { conv: conv.clone(), nom: auteur.clone(), adresse: personne });
+            }
             let etat = if moi && lu { Etat::Lu } else { Etat::Envoye };
             let (cle, vise) = (IdConv::new(Reseau::WhatsApp, conv.clone()), id.clone());
             // La base ne change pas le texte d'un message qu'elle connaît : il faut le lui dire.
@@ -654,6 +727,20 @@ impl Vie {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numero_pour_le_code() {
+        for (s, attendu) in [
+            ("+33 6 12 34 56 78", Some("33612345678")),
+            ("+33 06 12 34 56 78", Some("33612345678")),
+            (" 33612345678 ", Some("33612345678")),
+            ("0033612345678", Some("33612345678")),
+            ("06 12 34 56 78", None),
+            ("", None),
+        ] {
+            assert_eq!(international(s).as_deref(), attendu, "{s}");
+        }
+    }
 
     /// Les structures WhatsApp ne se construisent pas champ par champ hors de leur crate.
     pub fn fait<T: Default>(f: impl FnOnce(&mut T)) -> T {

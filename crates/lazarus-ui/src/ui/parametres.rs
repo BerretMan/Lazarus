@@ -1,4 +1,4 @@
-//! Page « Paramètres » : version, mises à jour, crédits.
+//! Page « Paramètres » : apparence, version, mises à jour, crédits.
 use super::appareils;
 use super::theme::{self, Role};
 use crate::maj::{Etat, Maj};
@@ -15,19 +15,44 @@ const AUTEURS: [(&str, &str, &str, &[u8]); 2] = [
     ("Lucas", "Idée, conception et tests", "https://github.com/BerretMan", include_bytes!("../../assets/avatar.rgba")),
     ("Claude", "Assistant IA d'Anthropic : développement", "https://claude.ai", include_bytes!("../../assets/claude.rgba")),
 ];
-const BIBLIOTHEQUES: [(&str, &str); 4] = [
+const BIBLIOTHEQUES: [(&str, &str); 8] = [
     ("libsignal", "https://github.com/signalapp/libsignal"),
     ("whatsapp-rust", "https://github.com/oxidezap/whatsapp-rust"),
     ("grammers", "https://codeberg.org/Lonami/grammers"),
+    ("gmessages-proto", "https://github.com/louisrubet/gmessages-tui"),
+    ("iroh", "https://github.com/n0-computer/iroh"),
+    ("Opus", "https://opus-codec.org"),
+    ("sonora", "https://github.com/dignifiedquire/sonora"),
     ("egui", "https://github.com/emilk/egui"),
 ];
 
+/// Réglages : nom du thème ; `clair`, `sombre`, ou vide pour suivre le système.
+pub const THEME: &str = "theme";
+pub const APPARENCE: &str = "apparence";
+pub const APPARENCES: [(&str, &str); 3] = [("", "Système"), ("clair", "Clair"), ("sombre", "Sombre")];
+
 pub enum Action {
+    Theme(usize),
+    /// Rang dans `APPARENCES`.
+    Apparence(usize),
     Appareils(appareils::Action),
     Verifier,
     Installer,
     Redemarrer,
     Auto(bool),
+    /// Déformer ma voix dans les appels.
+    Deformer(bool),
+}
+
+/// Réglages actuels.
+#[derive(Clone, Copy)]
+pub struct Choix {
+    /// Mises à jour automatiques.
+    pub auto: bool,
+    /// Rang dans `APPARENCES`.
+    pub apparence: usize,
+    /// Déformer ma voix dans les appels.
+    pub deformer: bool,
 }
 
 #[derive(Default)]
@@ -57,20 +82,30 @@ fn gris(ui: &mut egui::Ui, t: impl Into<String>) {
 }
 
 impl Parametres {
-    pub fn afficher(&mut self, ui: &mut egui::Ui, hub: &Hub, m: &Maj, auto: bool, mobile: bool) -> Option<Action> {
+    pub fn afficher(&mut self, ui: &mut egui::Ui, hub: &Hub, m: &Maj, c: Choix, mobile: bool) -> Option<Action> {
         egui::ScrollArea::vertical()
             .id_salt("parametres")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(640.0));
+                let t = theme::card(ui, Margin::same(16), |ui| {
+                    ui.set_width(ui.available_width());
+                    style(ui, c.apparence)
+                });
+                ui.add_space(8.0);
                 let d = theme::card(ui, Margin::same(16), |ui| {
                     ui.set_width(ui.available_width());
                     self.appareils.afficher(ui, hub, mobile).map(Action::Appareils)
                 });
                 ui.add_space(8.0);
+                let v = theme::card(ui, Margin::same(16), |ui| {
+                    ui.set_width(ui.available_width());
+                    appels(ui, c.deformer)
+                });
+                ui.add_space(8.0);
                 let a = theme::card(ui, Margin::same(16), |ui| {
                     ui.set_width(ui.available_width());
-                    mise_a_jour(ui, m, auto)
+                    mise_a_jour(ui, m, c.auto)
                 });
                 ui.add_space(8.0);
                 theme::card(ui, Margin::same(16), |ui| {
@@ -78,7 +113,7 @@ impl Parametres {
                     self.credits(ui);
                 });
                 ui.add_space(12.0);
-                d.inner.or(a.inner)
+                t.inner.or(d.inner).or(v.inner).or(a.inner)
             })
             .inner
     }
@@ -116,6 +151,45 @@ impl Parametres {
         gris(ui, "Logiciel libre sous licence AGPL-3.0, fourni sans garantie. Sans lien avec WhatsApp, Telegram, Instagram ni Signal.");
         ui.hyperlink_to("Code source", DEPOT);
     }
+}
+
+fn style(ui: &mut egui::Ui, apparence: usize) -> Option<Action> {
+    let mut action = None;
+    ui.label(RichText::new("Apparence").font(theme::bold(16.0)));
+    ui.add_space(4.0);
+    let mut a = apparence;
+    theme::segments(ui, &mut a, &APPARENCES.map(|a| a.1), theme::ACCENT());
+    if a != apparence {
+        action = Some(Action::Apparence(a));
+    }
+    ui.add_space(10.0);
+    ui.label(RichText::new("Thème").font(theme::bold(13.0)));
+    // Autant d'échantillons par ligne que possible, tous de la même largeur.
+    let (l, ecart) = (ui.available_width(), 10.0);
+    let n = (((l + ecart) / (104.0 + ecart)) as usize).clamp(2, theme::THEMES.len());
+    let large = ((l - ecart * (n - 1) as f32) / n as f32).floor().min(140.0);
+    egui::Grid::new("themes").spacing(vec2(ecart, 8.0)).min_col_width(0.0).show(ui, |ui| {
+        for i in 0..theme::THEMES.len() {
+            if theme::echantillon(ui, i, vec2(large, 96.0)) {
+                action = Some(Action::Theme(i));
+            }
+            if (i + 1) % n == 0 {
+                ui.end_row();
+            }
+        }
+    });
+    action
+}
+
+fn appels(ui: &mut egui::Ui, deformer: bool) -> Option<Action> {
+    ui.label(RichText::new("Appels").font(theme::bold(16.0)));
+    ui.add_space(6.0);
+    let mut oui = deformer;
+    let detail = "Vos contacts entendent une voix artificielle. Vos mots, votre accent et votre façon de parler restent reconnaissables. \
+                  Se change aussi pendant un appel.";
+    let change = theme::reglage(ui, &mut oui, "Déformer ma voix", Some(detail), theme::ACCENT());
+    gris(ui, "Un appel relie directement les deux appareils : votre contact peut voir votre adresse IP.");
+    change.then_some(Action::Deformer(oui))
 }
 
 fn mise_a_jour(ui: &mut egui::Ui, m: &Maj, auto: bool) -> Option<Action> {

@@ -319,10 +319,17 @@ fn convertir(m: &MsgTg) -> Message {
     }
 }
 
+/// Dans un groupe : à qui appartient le nom affiché.
+fn membre(m: &MsgTg) -> Option<Evenement> {
+    let p = m.sender().filter(|p| p.id() != m.peer_id() && !m.outgoing())?;
+    Some(Evenement::Membre { conv: cle(m.peer_id()), nom: nom(p), adresse: cle(p.id()) })
+}
+
 /// Message d'historique, peut-être déjà connu : tout ce qui a pu lui arriver pendant notre absence.
 fn deja_ecrit(e: &Emetteur, m: &MsgTg) {
     let msg = convertir(m);
     let (conv, id, texte) = (msg.conv.id.clone(), msg.id.clone(), msg.texte.clone());
+    membre(m).into_iter().for_each(|x| e.emettre(x));
     e.emettre(Evenement::Message { msg, nouveau: false });
     if actions::retouche(&m.raw) {
         e.emettre(Evenement::Modifie { conv: conv.clone(), id: id.clone(), texte });
@@ -569,6 +576,7 @@ impl Vie {
                     }
                     self.conversation(p, None);
                 }
+                membre(&m).into_iter().for_each(|x| self.e.emettre(x));
                 self.e.emettre(Evenement::Message { msg: convertir(&m), nouveau: !m.outgoing() });
             }
             // Arrive aussi pour un simple changement de réactions ou d'aperçu : le texte est alors le même, sans effet.

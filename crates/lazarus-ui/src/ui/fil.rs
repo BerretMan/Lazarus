@@ -1,9 +1,11 @@
 //! Fil d'une conversation et saisie.
 use super::galerie::But;
 use super::galerie::Galerie;
+use super::gifs::Gifs;
 use super::{couleur, emoji, icone, liste, theme, tronque};
 use crate::clavier;
 use eframe::egui::{self, Key, Modifiers, RichText};
+use lazarus_core::appel::LIGNE;
 use lazarus_core::base::Contact;
 use lazarus_core::liens::{self, Apercu};
 use lazarus_core::modele::{Conversation, Etat, Genre, IdConv, Media, Message, Notes, Reseau};
@@ -12,6 +14,8 @@ use std::collections::HashMap;
 
 /// Secondes avant qu'un doigt posé ouvre le menu ; `app.rs` fixe la même durée pour qu'egui n'y voie plus un clic.
 pub const APPUI_LONG: f64 = 0.5;
+/// Un doigt posé n'est jamais tout à fait immobile. Au-delà, c'est un défilement.
+const TREMBLEMENT: f32 = 12.0;
 
 #[derive(Default)]
 pub struct Actions {
@@ -26,6 +30,7 @@ pub struct Actions {
     pub annuler: bool,
     pub retour: bool,
     pub details: bool,
+    pub appeler: bool,
     pub accepter: bool,
     pub bloquer: bool,
     pub verifie: Option<bool>,
@@ -51,7 +56,17 @@ pub fn retour(ui: &mut egui::Ui) -> bool {
     rep.clicked()
 }
 
-pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, fiche: bool, mobile: bool, a: &mut Actions, g: &mut Galerie) {
+/// `appel` : ce contact peut être appelé ; faux si un appel est déjà en cours.
+pub struct Entete<'a> {
+    pub c: &'a Conversation,
+    pub contact: Option<&'a Contact>,
+    pub fiche: bool,
+    pub appel: Option<bool>,
+    pub mobile: bool,
+}
+
+pub fn entete(ui: &mut egui::Ui, e: Entete<'_>, a: &mut Actions, g: &mut Galerie) {
+    let Entete { c, contact, fiche, appel, mobile } = e;
     ui.horizontal(|ui| {
         if mobile && retour(ui) {
             a.retour = true;
@@ -62,7 +77,8 @@ pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, fi
         }
         ui.vertical(|ui| {
             ui.spacing_mut().interact_size.y = 0.0;
-            let large = ui.available_width() - if c.groupe { 0.0 } else { 90.0 };
+            let boutons = if appel.is_some() { 90.0 + icone::BOUTON + 8.0 } else { 90.0 };
+            let large = ui.available_width() - if c.groupe { 0.0 } else { boutons };
             tronque(ui.painter(), &c.titre, theme::bold(18.0), theme::TEXT(), large).afficher(ui, false);
             ui.horizontal(|ui| {
                 // Le médaillon de la photo donne déjà le réseau.
@@ -82,6 +98,9 @@ pub fn entete(ui: &mut egui::Ui, c: &Conversation, contact: Option<&Contact>, fi
             let aide = if c.cle.reseau.chiffre() { "Numéro de sécurité, blocage et autres comptes" } else { "Regrouper ses comptes" };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 a.details |= ui.button(if fiche { "Fermer" } else { "Contact" }).on_hover_text(aide).clicked();
+                if let Some(libre) = appel {
+                    a.appeler |= icone::combine(ui, "Appeler", libre, false).clicked();
+                }
             });
         }
     });
@@ -264,6 +283,7 @@ pub struct Saisie<'a> {
     pub modifie: bool,
     pub reseau: Reseau,
     pub mobile: bool,
+    pub gifs: &'a mut Gifs,
 }
 
 /// Zone de saisie : Entrée envoie, Maj+Entrée passe à la ligne (sur téléphone, le bouton envoie).
@@ -307,7 +327,10 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
         if images {
             ui.add_space(cote + 4.0);
         }
-        let l = (ui.available_width() - 104.0 - emoji::cote_bouton(mobile) - 8.0).max(80.0);
+        // Sur téléphone, la place manque : « GIF » occupe celle d'« Envoyer » tant qu'il n'y a rien à envoyer.
+        let vide = piece.is_none() && s.brouillon.trim().is_empty();
+        let a_part = if images && !mobile { cote + 8.0 } else { 0.0 };
+        let l = (ui.available_width() - 104.0 - emoji::cote_bouton(mobile) - 8.0 - a_part).max(80.0);
         let rep = egui::ScrollArea::vertical()
             .id_salt("saisie")
             .max_height(120.0)
@@ -328,6 +351,13 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
             a.envoyer = true;
         }
         emoji::bouton(ui, mobile);
+        if images && mobile && vide {
+            s.gifs.bouton(ui, egui::vec2(88.0, 44.0), true);
+            return rep;
+        }
+        if images && !mobile {
+            s.gifs.bouton(ui, egui::Vec2::splat(cote), false);
+        }
         let b = egui::Button::new(RichText::new(if modifie { "Modifier" } else { "Envoyer" }).color(theme::ON_FILL()))
             .fill(theme::ACCENT())
             .min_size(egui::vec2(88.0, 40.0));
@@ -335,6 +365,9 @@ pub fn saisie(ui: &mut egui::Ui, s: Saisie, a: &mut Actions, g: &mut Galerie) ->
         rep
     });
     emoji::panneau(ui, s.brouillon, mobile);
+    if images {
+        s.gifs.panneau(ui, mobile);
+    }
     r.inner
 }
 
@@ -360,6 +393,8 @@ pub struct Vue<'a> {
     pub notes: &'a HashMap<String, Notes>,
     pub invitations: &'a HashMap<String, Invitation>,
     pub apercus: &'a HashMap<String, Apercu>,
+    /// Nom → (adresse, photo), dans un groupe.
+    pub membres: &'a super::galerie::Membres,
     pub mobile: bool,
 }
 
@@ -402,7 +437,7 @@ pub fn messages(ui: &mut egui::Ui, v: &Vue, l: &[Message], a: &mut Actions, g: &
                 if !m.moi {
                     let r = marge(ui, ROND);
                     if ui.is_rect_visible(r) {
-                        g.auteur(ui, r.left_center() + egui::vec2(ROND / 2.0, 0.0), ROND, c, m);
+                        g.auteur(ui, r.left_center() + egui::vec2(ROND / 2.0, 0.0), ROND, c, m, v.membres);
                     }
                     large -= MARGE;
                 }
@@ -466,7 +501,7 @@ fn bulle(ui: &mut egui::Ui, v: &Vue, m: &Message, large: f32, auteur: bool, a: &
     if v.notes.get(&m.id).is_some_and(|n| n.modifie) {
         pied.push_str("  modifié");
     }
-    if m.moi {
+    if m.moi && !m.id.starts_with(LIGNE) {
         pied = format!("{pied}  {}", etat(m.etat).0);
     }
     // La bulle épouse son contenu : on mesure d'abord, sinon un placement à droite l'étirerait.
@@ -544,7 +579,8 @@ pub fn fermer_menu(ctx: &egui::Context) -> bool {
 
 /// Clic droit ou appui long sur la bulle ; sur PC, aussi un bouton « … » visible au survol et au clavier.
 fn ouvrir_menu(ui: &mut egui::Ui, m: &Message, r: egui::Rect, mobile: bool) {
-    if m.etat == Etat::EnCours {
+    // Une ligne d'appel n'existe que chez moi : l'autre ne verrait ni réaction ni suppression.
+    if m.etat == Etat::EnCours || m.id.starts_with(LIGNE) {
         return;
     }
     let mut ou = None;
@@ -552,8 +588,10 @@ fn ouvrir_menu(ui: &mut egui::Ui, m: &Message, r: egui::Rect, mobile: bool) {
     if ui.rect_contains_pointer(r) {
         ui.input(|i| {
             let p = &i.pointer;
-            let long = p.press_start_time().is_some_and(|t| i.time - t >= APPUI_LONG) && !p.is_decidedly_dragging();
-            if p.secondary_clicked() || (i.any_touches() && p.primary_down() && long && p.press_origin().is_some_and(|o| r.contains(o))) {
+            // Pas `is_decidedly_dragging` : passé cette durée, egui prend tout appui pour un glissement.
+            let immobile = p.press_origin().zip(p.interact_pos()).is_some_and(|(o, x)| r.contains(o) && o.distance(x) <= TREMBLEMENT);
+            let long = p.press_start_time().is_some_and(|t| i.time - t >= APPUI_LONG);
+            if p.secondary_clicked() || (i.any_touches() && p.primary_down() && long && immobile) {
                 ou = p.interact_pos();
             }
         });
@@ -676,7 +714,7 @@ fn menu(ctx: &egui::Context, v: &Vue, l: &[Message], a: &mut Actions) {
                     a.modifier = Some(m.id.clone());
                     fini = true;
                 }
-                if m.moi && reseau.delai_supprimer().is_none_or(|d| age < d || !parti) {
+                if m.moi && (reseau.supprime() || !parti) && reseau.delai_supprimer().is_none_or(|d| age < d || !parti) {
                     k.sur = ligne(ui, if parti { "Supprimer pour tous" } else { "Supprimer" }, theme::NOW());
                 }
             });
@@ -724,5 +762,50 @@ fn reactions(ui: &mut egui::Ui, v: &Vue, m: &Message, l: &[(String, u32, bool)],
     }
     if l.len() > MAX_PASTILLES {
         ui.label(RichText::new(format!("+{}", l.len() - MAX_PASTILLES)).font(theme::regular(12.0)).color(theme::MUTED()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, TouchPhase, pos2, vec2};
+
+    /// Pose un doigt sur un message, le déplace de `bouge`, attend `duree`. Vrai si le menu s'est ouvert avant le lever.
+    fn toucher(bouge: egui::Vec2, duree: f64) -> bool {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.input_options.max_click_duration = APPUI_LONG);
+        let m = Message {
+            conv: IdConv::new(lazarus_core::modele::Reseau::Instagram, "c"),
+            id: "m".into(),
+            auteur: String::new(),
+            moi: false,
+            texte: "Salut".into(),
+            date: 0,
+            etat: Etat::Envoye,
+            media: None,
+        };
+        let (depart, id) = (pos2(100.0, 100.0), egui::TouchId(1));
+        let doigt = |phase, pos| Event::Touch { device_id: egui::TouchDeviceId(1), id, phase, pos, force: None };
+        let appui = Event::PointerButton { pos: depart, button: PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        let passe = |time: f64, events: Vec<Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 800.0)));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |ui| {
+                ouvrir_menu(ui, &m, egui::Rect::from_min_size(pos2(50.0, 50.0), vec2(200.0, 100.0)), true);
+            });
+        };
+        passe(0.0, vec![]);
+        passe(0.1, vec![doigt(TouchPhase::Start, depart), Event::PointerMoved(depart), appui]);
+        let pos = depart + bouge;
+        passe(0.2, vec![doigt(TouchPhase::Move, pos), Event::PointerMoved(pos)]);
+        passe(0.1 + duree, vec![]);
+        fermer_menu(&ctx)
+    }
+
+    #[test]
+    fn appui_long_ouvre_le_menu() {
+        assert!(toucher(vec2(0.0, 0.0), 0.53), "doigt immobile");
+        assert!(toucher(vec2(5.0, 7.0), 0.9), "doigt qui tremble");
+        assert!(!toucher(vec2(0.0, 0.0), 0.3), "simple toucher");
+        assert!(!toucher(vec2(0.0, 40.0), 0.9), "défilement");
     }
 }

@@ -1,5 +1,6 @@
 //! Cycle de vie commun : attente, connexion, reprise après coupure, déconnexion.
-use crate::connecteur::{Commande, Connecteur, Demande, Emetteur, EtatConnexion, Evenement};
+use crate::appel::Nouvelle;
+use crate::connecteur::{Commande, Commandeur, Connecteur, Demande, Emetteur, EtatConnexion, Evenement};
 use crate::modele::{Etat, Reseau};
 use crate::supervision::{contenir, delai};
 use std::future::Future;
@@ -51,6 +52,11 @@ impl Connecteur for Pilote {
 
     fn commander(&self, c: Commande) {
         let _ = self.tx.send(c);
+    }
+
+    fn commandeur(&self) -> Option<Commandeur> {
+        let tx = self.tx.clone();
+        Some(Box::new(move |c| drop(tx.send(c))))
     }
 }
 
@@ -119,6 +125,10 @@ async fn piloter<S: Session>(s: Arc<S>, rx: Arc<Mutex<mpsc::UnboundedReceiver<Co
                 }
                 Commande::Reagir { conv, id, .. } => {
                     e.emettre(Evenement::Reaction { conv, id, auteur: String::new(), emoji: String::new() });
+                    e.emettre(Evenement::Avis("Hors ligne. Réessayez une fois la connexion revenue.".into()));
+                }
+                Commande::Signaler { signal, .. } if signal.offre.is_some() => {
+                    e.emettre(Evenement::Appel(Nouvelle::NonParti { id: signal.id }));
                     e.emettre(Evenement::Avis("Hors ligne. Réessayez une fois la connexion revenue.".into()));
                 }
                 // Un clic sans effet et sans explication serait pire qu'un refus.

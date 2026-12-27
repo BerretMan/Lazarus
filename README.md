@@ -3,7 +3,8 @@
 Une seule application, sur Linux et Android, pour :
 
 - lire et écrire ses messages **WhatsApp**, **Telegram** et **Instagram** ;
-- échanger des messages **chiffrés de bout en bout** avec d'autres utilisateurs de Lazarus ;
+- lire et écrire ses **SMS et RCS** sur PC, par Google Messages (le téléphone doit rester allumé et connecté) ;
+- échanger des messages et des appels vocaux **chiffrés de bout en bout** avec d'autres utilisateurs de Lazarus ;
 - retrouver les mêmes conversations sur son téléphone et son PC.
 
 > Projet en développement. Voir « Limites » avant de lui confier quoi que ce soit d'important.
@@ -33,6 +34,12 @@ Les messages passent par un petit **relais** (`server/`), qui les garde jusqu'à
 
 Qui exploite le relais peut toutefois rapprocher les adresses IP et les horaires pour deviner qui parle à qui.
 
+## Appels
+
+Le combiné, en haut d'une conversation Lazarus, appelle ce contact. L'invitation voyage dans un message chiffré par libsignal ; la voix passe ensuite directement d'un appareil à l'autre, chiffrée (QUIC et TLS 1.3, par [iroh](https://github.com/n0-computer/iroh)) avec une clé créée pour cet appel et jetée après. Quand les deux réseaux empêchent une liaison directe, un relais public d'iroh transporte la voix sans pouvoir l'écouter. Le débit est constant : la taille des paquets ne trahit pas ce qui se dit.
+
+« Déformer ma voix » (pendant l'appel, avant de répondre ou dans « Paramètres ») remplace la voix par une voix artificielle, avant qu'elle quitte l'appareil. Sa hauteur et sa mélodie ne sont jamais envoyées. Les mots, l'accent, le débit et les bruits de fond peuvent toujours trahir quelqu'un : ce n'est pas un anonymat.
+
 ## Synchroniser ses appareils
 
 Dans « Paramètres », partie « Appareils ». Reliez WhatsApp au même numéro sur les deux appareils, puis touchez « Retrouver mes autres appareils » : l'autre affiche la demande, on y tape le code à six chiffres. La demande passe par votre discussion WhatsApp avec vous-même et s'en efface ensuite. Sans WhatsApp, elle se copie à la main.
@@ -45,6 +52,7 @@ Les appareils se parlent ensuite **directement**, par une connexion chiffrée ([
 | Regroupements de comptes, brouillons | synchronisés |
 | Instagram | se relie tout seul : la session est copiée |
 | WhatsApp, Telegram | à relier une fois, chaque appareil a sa propre session |
+| Google Messages | sur PC seulement, rien n'est échangé |
 | Lazarus | l'appareil qui a le compte garde les clés ; l'autre lit et écrit à travers lui |
 
 ## Limites
@@ -52,7 +60,8 @@ Les appareils se parlent ensuite **directement**, par une connexion chiffrée ([
 - **L'intégration de libsignal dans Lazarus n'a pas été auditée.** Le protocole est celui de Signal, pas l'assurance qui va avec.
 - Les fichiers locaux (messages, clés, sessions) ne sont pas chiffrés : ils sont seulement réservés à votre session (droits 0600, ou bac à sable Android).
 - WhatsApp et Instagram n'autorisent pas les clients non officiels et peuvent suspendre un compte. Commencez avec un compte secondaire.
-- Lazarus n'ajoute aucun chiffrement à WhatsApp, Telegram ou Instagram.
+- Google Messages se relie par le compte Google, dans une fenêtre de navigateur séparée, puis par un emoji à toucher sur le téléphone. Les cookies de ce compte, qui ouvrent bien plus que les SMS, vont dans le trousseau du système (GNOME, KWallet) et jamais dans un fichier. Google exige pour certains comptes une vérification anti-robot : après la connexion, la fenêtre se rouvre quelques secondes pour que son propre code la fasse. Google peut changer ces règles à tout moment, et la liaison cesser de marcher. Sans navigateur compatible ou sans trousseau, Lazarus propose un QR code, que Google semble avoir abandonné.
+- Lazarus n'ajoute aucun chiffrement à WhatsApp, Telegram, Instagram ou Google Messages.
 - Les clés d'un compte Lazarus vivent sur un seul appareil. Le perdre, c'est perdre le compte. Un appareil synchronisé n'envoie et ne reçoit ses messages Lazarus que lorsque celui qui a les clés est ouvert. Deux comptes déjà créés sur deux appareils restent séparés.
 - Retirer un appareil arrête la synchronisation, mais n'efface pas ce qu'il a déjà. S'il est perdu, fermez aussi ses sessions sur chaque réseau.
 - Instagram passe par l'interface non documentée de son site : relève toutes les 45 s environ, et elle peut cesser de marcher sans prévenir. La connexion se fait dans une fenêtre Chrome ou Chromium séparée, sur le site d'Instagram, ou en collant le cookie `sessionid`.
@@ -60,7 +69,8 @@ Les appareils se parlent ensuite **directement**, par une connexion chiffrée ([
 - Les vidéos MP4 (H.264, son AAC) se lisent dans l'application : un clic les télécharge puis les lance, 25 Mo au plus. Les reels publics aussi, y compris depuis un lien reçu sur un autre réseau, sans passer par votre compte.
 - Le premier lien d'un message a son aperçu. Il est chargé d'office pour les grands sites connus ; pour les autres, il faut cliquer sur « Afficher l'aperçu », car aller voir un site lui révèle votre adresse IP.
 - Images, GIF, photos de profil et réactions marchent partout. Sur Android, les GIF et autocollants du clavier se joignent au message. Vers WhatsApp, un GIF part converti en MP4, seule forme qu'il anime. Sur Instagram, le texte joint à une image part dans un second message, et modifier ou supprimer un message n'est pas encore possible.
-- Pas encore de groupes chiffrés, d'appels, ni de réception Android quand l'appli est fermée.
+- Pas encore de groupes chiffrés, ni de réception Android quand l'appli est fermée : un appel n'y sonne que si elle tourne encore.
+- Un appel montre à votre contact votre adresse IP. Il se passe sur l'appareil qui porte le compte Lazarus, pas sur un appareil relié ensuite.
 
 ## Compiler
 
@@ -74,9 +84,11 @@ apps/android/build-apk.sh  # APK debug (SDK, NDK et cargo-ndk requis)
 
 Telegram exige des identifiants gratuits, à créer sur <https://my.telegram.org> : variables `TELEGRAM_API_ID` et `TELEGRAM_API_HASH`, lues au lancement ou à la compilation (voir `.env.example`).
 
+Les GIF viennent de KLIPY (Google a fermé l'accès à Tenor le 30 juin 2026), avec une clé gratuite à créer sur <https://partner.klipy.com> : chacun peut saisir la sienne dans le bouton « GIF », ou elle est fournie à tous par la variable `KLIPY_CLE`. KLIPY reçoit les mots cherchés et l'adresse IP, rien des conversations.
+
 ## Publier
 
-Chaque envoi sur `main` publie une version si les tests passent (`.github/workflows/ci.yml`) : le numéro augmente seul. « [skip ci] » dans le message du commit l'évite. Secrets de l'environnement `release` : `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASS`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`.
+Chaque envoi sur `main` publie une version si les tests passent (`.github/workflows/ci.yml`) : le numéro augmente seul. « [skip ci] » dans le message du commit l'évite. Secrets de l'environnement `release` : `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASS`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, et `KLIPY_CLE` (facultatif).
 
 ## Relais
 

@@ -257,12 +257,12 @@ async fn relier(e: &Endpoint, p: &Partage, t: &TicketAppareil, code: String) -> 
     Ok(r.nom)
 }
 
-/// Adresse courte : le relais et trois adresses locales au plus. Le reste se retrouve par l'annuaire.
+/// Adresse courte : le relais et deux adresses locales au plus. Le reste se retrouve par l'annuaire.
 fn courte(mut a: EndpointAddr) -> EndpointAddr {
     let mut n = 0;
     a.addrs.retain(|t| match t {
         TransportAddr::Ip(s) => match s.ip() {
-            std::net::IpAddr::V4(v) if !v.is_link_local() && !v.is_unspecified() && n < 3 => {
+            std::net::IpAddr::V4(v) if !v.is_link_local() && !v.is_unspecified() && n < 2 => {
                 n += 1;
                 true
             }
@@ -404,7 +404,8 @@ async fn piloter(p: Arc<Partage>, mut rx: mpsc::UnboundedReceiver<Ordre>) {
                     // Le relais rend l'appareil joignable hors du même réseau.
                     let _ = timeout(Duration::from_secs(8), e.online()).await;
                 }
-                let secret = alea::<32>().iter().map(|b| format!("{b:02x}")).collect::<String>();
+                // 128 bits : le ticket tient ainsi dans un QR code facile à scanner.
+                let secret = alea::<16>().iter().map(|b| format!("{b:02x}")).collect::<String>();
                 let code = format!("{:06}", u32::from_be_bytes(alea()) % 1_000_000);
                 let date = maintenant();
                 *verrou(&p.attente) = Some(Attente { secret: secret.clone(), code: code.clone(), essais: 0, fin: date + VALIDITE });

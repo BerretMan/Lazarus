@@ -12,10 +12,13 @@ pub fn dessiner(ui: &mut egui::Ui, texte: &str, taille: f32) {
         return;
     };
     let (n, marge) = (code.width(), 3.0);
-    let c = taille / (n as f32 + 2.0 * marge);
+    // Côté d'un module en pixels entiers : flou, un code dense ne se scanne plus.
+    let d = ui.ctx().pixels_per_point();
+    let c = (taille * d / (n as f32 + 2.0 * marge)).floor().max(1.0) / d;
+    let marge = (taille / c - n as f32) / 2.0;
+    let coin = ((rect.min + egui::vec2(marge * c, marge * c)) * d).round() / d;
     for (i, _) in code.to_colors().iter().enumerate().filter(|(_, c)| **c == Color::Dark) {
-        let min = rect.min + egui::vec2(((i % n) as f32 + marge) * c, ((i / n) as f32 + marge) * c);
-        // +0,5 px : évite les fines lignes blanches entre modules.
-        p.rect_filled(egui::Rect::from_min_size(min, egui::vec2(c + 0.5, c + 0.5)), 0.0, Color32::BLACK);
+        let min = coin + egui::vec2((i % n) as f32 * c, (i / n) as f32 * c);
+        p.rect_filled(egui::Rect::from_min_size(min, egui::vec2(c, c)), 0.0, Color32::BLACK);
     }
 }

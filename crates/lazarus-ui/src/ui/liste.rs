@@ -6,8 +6,37 @@ use eframe::egui::{self, Align2, Sense, Stroke, pos2, vec2};
 use lazarus_core::modele::{Conversation, IdConv, Reseau};
 use lazarus_core::personnes::Personne;
 
+/// Réglage : sorte de conversations montrée.
+pub const SORTE: &str = "sorte";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Sorte {
+    #[default]
+    Toutes,
+    Privees,
+    Groupes,
+}
+
+impl Sorte {
+    const TOUTES: [Self; 3] = [Self::Toutes, Self::Privees, Self::Groupes];
+
+    /// Valeur du réglage.
+    pub fn cle(self) -> &'static str {
+        ["", "privees", "groupes"][self as usize]
+    }
+
+    pub fn depuis_cle(c: &str) -> Self {
+        Self::TOUTES.into_iter().find(|s| s.cle() == c).unwrap_or_default()
+    }
+
+    fn garde(self, groupe: bool) -> bool {
+        self == Self::Toutes || (self == Self::Groupes) == groupe
+    }
+}
+
 #[derive(Default)]
 pub struct Filtre {
+    pub sorte: Sorte,
     pub texte: String,
     pub reseau: Option<Reseau>,
 }
@@ -15,7 +44,8 @@ pub struct Filtre {
 impl Filtre {
     pub fn garde(&self, c: &Conversation) -> bool {
         let t = self.texte.trim().to_lowercase();
-        self.reseau.is_none_or(|r| r == c.cle.reseau)
+        self.sorte.garde(c.groupe)
+            && self.reseau.is_none_or(|r| r == c.cle.reseau)
             && (t.is_empty() || c.titre.to_lowercase().contains(&t) || c.apercu.to_lowercase().contains(&t))
     }
 }
@@ -58,10 +88,26 @@ pub fn afficher(
             .margin(vec2(10.0, 8.0)),
     );
     crate::clavier::suivre(&rep, &f.texte, crate::clavier::Genre::Ligne);
+    let sorte = |p: &Personne| if p.comptes[0].groupe { Sorte::Groupes } else { Sorte::Privees };
+    // Sans groupe, ou sans rien d'autre, il n'y a pas de choix à proposer.
+    if [Sorte::Privees, Sorte::Groupes].iter().all(|s| l.iter().any(|p| sorte(p) == *s)) {
+        // Ce que le choix masque reste annoncé : le nombre de conversations non lues suit le nom.
+        let nom = |s: Sorte, n: &str| {
+            let k = l.iter().filter(|p| f.sorte != Sorte::Toutes && f.sorte != s && sorte(p) == s && p.non_lus() > 0).count();
+            if k > 0 { format!("{n} ({})", k.min(99)) } else { n.to_string() }
+        };
+        let noms = ["Toutes".to_string(), nom(Sorte::Privees, "Privées"), nom(Sorte::Groupes, "Groupes")];
+        let mut i = f.sorte as usize;
+        ui.add_space(2.0);
+        theme::segments(ui, &mut i, &noms.each_ref().map(String::as_str), theme::ACCENT());
+        f.sorte = Sorte::TOUTES[i];
+    } else {
+        f.sorte = Sorte::Toutes;
+    }
     if reseaux.len() > 1 {
         // À la ligne plutôt qu'en défilement : aucun réseau ne reste caché.
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(f.reseau.is_none(), "Tout").clicked() {
+            if ui.selectable_label(f.reseau.is_none(), "Tous").clicked() {
                 f.reseau = None;
             }
             for r in reseaux {
@@ -154,4 +200,30 @@ fn ligne(ui: &mut egui::Ui, qui: &Personne, h: f32, active: bool, g: &mut Galeri
     }
     tronque(&p, apercu, theme::regular(13.5), ton, fin - x).peindre(&p, pos2(x, r.top() + 37.0));
     rep.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sortes() {
+        let c = |groupe| Conversation {
+            cle: IdConv::new(Reseau::Telegram, "1"),
+            titre: "Léa".into(),
+            groupe,
+            non_lus: 0,
+            dernier: 0,
+            apercu: String::new(),
+            avatar: None,
+        };
+        for (s, prive, groupe) in [(Sorte::Toutes, true, true), (Sorte::Privees, true, false), (Sorte::Groupes, false, true)] {
+            let f = Filtre { sorte: s, ..Default::default() };
+            assert_eq!((f.garde(&c(false)), f.garde(&c(true))), (prive, groupe), "{s:?}");
+            assert_eq!(Sorte::depuis_cle(s.cle()), s);
+        }
+        assert_eq!(Sorte::depuis_cle("inconnue"), Sorte::Toutes);
+        let f = Filtre { sorte: Sorte::Groupes, texte: "autre".into(), ..Default::default() };
+        assert!(!f.garde(&c(true)));
+    }
 }
