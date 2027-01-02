@@ -1,68 +1,68 @@
-//! Images, GIF et vidéos sur le disque (0600), à côté de la base. Un nom ne sort jamais de ce module sans contrôle.
-use crate::modele::Reseau;
+//! Images, GIFs and videos on the disk (0600), next to the database. A name never leaves this module without a check.
+use crate::model::Network;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Au-delà, un média n'est pas téléchargé, ni accepté par le relais de Lazarus.
+/// Beyond that, a media isn't downloaded, nor accepted by the Lazarus relay.
 pub const MAX: usize = 25 * 1024 * 1024;
-/// Au-delà, un fichier choisi par l'utilisateur est refusé.
-pub const MAX_ENVOI: usize = 100 * 1024 * 1024;
+/// Beyond that, a file chosen by the user is refused.
+pub const MAX_SENDING: usize = 100 * 1024 * 1024;
 
 pub struct Medias {
-    dossier: PathBuf,
+    folder: PathBuf,
 }
 
 impl Medias {
-    pub fn new(dossier: impl Into<PathBuf>) -> Self {
-        Self { dossier: dossier.into() }
+    pub fn new(folder: impl Into<PathBuf>) -> Self {
+        Self { folder: folder.into() }
     }
 
-    /// Dossier jetable, pour les tests et les bases en mémoire.
-    pub fn provisoire() -> Self {
-        Self::new(std::env::temp_dir().join(format!("lazarus-medias-{}", alea())))
+    /// Disposable folder, for tests and in-memory databases.
+    pub fn temporary() -> Self {
+        Self::new(std::env::temp_dir().join(format!("lazarus-medias-{}", random_name())))
     }
 
-    /// Enregistre des octets et renvoie leur nom (`instagram/3f…`), à garder en base.
-    pub fn ranger(&self, r: Reseau, octets: &[u8]) -> io::Result<String> {
-        if octets.is_empty() || octets.len() > MAX_ENVOI {
-            return Err(io::Error::other("média vide ou trop gros"));
+    /// Stores bytes and returns their name (`instagram/3f…`), to keep in the database.
+    pub fn put_away(&self, r: Network, bytes: &[u8]) -> io::Result<String> {
+        if bytes.is_empty() || bytes.len() > MAX_SENDING {
+            return Err(io::Error::other("media empty or too big"));
         }
-        let nom = format!("{}/{}", r.cle(), alea());
-        let p = self.dossier.join(&nom);
-        std::fs::create_dir_all(p.parent().unwrap_or(&self.dossier))?;
-        crate::dossiers::ecrire_prive(&p, octets)?;
-        Ok(nom)
+        let name = format!("{}/{}", r.key(), random_name());
+        let p = self.folder.join(&name);
+        std::fs::create_dir_all(p.parent().unwrap_or(&self.folder))?;
+        crate::folders::write_private(&p, bytes)?;
+        Ok(name)
     }
 
-    /// `None` si le nom n'est pas de ceux que `ranger` fabrique.
-    pub fn chemin(&self, nom: &str) -> Option<PathBuf> {
-        let (r, f) = nom.split_once('/')?;
-        let sur = Reseau::depuis_cle(r).is_some() && f.len() == 32 && f.bytes().all(|b| b.is_ascii_hexdigit());
-        sur.then(|| self.dossier.join(r).join(f))
+    /// `None` if the name isn't one of those `put_away` makes.
+    pub fn path(&self, name: &str) -> Option<PathBuf> {
+        let (r, f) = name.split_once('/')?;
+        let safe = Network::from_key(r).is_some() && f.len() == 32 && f.bytes().all(|b| b.is_ascii_hexdigit());
+        safe.then(|| self.folder.join(r).join(f))
     }
 
-    pub fn lire(&self, nom: &str) -> io::Result<Vec<u8>> {
-        std::fs::read(self.chemin(nom).ok_or_else(|| io::Error::other("nom de média invalide"))?)
+    pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        std::fs::read(self.path(name).ok_or_else(|| io::Error::other("invalid media name"))?)
     }
 
-    pub fn supprimer(&self, nom: &str) {
-        if let Some(p) = self.chemin(nom) {
+    pub fn delete(&self, name: &str) {
+        if let Some(p) = self.path(name) {
             let _ = std::fs::remove_file(p);
         }
     }
 
-    /// Efface tous les médias d'un réseau (déconnexion).
-    pub fn oublier(&self, r: Reseau) {
-        let _ = std::fs::remove_dir_all(self.dossier.join(r.cle()));
+    /// Erases all the media of a network (disconnection).
+    pub fn forget(&self, r: Network) {
+        let _ = std::fs::remove_dir_all(self.folder.join(r.key()));
     }
 
-    pub fn dossier(&self) -> &Path {
-        &self.dossier
+    pub fn folder(&self) -> &Path {
+        &self.folder
     }
 }
 
-fn alea() -> String {
+fn random_name() -> String {
     let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("générateur aléatoire du système");
+    getrandom::fill(&mut b).expect("system random generator");
     b.iter().map(|o| format!("{o:02x}")).collect()
 }

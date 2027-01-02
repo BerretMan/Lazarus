@@ -1,3 +1,3 @@
-# Style du projet : lignes longues (~140 colonnes), gestion compacte des petites expressions.
+# Style of the project: long lines (~140 columns), small expressions kept compact.
 max_width = 140
 use_small_heuristics = "Max"

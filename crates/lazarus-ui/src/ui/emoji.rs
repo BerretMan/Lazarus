@@ -1,12 +1,12 @@
-//! Emojis en couleur dans le texte. egui ne connaît que des glyphes d'une couleur et découpe mal les suites
-//! (drapeaux, teintes, familles) : une police vide réserve la place de chaque emoji, l'image est peinte par-dessus.
-//! Le texte garde ses vrais caractères : sélection, copie et retour à la ligne restent ceux d'egui.
-mod dessin;
-mod selecteur;
+//! Colour emojis in text. egui only knows glyphs of one colour and cuts sequences badly (flags, tones, families): an
+//! empty font reserves the place of each emoji, the image is painted over it. The text keeps its real characters:
+//! selection, copy and line wrapping stay egui's.
+mod drawing;
+mod selector;
 
-pub use selecteur::{a_garder, bouton, charger, choisir, cote_bouton, fermer, ouvert, panneau};
+pub use selector::{button, button_side, close, is_open, load, panel_fill, pick, to_keep};
 
-use crate::clavier;
+use crate::keyboard;
 use eframe::egui::text::{CCursor, CCursorRange, CharIndex, LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{self, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Galley, Key, Painter, Pos2, Rect, vec2};
@@ -17,111 +17,117 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const PLACE: &str = "emoji-place";
-const SUITE: &str = "emoji-suite";
-/// Côté d'un emoji, pour un texte de corps 1 ; centré sur le milieu des capitales.
-const COTE: f32 = 1.25;
-const MILIEU: f32 = 0.35;
-/// Corps d'un message fait seulement d'emojis : 40 points de côté.
-const GRAND: f32 = 40.0 / COTE;
-/// Au-delà, on libère les images les moins récentes (1 image de 60 px = 14 Ko).
+const REST_PART: &str = "emoji-rest";
+/// Side of an emoji, for a text of size 1; centred on the middle of the capitals.
+const SIDE: f32 = 1.25;
+const MIDDLE: f32 = 0.35;
+/// Size of a message made only of emojis: 40 points a side.
+const BIG: f32 = 40.0 / SIDE;
+/// Beyond that, the least recent images are freed (1 image of 60 px = 14 KB).
 const MAX_IMAGES: usize = 700;
-/// Temps de dessin permis par image d'écran ; le reste vient à la suivante, sans à-coup.
+/// Drawing time allowed per screen image; the rest comes at the next one, without a jolt.
 const BUDGET: Duration = Duration::from_millis(8);
-/// Symboles qui restent du texte sans FE0F : ce sont des signes typographiques, pas des emojis envoyés.
-const TYPOGRAPHIE: &str = "©®‼⁉™ℹ↔↕↖↗↘↙↩↪⌨⏏⏭⏮⏯⏱⏲⏸⏹⏺Ⓜ▪▫▶◀◻◼☑♀♂♟♠♣♦♾⚕⚛✔✖✳✴❇➡⤴⤵⬅⬆⬇〰〽㊗㊙";
+/// Symbols that stay text without FE0F: they are typographic signs, not emojis that were sent.
+const TYPOGRAPHY: &str = "©®‼⁉™ℹ↔↕↖↗↘↙↩↪⌨⏏⏭⏮⏯⏱⏲⏸⏹⏺Ⓜ▪▫▶◀◻◼☑♀♂♟♠♣♦♾⚕⚛✔✖✳✴❇➡⤴⤵⬅⬆⬇〰〽㊗㊙";
 
 // ------------------------------------------------------------------ catalogue
 
-struct Fiche {
-    /// Forme complète, avec ses FE0F : celle qu'on insère, pour que les autres applis la montrent aussi en couleur.
-    suite: &'static str,
-    glyphe: u32,
-    categorie: Option<u8>,
-    nom: &'static str,
-    mots: &'static str,
+struct Profile {
+    /// Complete form, with its FE0F: the one we insert, so that other apps show it in colour too.
+    rest_part: &'static str,
+    glyph: u32,
+    category: Option<u8>,
+    name: &'static str,
+    words: &'static str,
 }
 
 struct Catalogue {
-    fiches: Vec<Fiche>,
-    /// Sans FE0F : bien des messages les omettent.
-    par_suite: HashMap<Cow<'static, str>, u16>,
-    premiers: HashSet<char>,
-    longueur_max: usize,
+    profiles: Vec<Profile>,
+    /// Without FE0F: many messages leave them out.
+    per_run: HashMap<Cow<'static, str>, u16>,
+    first_ones: HashSet<char>,
+    max_length: usize,
 }
 
-/// Une ligne par emoji : suite, glyphe, catégorie, nom, mots-clés (voir `assets/emoji/fabriquer.py`).
+/// One line per emoji: sequence, glyph, category, name, keywords (see `assets/emoji/build.py`).
 static CATALOGUE: LazyLock<Catalogue> = LazyLock::new(|| {
-    let mut c = Catalogue { fiches: vec![], par_suite: HashMap::new(), premiers: HashSet::new(), longueur_max: 0 };
+    let mut c = Catalogue { profiles: vec![], per_run: HashMap::new(), first_ones: HashSet::new(), max_length: 0 };
     for l in include_str!("../../assets/emoji/index.tsv").lines() {
         let mut v = l.split('\t');
-        let mut champ = || v.next().unwrap_or_default();
-        let f =
-            Fiche { suite: champ(), glyphe: champ().parse().unwrap_or(0), categorie: champ().parse().ok(), nom: champ(), mots: champ() };
-        let cle = if f.suite.contains('\u{FE0F}') { Cow::Owned(f.suite.replace('\u{FE0F}', "")) } else { Cow::Borrowed(f.suite) };
-        c.premiers.extend(cle.chars().next());
-        c.longueur_max = c.longueur_max.max(cle.chars().count());
-        c.par_suite.insert(cle, c.fiches.len() as u16);
-        c.fiches.push(f);
+        let mut field = || v.next().unwrap_or_default();
+        let f = Profile {
+            rest_part: field(),
+            glyph: field().parse().unwrap_or(0),
+            category: field().parse().ok(),
+            name: field(),
+            words: field(),
+        };
+        let key =
+            if f.rest_part.contains('\u{FE0F}') { Cow::Owned(f.rest_part.replace('\u{FE0F}', "")) } else { Cow::Borrowed(f.rest_part) };
+        c.first_ones.extend(key.chars().next());
+        c.max_length = c.max_length.max(key.chars().count());
+        c.per_run.insert(key, c.profiles.len() as u16);
+        c.profiles.push(f);
     }
     c
 });
 
-/// Emoji repéré dans un texte.
+/// Emoji found in a text.
 #[derive(Clone, Debug, PartialEq)]
-struct Morceau {
-    octets: Range<usize>,
+struct Chunk {
+    bytes: Range<usize>,
     id: u16,
 }
 
-/// Plus longue suite connue au début de `t` : longueur en octets, et l'emoji s'il doit être en couleur.
-fn lire(t: &str) -> (usize, Option<u16>) {
+/// Longest known sequence at the start of `t`: length in bytes, and the emoji if it must be in colour.
+fn read(t: &str) -> (usize, Option<u16>) {
     let Some(c) = t.chars().next() else { return (0, None) };
-    let texte = (c.len_utf8(), None);
-    if !CATALOGUE.premiers.contains(&c) {
-        return texte;
+    let text = (c.len_utf8(), None);
+    if !CATALOGUE.first_ones.contains(&c) {
+        return text;
     }
-    let (mut cle, mut fins, mut variante) = (String::new(), vec![], false);
+    let (mut key, mut ends, mut variant_of) = (String::new(), vec![], false);
     for (i, c) in t.char_indices() {
         if c == '\u{FE0F}' {
-            // Le sélecteur appartient à ce qui précède, et n'est pas dans le catalogue.
-            variante |= fins.len() == 1;
-            if let Some((fin, _)) = fins.last_mut() {
-                *fin = i + c.len_utf8();
+            // The selector belongs to what comes before, and isn't in the catalogue.
+            variant_of |= ends.len() == 1;
+            if let Some((end, _)) = ends.last_mut() {
+                *end = i + c.len_utf8();
             }
             continue;
         }
-        if fins.len() == CATALOGUE.longueur_max {
+        if ends.len() == CATALOGUE.max_length {
             break;
         }
-        cle.push(c);
-        fins.push((i + c.len_utf8(), cle.len()));
+        key.push(c);
+        ends.push((i + c.len_utf8(), key.len()));
     }
-    for (n, (fin, l)) in fins.into_iter().enumerate().rev() {
-        let Some(id) = CATALOGUE.par_suite.get(&cle[..l]) else { continue };
-        // FE0E demande la forme texte ; un signe typographique isolé ne passe en couleur qu'avec FE0F.
-        if t[fin..].starts_with('\u{FE0E}') || (n == 0 && !variante && TYPOGRAPHIE.contains(c)) {
-            return texte;
+    for (n, (end, l)) in ends.into_iter().enumerate().rev() {
+        let Some(id) = CATALOGUE.per_run.get(&key[..l]) else { continue };
+        // FE0E asks for the text form; an isolated typographic sign only turns to colour with FE0F.
+        if t[end..].starts_with('\u{FE0E}') || (n == 0 && !variant_of && TYPOGRAPHY.contains(c)) {
+            return text;
         }
-        return (fin, Some(*id));
+        return (end, Some(*id));
     }
-    texte
+    text
 }
 
-fn decouper(t: &str) -> Vec<Morceau> {
+fn split_up(t: &str) -> Vec<Chunk> {
     let (mut l, mut i) = (vec![], 0);
     while i < t.len() {
-        let (n, id) = lire(&t[i..]);
-        l.extend(id.map(|id| Morceau { octets: i..i + n, id }));
+        let (n, id) = read(&t[i..]);
+        l.extend(id.map(|id| Chunk { bytes: i..i + n, id }));
         i += n;
     }
     l
 }
 
-/// Message fait seulement d'un à trois emojis.
-fn seuls(t: &str) -> bool {
+/// Message made only of one to three emojis.
+fn only_ones(t: &str) -> bool {
     let (mut t, mut n) = (t.trim(), 0);
     while !t.is_empty() {
-        let (l, Some(_)) = lire(t) else { return false };
+        let (l, Some(_)) = read(t) else { return false };
         n += 1;
         if n > 3 {
             return false;
@@ -131,186 +137,186 @@ fn seuls(t: &str) -> bool {
     n > 0
 }
 
-/// Police du corps d'un message : grande s'il n'y a que des emojis.
-pub fn corps(t: &str, normal: FontId) -> FontId {
-    if seuls(t) { FontId::new(GRAND, normal.family) } else { normal }
+/// Font of the body of a message: large if there are only emojis.
+pub fn body(t: &str, normal: FontId) -> FontId {
+    if only_ones(t) { FontId::new(BIG, normal.family) } else { normal }
 }
 
-pub fn polices(f: &mut FontDefinitions) {
-    let vides: [(&str, &'static [u8]); 2] =
-        [(PLACE, include_bytes!("../../assets/emoji/emoji-place.ttf")), (SUITE, include_bytes!("../../assets/emoji/emoji-suite.ttf"))];
-    for (nom, octets) in vides {
-        f.font_data.insert(nom.into(), Arc::new(FontData::from_static(octets)));
-        // La police du texte en repli : elle fournit le « … » d'une ligne coupée après un emoji.
-        f.families.insert(FontFamily::Name(nom.into()), vec![nom.into(), "sg-regular".into()]);
+pub fn fonts(f: &mut FontDefinitions) {
+    let empty_ones: [(&str, &'static [u8]); 2] =
+        [(PLACE, include_bytes!("../../assets/emoji/emoji-place.ttf")), (REST_PART, include_bytes!("../../assets/emoji/emoji-rest.ttf"))];
+    for (name, bytes) in empty_ones {
+        f.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        // The text font as a fallback: it provides the “…” of a line cut after an emoji.
+        f.families.insert(FontFamily::Name(name.into()), vec![name.into(), "sg-regular".into()]);
     }
 }
 
-// ------------------------------------------------------------------ mise en page
+// ------------------------------------------------------------------ layout
 
-/// Texte mis en page, avec la place de ses emojis.
+/// Text laid out, with the place of its emojis.
 #[derive(Clone)]
-pub struct Texte {
+pub struct Text {
     pub galley: Arc<Galley>,
     points: Arc<[(Pos2, u16)]>,
-    cote: f32,
+    side: f32,
 }
 
-struct Entree {
-    vu: u64,
+struct Entry {
+    seen: u64,
     job: LayoutJob,
-    /// Emojis en rangs de caractères : ceux qu'emploie egui.
+    /// Emojis in character ranks: those egui uses.
     emojis: Vec<(Range<usize>, u16)>,
-    /// Galley d'egui dont `texte` est tiré. S'il change (échelle, atlas refait), on recommence.
-    source: Option<(Arc<Galley>, Texte)>,
+    /// egui galley from which `text` is drawn. If it changes (scale, atlas rebuilt), we start again.
+    source: Option<(Arc<Galley>, Text)>,
 }
 
 #[derive(Default)]
 struct Cache {
-    passe: u64,
-    depense: Duration,
-    textes: HashMap<u64, Entree>,
+    passes: u64,
+    spent: Duration,
+    texts: HashMap<u64, Entry>,
     images: HashMap<(u16, u16), (egui::TextureHandle, u64)>,
 }
 
 impl Cache {
-    /// À la première demande de chaque passe : oublie les textes qui ne sont plus affichés.
-    fn avancer(&mut self, passe: u64) {
-        if self.passe != passe {
-            let avant = self.passe;
-            self.textes.retain(|_, e| e.vu >= avant);
-            (self.passe, self.depense) = (passe, Duration::ZERO);
+    /// At the first request of each pass: forgets the texts that are no longer shown.
+    fn advance(&mut self, passes: u64) {
+        if self.passes != passes {
+            let before = self.passes;
+            self.texts.retain(|_, e| e.seen >= before);
+            (self.passes, self.spent) = (passes, Duration::ZERO);
         }
     }
 }
 
-/// Rangé dans le contexte egui : les textures meurent avec lui (Android recrée la fenêtre dans le même processus).
+/// Kept in the egui context: the textures die with it (Android creates the window again in the same process).
 fn cache(ctx: &Context) -> Arc<Mutex<Cache>> {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(egui::Id::NULL).clone())
 }
 
-fn composer(t: &str, police: &FontId, couleur: Color32, coupe: TextWrapping) -> (LayoutJob, Vec<(Range<usize>, u16)>) {
-    super::polices::voir(t);
-    let mut job = LayoutJob { wrap: coupe, ..Default::default() };
-    let format = |famille: FontFamily| TextFormat::simple(FontId::new(police.size, famille), couleur);
-    let ecrire = |job: &mut LayoutJob, mut t: &str| {
-        while let Some(r) = super::polices::marquee(t) {
+fn compose(t: &str, font: &FontId, color_of: Color32, cut: TextWrapping) -> (LayoutJob, Vec<(Range<usize>, u16)>) {
+    super::fonts::see(t);
+    let mut job = LayoutJob { wrap: cut, ..Default::default() };
+    let format = |family: FontFamily| TextFormat::simple(FontId::new(font.size, family), color_of);
+    let write = |job: &mut LayoutJob, mut t: &str| {
+        while let Some(r) = super::fonts::marquee(t) {
             if r.start > 0 {
-                job.append(&t[..r.start], 0.0, format(police.family.clone()));
+                job.append(&t[..r.start], 0.0, format(font.family.clone()));
             }
-            job.append(&t[r.clone()], 0.0, format(FontFamily::Name(super::polices::MARQUES.into())));
+            job.append(&t[r.clone()], 0.0, format(FontFamily::Name(super::fonts::MARKS.into())));
             t = &t[r.end..];
         }
         if !t.is_empty() {
-            job.append(t, 0.0, format(police.family.clone()));
+            job.append(t, 0.0, format(font.family.clone()));
         }
     };
-    let (mut emojis, mut octet, mut rang) = (vec![], 0, 0);
-    for m in decouper(t) {
-        let avant = &t[octet..m.octets.start];
-        if !avant.is_empty() {
-            ecrire(&mut job, avant);
+    let (mut emojis, mut byte, mut rank) = (vec![], 0, 0);
+    for m in split_up(t) {
+        let before = &t[byte..m.bytes.start];
+        if !before.is_empty() {
+            write(&mut job, before);
         }
-        // Le premier caractère prend toute la place, les suivants aucune.
-        let suite = &t[m.octets.clone()];
-        let (a, b) = suite.split_at(suite.chars().next().map_or(0, char::len_utf8));
+        // The first character takes all the room, the next ones none.
+        let rest_part = &t[m.bytes.clone()];
+        let (a, b) = rest_part.split_at(rest_part.chars().next().map_or(0, char::len_utf8));
         job.append(a, 0.0, format(FontFamily::Name(PLACE.into())));
         if !b.is_empty() {
-            job.append(b, 0.0, format(FontFamily::Name(SUITE.into())));
+            job.append(b, 0.0, format(FontFamily::Name(REST_PART.into())));
         }
-        rang += avant.chars().count();
-        let n = suite.chars().count();
-        emojis.push((rang..rang + n, m.id));
-        rang += n;
-        octet = m.octets.end;
+        rank += before.chars().count();
+        let n = rest_part.chars().count();
+        emojis.push((rank..rank + n, m.id));
+        rank += n;
+        byte = m.bytes.end;
     }
     if t.is_empty() {
-        job.append("", 0.0, format(police.family.clone()));
+        job.append("", 0.0, format(font.family.clone()));
     }
-    ecrire(&mut job, &t[octet..]);
+    write(&mut job, &t[byte..]);
     (job, emojis)
 }
 
-/// Relève la place de chaque emoji dans la mise en page d'egui.
-fn placer(source: &Arc<Galley>, emojis: &[(Range<usize>, u16)], corps: f32) -> Texte {
-    let mut t = Texte { galley: source.clone(), points: Arc::new([]), cote: corps * COTE };
+/// Notes the place of each emoji in egui's layout.
+fn put_at(source: &Arc<Galley>, emojis: &[(Range<usize>, u16)], body: f32) -> Text {
+    let mut t = Text { galley: source.clone(), points: Arc::new([]), side: body * SIDE };
     if emojis.is_empty() {
         return t;
     }
     let (g, mut points) = (Arc::make_mut(&mut t.galley), vec![]);
-    let (mut rang, mut reste) = (0, emojis.iter().peekable());
-    for rangee in &mut g.rows {
-        let origine = rangee.pos;
-        let mut milieu = None;
-        for glyphe in &mut Arc::make_mut(&mut rangee.row).glyphs {
-            while reste.next_if(|(r, _)| r.end <= rang).is_some() {
-                milieu = None;
+    let (mut rank, mut remainder) = (0, emojis.iter().peekable());
+    for row_line in &mut g.rows {
+        let origin = row_line.pos;
+        let mut middle = None;
+        for glyph in &mut Arc::make_mut(&mut row_line.row).glyphs {
+            while remainder.next_if(|(r, _)| r.end <= rank).is_some() {
+                middle = None;
             }
-            // Un « … » peut avoir pris la place d'un emoji coupé en fin de ligne.
-            if let Some((r, id)) = reste.peek().filter(|(r, _)| r.contains(&rang) && glyphe.chr != '…') {
-                if r.start == rang {
-                    let x = glyphe.pos.x + glyphe.advance_width / 2.0;
-                    milieu = Some(x);
-                    points.push((origine + vec2(x, glyphe.pos.y - MILIEU * corps), *id));
-                } else if let Some(x) = milieu {
-                    // Suite ramenée au milieu : un clic tombe avant ou après l'emoji, jamais dedans.
-                    glyphe.pos.x = x;
+            // A “…” may have taken the place of an emoji cut at the end of a line.
+            if let Some((r, id)) = remainder.peek().filter(|(r, _)| r.contains(&rank) && glyph.chr != '…') {
+                if r.start == rank {
+                    let x = glyph.pos.x + glyph.advance_width / 2.0;
+                    middle = Some(x);
+                    points.push((origin + vec2(x, glyph.pos.y - MIDDLE * body), *id));
+                } else if let Some(x) = middle {
+                    // Sequence brought back to the middle: a click falls before or after the emoji, never inside.
+                    glyph.pos.x = x;
                 }
             }
-            rang += 1;
+            rank += 1;
         }
-        rang += rangee.ends_with_newline as usize;
+        rank += row_line.ends_with_newline as usize;
     }
     t.points = points.into();
     t
 }
 
-fn mettre_en_page(ctx: &Context, t: &str, police: FontId, couleur: Color32, coupe: TextWrapping, saisie: bool) -> Texte {
+fn lay_out(ctx: &Context, t: &str, font: FontId, color_of: Color32, cut: TextWrapping, typed_input: bool) -> Text {
     let cache = cache(ctx);
-    let cle = egui::util::hash((t, &police, couleur, &coupe, saisie));
-    let passe = ctx.cumulative_pass_nr();
+    let key = egui::util::hash((t, &font, color_of, &cut, typed_input));
+    let passes = ctx.cumulative_pass_nr();
     let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    c.avancer(passe);
-    let e = c.textes.entry(cle).or_insert_with(|| {
-        let (mut job, emojis) = composer(t, &police, couleur, coupe);
-        job.keep_trailing_whitespace = saisie;
-        Entree { vu: passe, job, emojis, source: None }
+    c.advance(passes);
+    let e = c.texts.entry(key).or_insert_with(|| {
+        let (mut job, emojis) = compose(t, &font, color_of, cut);
+        job.keep_trailing_whitespace = typed_input;
+        Entry { seen: passes, job, emojis, source: None }
     });
-    e.vu = passe;
-    // egui garde lui aussi sa mise en page d'une image à l'autre : même pointeur, rien à refaire.
+    e.seen = passes;
+    // egui also keeps its layout from one image to the next: same pointer, nothing to redo.
     let galley = ctx.fonts_mut(|f| f.layout_job(e.job.clone()));
     match &e.source {
         Some((s, t)) if Arc::ptr_eq(s, &galley) => t.clone(),
         _ => {
-            let t = placer(&galley, &e.emojis, police.size);
+            let t = put_at(&galley, &e.emojis, font.size);
             e.source = Some((galley, t.clone()));
             t
         }
     }
 }
 
-pub fn texte(ctx: &Context, t: &str, police: FontId, couleur: Color32, coupe: TextWrapping) -> Texte {
-    mettre_en_page(ctx, t, police, couleur, coupe, false)
+pub fn text(ctx: &Context, t: &str, font: FontId, color_of: Color32, cut: TextWrapping) -> Text {
+    lay_out(ctx, t, font, color_of, cut, false)
 }
 
-impl Texte {
-    pub fn peindre(&self, p: &Painter, pos: Pos2) {
+impl Text {
+    pub fn paint(&self, p: &Painter, pos: Pos2) {
         p.galley(pos, self.galley.clone(), Color32::PLACEHOLDER);
         self.images(p, pos);
     }
 
     fn images(&self, p: &Painter, pos: Pos2) {
         for (c, id) in self.points.iter() {
-            image(p, *id, pos + c.to_vec2(), self.cote);
+            image(p, *id, pos + c.to_vec2(), self.side);
         }
     }
 
-    /// Étiquette ; `selectionnable` permet de copier le texte, avec ses vrais emojis.
-    pub fn afficher(&self, ui: &mut egui::Ui, selectionnable: bool) -> egui::Response {
-        let (pos, galley, rep) = egui::Label::new(self.galley.clone()).selectable(selectionnable).layout_in_ui(ui);
+    /// Label; `selectable` allows copying the text, with its real emojis.
+    pub fn display(&self, ui: &mut egui::Ui, selectable: bool) -> egui::Response {
+        let (pos, galley, rep) = egui::Label::new(self.galley.clone()).selectable(selectable).layout_in_ui(ui);
         rep.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text()));
         if ui.is_rect_visible(rep.rect) {
-            if selectionnable {
+            if selectable {
                 LabelSelectionState::label_text_selection(ui, &rep, pos, galley, Color32::PLACEHOLDER, egui::Stroke::NONE);
             } else {
                 ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
@@ -321,38 +327,38 @@ impl Texte {
     }
 }
 
-/// Peint un emoji centré en `c`. Une texture par emoji et par taille : pixel pour pixel, donc nette à toute échelle.
-fn image(p: &Painter, id: u16, c: Pos2, cote: f32) {
-    if !p.clip_rect().intersects(Rect::from_center_size(c, vec2(cote, cote))) {
+/// Paints an emoji centred on `c`. One texture per emoji and per size: pixel for pixel, hence sharp at any scale.
+fn image(p: &Painter, id: u16, c: Pos2, side: f32) {
+    if !p.clip_rect().intersects(Rect::from_center_size(c, vec2(side, side))) {
         return;
     }
     let ctx = p.ctx();
     let ppp = ctx.pixels_per_point();
-    let px = (cote * ppp).round().clamp(1.0, 512.0);
-    let (cache, passe) = (cache(ctx), ctx.cumulative_pass_nr());
+    let px = (side * ppp).round().clamp(1.0, 512.0);
+    let (cache, passes) = (cache(ctx), ctx.cumulative_pass_nr());
     let mut k = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    k.avancer(passe);
-    let cle = (id, px as u16);
-    if !k.images.contains_key(&cle) {
-        if k.depense > BUDGET {
+    k.advance(passes);
+    let key = (id, px as u16);
+    if !k.images.contains_key(&key) {
+        if k.spent > BUDGET {
             ctx.request_repaint();
             return;
         }
-        let debut = Instant::now();
-        let Some(i) = CATALOGUE.fiches.get(id as usize).and_then(|f| dessin::rendre(f.glyphe, px as u32)) else { return };
+        let beginning = Instant::now();
+        let Some(i) = CATALOGUE.profiles.get(id as usize).and_then(|f| drawing::give_back(f.glyph, px as u32)) else { return };
         if k.images.len() >= MAX_IMAGES {
-            let mut ages: Vec<u64> = k.images.values().map(|(_, vu)| *vu).collect();
+            let mut ages: Vec<u64> = k.images.values().map(|(_, seen)| *seen).collect();
             ages.sort_unstable();
-            let limite = ages[ages.len() / 2];
-            // Jamais celles de l'image en cours, même si elles sont très nombreuses.
-            k.images.retain(|_, (_, vu)| *vu > limite || *vu + 1 >= passe);
+            let limit = ages[ages.len() / 2];
+            // Never those of the current image, even if there are a great many.
+            k.images.retain(|_, (_, seen)| *seen > limit || *seen + 1 >= passes);
         }
         let t = ctx.load_texture("emoji", i, egui::TextureOptions::LINEAR);
-        k.images.insert(cle, (t, passe));
-        k.depense += debut.elapsed();
+        k.images.insert(key, (t, passes));
+        k.spent += beginning.elapsed();
     }
-    let Some((t, vu)) = k.images.get_mut(&cle) else { return };
-    *vu = passe;
+    let Some((t, seen)) = k.images.get_mut(&key) else { return };
+    *seen = passes;
     let t = t.id();
     drop(k);
     let coin = ((c - vec2(px, px) / ppp / 2.0) * ppp).round() / ppp;
@@ -360,81 +366,81 @@ fn image(p: &Painter, id: u16, c: Pos2, cote: f32) {
     p.image(t, r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
 }
 
-// ------------------------------------------------------------------ saisie
+// ------------------------------------------------------------------ input
 
-/// Champ de saisie du message : le sélecteur y insère, d'où un identifiant fixe.
-/// Rend le clavier au message.
-pub fn viser(ctx: &Context) {
-    ctx.memory_mut(|m| m.request_focus(id_champ()));
+/// Input field of the message: the picker inserts into it, hence a fixed identifier. Gives the keyboard back to the
+/// message.
+pub fn aim(ctx: &Context) {
+    ctx.memory_mut(|m| m.request_focus(field_id()));
 }
 
-pub fn quitter_champ(ctx: &Context) {
-    ctx.memory_mut(|m| m.surrender_focus(id_champ()));
+pub fn leave_field(ctx: &Context) {
+    ctx.memory_mut(|m| m.surrender_focus(field_id()));
 }
 
-/// Le message a le clavier, ou les emojis sont ouverts.
-pub fn occupe(ctx: &Context) -> bool {
-    ouvert(ctx) || ctx.memory(|m| m.has_focus(id_champ()))
+/// The message has the keyboard, or the emojis are open.
+pub fn busy(ctx: &Context) -> bool {
+    is_open(ctx) || ctx.memory(|m| m.has_focus(field_id()))
 }
 
-fn id_champ() -> egui::Id {
-    egui::Id::new("champ-message")
+fn field_id() -> egui::Id {
+    egui::Id::new("message-field")
 }
 
-/// Zone de texte avec emojis en couleur. `regler` ajoute les options propres à l'appelant.
-pub fn champ(ui: &mut egui::Ui, t: &mut String, regler: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>) -> egui::Response {
-    let police = egui::TextStyle::Body.resolve(ui.style());
-    let couleur = ui.visuals().text_color();
-    if ui.memory(|m| m.has_focus(id_champ())) {
-        enjamber(ui, t);
+/// Text area with colour emojis. `set_setting` adds the caller's own options.
+pub fn field(ui: &mut egui::Ui, t: &mut String, set_setting: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>) -> egui::Response {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color_of = ui.visuals().text_color();
+    if ui.memory(|m| m.has_focus(field_id())) {
+        step_over(ui, t);
     }
-    let mut vu = None;
-    let mut dispo = |ui: &egui::Ui, t: &dyn egui::TextBuffer, l: f32| {
-        let coupe = TextWrapping { max_width: l, ..Default::default() };
-        let x = mettre_en_page(ui.ctx(), t.as_str(), police.clone(), couleur, coupe, true);
-        vu = Some(x.clone());
+    let mut seen = None;
+    let mut available = |ui: &egui::Ui, t: &dyn egui::TextBuffer, l: f32| {
+        let cut = TextWrapping { max_width: l, ..Default::default() };
+        let x = lay_out(ui.ctx(), t.as_str(), font.clone(), color_of, cut, true);
+        seen = Some(x.clone());
         x.galley
     };
-    let mut s = regler(egui::TextEdit::multiline(t)).id(id_champ()).layouter(&mut dispo).show(ui);
-    if let Some(x) = vu {
+    let mut s = set_setting(egui::TextEdit::multiline(t)).id(field_id()).layouter(&mut available).show(ui);
+    if let Some(x) = seen {
         x.images(&ui.painter().with_clip_rect(s.text_clip_rect.intersect(ui.clip_rect())), s.galley_pos);
     }
-    // Filet : un déplacement par ligne ou une annulation peut encore poser le curseur au milieu d'une suite.
+    // Safety net: a move by line or an undo may still put the cursor in the middle of a sequence.
     if let Some(mut r) = s.state.cursor.char_range() {
-        let avant = r;
+        let before = r;
         for c in [&mut r.primary, &mut r.secondary] {
-            if let Some(m) = rangs(t).into_iter().find(|m| m.start < c.index.0 && c.index.0 < m.end) {
+            if let Some(m) = ranks(t).into_iter().find(|m| m.start < c.index.0 && c.index.0 < m.end) {
                 *c = CCursor::new(m.end);
             }
         }
-        if r != avant {
+        if r != before {
             s.state.cursor.set_char_range(Some(r));
-            s.state.store(ui.ctx(), id_champ());
+            s.state.store(ui.ctx(), field_id());
         }
     }
-    clavier::suivre(&s.response.response, t, clavier::Genre::Message);
+    keyboard::follow_up(&s.response.response, t, keyboard::Purpose::Message);
     s.response.response
 }
 
-/// Emojis de `t`, en rangs de caractères.
-fn rangs(t: &str) -> Vec<Range<usize>> {
-    let (mut octet, mut rang) = (0, 0);
-    let l = decouper(t);
+/// Emojis of `t`, in character ranks.
+fn ranks(t: &str) -> Vec<Range<usize>> {
+    let (mut byte, mut rank) = (0, 0);
+    let l = split_up(t);
     l.into_iter()
         .map(|m| {
-            rang += t[octet..m.octets.start].chars().count();
-            let n = t[m.octets.clone()].chars().count();
-            octet = m.octets.end;
-            rang += n;
-            rang - n..rang
+            rank += t[byte..m.bytes.start].chars().count();
+            let n = t[m.bytes.clone()].chars().count();
+            byte = m.bytes.end;
+            rank += n;
+            rank - n..rank
         })
         .collect()
 }
 
-/// egui avance et efface caractère par caractère : un drapeau demanderait deux appuis et passerait par un état cassé.
-/// Avant qu'il ne traite la touche, on place le curseur pour qu'un seul appui franchisse ou efface l'emoji entier.
-fn enjamber(ui: &egui::Ui, t: &str) {
-    let touche = ui.input(|i| {
+/// egui moves and erases character by character: a flag would take two presses and go through a broken state. Before it
+/// handles the key, we place the cursor so that a single press crosses or erases the whole emoji.
+fn step_over(ui: &egui::Ui, t: &str) {
+    let key_press = ui.input(|i| {
         i.events.iter().find_map(|e| match e {
             egui::Event::Key { key, pressed: true, modifiers: m, .. } if !m.alt && !m.command && !m.ctrl => {
                 matches!(key, Key::Backspace | Key::Delete | Key::ArrowLeft | Key::ArrowRight).then_some((*key, m.shift))
@@ -442,40 +448,40 @@ fn enjamber(ui: &egui::Ui, t: &str) {
             _ => None,
         })
     });
-    let Some((touche, maj)) = touche else { return };
-    let Some(mut e) = egui::TextEdit::load_state(ui.ctx(), id_champ()) else { return };
+    let Some((key_press, upgrade)) = key_press else { return };
+    let Some(mut e) = egui::TextEdit::load_state(ui.ctx(), field_id()) else { return };
     let Some(mut r) = e.cursor.char_range() else { return };
-    let ici = r.primary.index.0;
-    if !r.is_empty() && !(maj && matches!(touche, Key::ArrowLeft | Key::ArrowRight)) {
-        return; // egui efface ou quitte la sélection : rien à corriger
+    let here = r.primary.index.0;
+    if !r.is_empty() && !(upgrade && matches!(key_press, Key::ArrowLeft | Key::ArrowRight)) {
+        return; // egui erases or leaves the selection: nothing to correct
     }
-    let avant = matches!(touche, Key::Backspace | Key::ArrowLeft);
-    let Some(m) = rangs(t).into_iter().find(|m| if avant { m.end == ici } else { m.start == ici }) else { return };
-    match touche {
+    let before = matches!(key_press, Key::Backspace | Key::ArrowLeft);
+    let Some(m) = ranks(t).into_iter().find(|m| if before { m.end == here } else { m.start == here }) else { return };
+    match key_press {
         Key::Backspace | Key::Delete => r = CCursorRange::two(CCursor::new(m.start), CCursor::new(m.end)),
         _ => {
-            r.primary.index = CharIndex(if avant { m.start + 1 } else { m.end - 1 });
-            if !maj {
+            r.primary.index = CharIndex(if before { m.start + 1 } else { m.end - 1 });
+            if !upgrade {
                 r.secondary = r.primary;
             }
         }
     }
     e.cursor.set_char_range(Some(r));
-    e.store(ui.ctx(), id_champ());
+    e.store(ui.ctx(), field_id());
 }
 
-/// Insère à l'endroit du curseur, ou à la place de la sélection.
-fn inserer(ctx: &Context, t: &mut String, suite: &str) {
-    let mut e = egui::TextEdit::load_state(ctx, id_champ()).unwrap_or_default();
+/// Inserts at the cursor, or in place of the selection.
+fn insert_into(ctx: &Context, t: &mut String, rest_part: &str) {
+    let mut e = egui::TextEdit::load_state(ctx, field_id()).unwrap_or_default();
     let n = t.chars().count();
     let [a, b] = e.cursor.char_range().map_or([n, n], |r| {
         let [a, b] = r.sorted_cursors();
         [a.index.0.min(n), b.index.0.min(n)]
     });
-    let octet = |rang: usize| t.char_indices().nth(rang).map_or(t.len(), |(i, _)| i);
-    t.replace_range(octet(a)..octet(b), suite);
-    e.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(a + suite.chars().count()))));
-    e.store(ctx, id_champ());
+    let byte = |rank: usize| t.char_indices().nth(rank).map_or(t.len(), |(i, _)| i);
+    t.replace_range(byte(a)..byte(b), rest_part);
+    e.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(a + rest_part.chars().count()))));
+    e.store(ctx, field_id());
 }
 
 #[cfg(test)]

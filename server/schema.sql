@@ -1,12 +1,14 @@
--- Le relais ne voit ni le texte ni l'expéditeur déclaré : seulement un destinataire, une date et une taille.
+-- The relay sees neither the text nor the declared sender: only a recipient, a date and a size. Tables and columns keep
+-- the French names of the deployed database: comptes = accounts, cles_uniques = one-time keys, fichiers = files,
+-- debits = rates, corps = body, recu = received, taille = size, genre = kind, cle = key, fin = end.
 CREATE TABLE IF NOT EXISTS comptes (
   id             TEXT PRIMARY KEY,
-  jeton_hash     TEXT NOT NULL UNIQUE,  -- jeton du propriétaire, haché
-  depot_hash     TEXT NOT NULL,         -- jeton de dépôt donné aux contacts, haché
-  identite       TEXT NOT NULL,         -- clé publique d'identité (base64)
-  enregistrement INTEGER NOT NULL,      -- « registration id » libsignal
-  signee         TEXT NOT NULL,         -- clé signée courante (JSON)
-  kyber          TEXT NOT NULL          -- clé Kyber de dernier recours (JSON)
+  jeton_hash     TEXT NOT NULL UNIQUE,  -- owner's token, hashed
+  depot_hash     TEXT NOT NULL,         -- drop token given to contacts, hashed
+  identite       TEXT NOT NULL,         -- public identity key (base64)
+  enregistrement INTEGER NOT NULL,      -- libsignal “registration id”
+  signee         TEXT NOT NULL,         -- current signed key (JSON)
+  kyber          TEXT NOT NULL          -- last-resort Kyber key (JSON)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS cles_uniques (
@@ -20,24 +22,24 @@ CREATE TABLE IF NOT EXISTS cles_uniques (
 CREATE TABLE IF NOT EXISTS messages (
   n      INTEGER PRIMARY KEY AUTOINCREMENT,
   compte TEXT NOT NULL REFERENCES comptes(id) ON DELETE CASCADE,
-  id     TEXT NOT NULL,                 -- choisi par l'expéditeur : un renvoi ne fait pas de doublon
-  corps  TEXT NOT NULL,                 -- enveloppe chiffrée (base64)
+  id     TEXT NOT NULL,                 -- chosen by the sender: sending again makes no duplicate
+  corps  TEXT NOT NULL,                 -- encrypted envelope (base64)
   recu   INTEGER NOT NULL,
   UNIQUE (compte, id)
 );
 CREATE INDEX IF NOT EXISTS messages_recu ON messages (recu);
 
--- Morceaux de fichiers chiffrés (images, GIF, photos de profil) : ni nom, ni genre, ni expéditeur.
+-- Chunks of encrypted files (images, GIFs, profile photos): no name, no kind, no sender.
 CREATE TABLE IF NOT EXISTS fichiers (
-  compte TEXT NOT NULL REFERENCES comptes(id) ON DELETE CASCADE,  -- destinataire
-  id     TEXT NOT NULL,                 -- choisi au hasard par l'expéditeur
-  n      INTEGER NOT NULL,              -- rang du morceau
+  compte TEXT NOT NULL REFERENCES comptes(id) ON DELETE CASCADE,  -- recipient
+  id     TEXT NOT NULL,                 -- drawn at random by the sender
+  n      INTEGER NOT NULL,              -- rank of the chunk
   corps  TEXT NOT NULL,                 -- base64
-  taille INTEGER NOT NULL,              -- décomptée du quota
+  taille INTEGER NOT NULL,              -- counted in the quota
   recu   INTEGER NOT NULL,
   UNIQUE (compte, id, n)
 );
--- Le quota se calcule sur l'index seul, sans relire les morceaux.
+-- The quota is computed on the index alone, without reading the chunks.
 CREATE INDEX IF NOT EXISTS fichiers_quota ON fichiers (compte, taille);
 CREATE INDEX IF NOT EXISTS fichiers_recu ON fichiers (recu);
 

@@ -1,17 +1,17 @@
-//! Préférences d'affichage du système : apparence claire/sombre, contraste élevé, taille du texte.
-//! HIG `dark-mode.md` (pas de réglage d'apparence propre à l'appli), `accessibility.md › Vision`
-//! (agrandir le texte d'au moins 200 %, contraste renforcé).
+//! Display preferences of the system: light/dark appearance, high contrast, text size. HIG `dark-mode.md` (no
+//! appearance setting specific to the app), `accessibility.md › Vision` (enlarge text by at least 200%, increased
+//! contrast).
 //!
-//! Android fournit les valeurs par JNI (`set_provider`) ; sur PC, on interroge GNOME (`gsettings`)
-//! dans un fil d'arrière-plan. `LAZARUS_THEME=dark|light` force l'apparence (tests, captures).
+//! Android provides the values through JNI (`set_provider`); on PC, we query GNOME (`gsettings`) in a background
+//! thread. `LAZARUS_THEME=dark|light` forces the appearance (tests, screenshots).
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prefs {
-    /// Échelle de police du système (1,0 = normale).
+    /// Font scale of the system (1.0 = normal).
     pub font_scale: f32,
-    /// `Some(true)` = apparence sombre demandée, `Some(false)` = claire, `None` = inconnue.
+    /// `Some(true)` = dark appearance requested, `Some(false)` = light, `None` = unknown.
     pub dark: Option<bool>,
     pub high_contrast: bool,
 }
@@ -23,11 +23,11 @@ pub fn set_provider(f: impl Fn() -> Prefs + Send + Sync + 'static) {
     let _ = PROVIDER.set(Box::new(f));
 }
 
-// Bureau : 0 inconnu, 1 sombre, 2 clair.
+// Desktop: 0 unknown, 1 dark, 2 light.
 static DESK_DARK: AtomicU8 = AtomicU8::new(0);
 static DESK_HC: AtomicBool = AtomicBool::new(false);
 
-/// Lance l'interrogation périodique de GNOME (PC seulement, sans effet si `gsettings` est absent).
+/// Starts the periodic query of GNOME (PC only, no effect if `gsettings` is missing).
 pub fn start_desktop_watch() {
     #[cfg(not(target_os = "android"))]
     {

@@ -5,10 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Extension Lazarus : remplace les formules LaTeX par leurs symboles"
+description = "Lazarus extension: replaces LaTeX formulas with their symbols"
 
 [lib]
-# `cdylib` : le module .wasm. `rlib` : livrée d'office avec Lazarus, et testée comme n'importe quel Rust.
+# `cdylib`: the .wasm module. `rlib`: bundled with Lazarus, and tested like any Rust code.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

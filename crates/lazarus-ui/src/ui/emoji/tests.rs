@@ -1,45 +1,45 @@
 use super::*;
 
-fn suites(t: &str) -> Vec<&str> {
-    decouper(t).into_iter().map(|m| &t[m.octets]).collect()
+fn sequences(t: &str) -> Vec<&str> {
+    split_up(t).into_iter().map(|m| &t[m.bytes]).collect()
 }
 
 #[test]
-fn suites_entieres() {
+fn whole_sequences() {
     for s in ["🇫🇷", "👍🏽", "👩‍💻", "👨‍👩‍👧‍👦", "❤️", "❤️‍🔥", "1️⃣", "#️⃣", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "👩🏽‍❤️‍💋‍👨🏿", "🏳️‍🌈"]
     {
-        assert_eq!(suites(s), [s], "{s}");
-        assert_eq!(suites(&format!("a{s}b{s}")), [s, s], "{s}");
+        assert_eq!(sequences(s), [s], "{s}");
+        assert_eq!(sequences(&format!("a{s}b{s}")), [s, s], "{s}");
     }
-    assert_eq!(suites("🇫🇷🇧🇪👍👍🏿"), ["🇫🇷", "🇧🇪", "👍", "👍🏿"]);
-    // Sans FE0F, comme l'envoient certaines applis.
-    assert_eq!(suites("❤ 🏳‍🌈"), ["❤", "🏳‍🌈"]);
+    assert_eq!(sequences("🇫🇷🇧🇪👍👍🏿"), ["🇫🇷", "🇧🇪", "👍", "👍🏿"]);
+    // Without FE0F, as some apps send them.
+    assert_eq!(sequences("❤ 🏳‍🌈"), ["❤", "🏳‍🌈"]);
 }
 
 #[test]
-fn texte_laisse_en_texte() {
+fn text_left_as_text() {
     for s in ["", "12 # * 3", "Lazarus © 2026 ™", "❤\u{FE0E}", "☎\u{FE0E}", "→ ✔ ♀", "🇫", "é à ñ 日本", "\u{FE0F}\u{200D}"]
     {
-        assert_eq!(suites(s), Vec::<&str>::new(), "{s}");
+        assert_eq!(sequences(s), Vec::<&str>::new(), "{s}");
     }
-    assert_eq!(suites("©️ ✔️"), ["©️", "✔️"]);
+    assert_eq!(sequences("©️ ✔️"), ["©️", "✔️"]);
 }
 
 #[test]
-fn suite_inconnue_montree_en_morceaux() {
-    assert_eq!(suites("🍕\u{200D}🚗"), ["🍕", "🚗"]);
+fn unknown_sequence_shown_in_pieces() {
+    assert_eq!(sequences("🍕\u{200D}🚗"), ["🍕", "🚗"]);
 }
 
 #[test]
-fn grands_emojis() {
-    for (t, grand) in [("👍", true), ("❤️ 🇫🇷👩‍💻", true), ("😂😂😂😂", false), ("ok 👍", false), ("", false), ("1", false)]
+fn big_emojis() {
+    for (t, big) in [("👍", true), ("❤️ 🇫🇷👩‍💻", true), ("😂😂😂😂", false), ("ok 👍", false), ("", false), ("1", false)]
     {
-        assert_eq!(seuls(t), grand, "{t}");
+        assert_eq!(only_ones(t), big, "{t}");
     }
 }
 
-/// Contexte egui sans fenêtre, avec les vraies polices.
-fn avec_ui(mut f: impl FnMut(&mut egui::Ui)) {
+/// egui context without a window, with the real fonts.
+fn with_ui(mut f: impl FnMut(&mut egui::Ui)) {
     let ctx = Context::default();
     crate::ui::theme::apply(&ctx);
     for _ in 0..2 {
@@ -48,56 +48,58 @@ fn avec_ui(mut f: impl FnMut(&mut egui::Ui)) {
 }
 
 #[test]
-fn mise_en_page_garde_le_texte() {
+fn layout_keeps_the_text() {
     let t = "Trop bien 😂🔥 on fête ça ? 🎉👍🏽 ❤️ 🇫🇷 👩‍💻\nfin 1️⃣";
-    avec_ui(|ui| {
-        let x = texte(ui.ctx(), t, FontId::proportional(15.0), Color32::WHITE, TextWrapping::wrap_at_width(150.0));
+    with_ui(|ui| {
+        let x = text(ui.ctx(), t, FontId::proportional(15.0), Color32::WHITE, TextWrapping::wrap_at_width(150.0));
         assert_eq!(x.galley.text(), t);
         assert_eq!(x.points.len(), 8);
-        // Un glyphe par caractère : sans cela, curseur et sélection seraient décalés.
+        // One glyph per character: otherwise, cursor and selection would be shifted.
         let n: usize = x.galley.rows.iter().map(|r| r.glyphs.len() + r.ends_with_newline as usize).sum();
         assert_eq!(n, t.chars().count());
         assert!(x.galley.size().x <= 150.0 && x.points.iter().all(|(p, _)| p.x < 150.0));
-        // Un clic tombe avant ou après une suite, jamais dedans.
-        let bords = rangs(t);
+        // A click falls before or after a sequence, never inside.
+        let edges = ranks(t);
         for r in &x.galley.rows {
             for x100 in 0..1500 {
                 let c = x.galley.cursor_from_pos(vec2(x100 as f32 / 10.0, r.rect().center().y)).index.0;
-                assert!(!bords.iter().any(|m| m.start < c && c < m.end), "curseur au milieu d'un emoji : {c}");
+                assert!(!edges.iter().any(|m| m.start < c && c < m.end), "cursor in the middle of an emoji: {c}");
             }
         }
     });
 }
 
 #[test]
-fn ligne_coupee() {
-    avec_ui(|ui| {
-        let x = texte(ui.ctx(), "👩‍💻👩‍💻👩‍💻👩‍💻👩‍💻", FontId::proportional(15.0), Color32::WHITE, TextWrapping::truncate_at_width(70.0));
-        let fin = x.galley.rows[0].glyphs.last().unwrap();
-        assert!(x.galley.elided && fin.chr == '…' && fin.advance_width > 5.0, "{fin:?}");
+fn broken_line() {
+    with_ui(|ui| {
+        let x = text(ui.ctx(), "👩‍💻👩‍💻👩‍💻👩‍💻👩‍💻", FontId::proportional(15.0), Color32::WHITE, TextWrapping::truncate_at_width(70.0));
+        let end = x.galley.rows[0].glyphs.last().unwrap();
+        assert!(x.galley.elided && end.chr == '…' && end.advance_width > 5.0, "{end:?}");
         assert!((1..5).contains(&x.points.len()) && x.galley.size().x <= 70.0);
     });
 }
 
 #[test]
-fn insertion_au_curseur() {
+fn insertion_at_the_cursor() {
     let ctx = Context::default();
     let mut t = String::from("été !");
     let mut e = egui::text_edit::TextEditState::default();
     e.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(3))));
-    e.store(&ctx, id_champ());
-    inserer(&ctx, &mut t, "🇫🇷");
-    inserer(&ctx, &mut t, "👍🏽");
+    e.store(&ctx, field_id());
+    insert_into(&ctx, &mut t, "🇫🇷");
+    insert_into(&ctx, &mut t, "👍🏽");
     assert_eq!(t, "été🇫🇷👍🏽 !");
-    // Un curseur resté au-delà d'un texte raccourci ne fait pas paniquer.
+    // A cursor left beyond a shortened text doesn't cause a panic.
     t = "a".into();
-    inserer(&ctx, &mut t, "❤️");
+    insert_into(&ctx, &mut t, "❤️");
     assert_eq!(t, "a❤️");
 }
 
 #[test]
-fn recherche_en_francais() {
-    let r = |q: &str| selecteur::chercher(q).into_iter().map(|i| CATALOGUE.fiches[i as usize].suite).collect::<Vec<_>>();
+fn search_in_english_and_french() {
+    let r = |q: &str| selector::search(q).into_iter().map(|i| CATALOGUE.profiles[i as usize].rest_part).collect::<Vec<_>>();
+    assert_eq!(r("red heart")[0], "❤️");
+    assert!(r("thumb").contains(&"👍") && r("party").contains(&"🎉"));
     assert_eq!(r("coeur rouge")[0], "❤️");
     assert_eq!(r("COEUR rouge"), r("cœur rouge"));
     assert_eq!(r("france")[0], "🇫🇷");
@@ -107,14 +109,14 @@ fn recherche_en_francais() {
 }
 
 #[test]
-fn tous_les_dessins() {
-    assert!(CATALOGUE.fiches.len() > 3900);
-    for (i, f) in CATALOGUE.fiches.iter().enumerate() {
-        assert!(f.categorie.is_none() || !f.nom.is_empty(), "sans nom : {}", f.suite);
-        // Tous seraient longs en debug : un sur vingt suffit à détecter une police mal lue.
+fn all_drawings() {
+    assert!(CATALOGUE.profiles.len() > 3900);
+    for (i, f) in CATALOGUE.profiles.iter().enumerate() {
+        assert!(f.category.is_none() || !f.name.is_empty(), "no name: {}", f.rest_part);
+        // All of them would take long in debug: one in twenty is enough to detect a badly read font.
         if i % 20 == 0 {
-            let image = dessin::rendre(f.glyphe, 24).unwrap_or_else(|| panic!("sans dessin : {}", f.suite));
-            assert!(image.pixels.iter().any(|p| p.a() > 200), "vide : {}", f.suite);
+            let image = drawing::give_back(f.glyph, 24).unwrap_or_else(|| panic!("no drawing: {}", f.rest_part));
+            assert!(image.pixels.iter().any(|p| p.a() > 200), "empty: {}", f.rest_part);
         }
     }
 }

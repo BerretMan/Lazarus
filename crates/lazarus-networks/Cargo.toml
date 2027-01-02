@@ -1,0 +1,51 @@
+[package]
+name = "lazarus-networks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Lazarus: connectors of the external messaging apps"
+
+[features]
+default = ["telegram", "whatsapp", "instagram", "google"]
+google = ["dep:gmessages-proto", "dep:secret-service", "dep:aes", "dep:cbc", "dep:rusqlite", "dep:reqwest", "dep:tokio-websockets", "dep:futures-util"]
+telegram = ["dep:base64", "dep:grammers-client", "dep:grammers-session", "dep:grammers-mtsender"]
+instagram = ["dep:reqwest", "dep:aes", "dep:cbc", "dep:rusqlite"]
+whatsapp = ["dep:whatsapp-rust", "dep:image", "dep:mp4", "dep:openh264"]
+
+[dependencies]
+lazarus-crypto.workspace = true
+lazarus-core.workspace = true
+lazarus-sync.workspace = true
+lazarus-voice.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+getrandom.workspace = true
+base64 = { version = "0.22", optional = true }
+log.workspace = true
+grammers-client = { version = "0.12", optional = true }
+grammers-mtsender = { version = "0.12", optional = true }
+# Without “sqlite-storage”: libsql would bring in a second SQLite.
+grammers-session = { version = "0.12", default-features = false, features = ["serde"], optional = true }
+reqwest = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+# Reading back the cookies of the sign-in window, Instagram or Google (desktop only).
+aes = { version = "0.9", optional = true }
+cbc = { version = "0.2", optional = true }
+# WhatsApp expects JPEG and a thumbnail. Only the formats we can convert.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"], optional = true }
+# WhatsApp only plays MP4s: GIFs are converted to them.
+mp4 = { version = "0.14", optional = true }
+openh264 = { version = "0.9", optional = true }
+whatsapp-rust = { version = "0.9", optional = true }
+# SMS and RCS. Pinned: young library, reviewed before each change of version.
+gmessages-proto = { version = "=0.1.1", optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Local exchange with the sign-in window.
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
+tokio-websockets = { version = "0.13", features = ["client", "getrandom", "sha1_smol"], optional = true }
+# Google cookies in the system's keyring. Not “rt-tokio”: it would also change egui's zbus, which runs outside tokio.
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"], optional = true }

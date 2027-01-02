@@ -2,10 +2,11 @@ name = "lazarus-relais"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 
-# 1. `npx wrangler d1 create lazarus-relais`, puis coller l'identifiant obtenu ci-dessous ;
-# 2. `npx wrangler d1 execute lazarus-relais --remote --file=schema.sql` ;
+# 1. `npx wrangler d1 create lazarus-relais`, then paste the identifier below;
+# 2. `npx wrangler d1 execute lazarus-relais --remote --file=schema.sql`;
 # 3. `npx wrangler deploy`.
-# Mise à jour : refaire 2 (sans effet sur les données) AVANT 3, sinon les tables nouvelles manquent et l'envoi de fichiers échoue.
+# Update: do 2 again (no effect on the data) BEFORE 3, otherwise new tables are missing and sending files fails.
+# `REVEIL` and `Reveil` (“wake-up”) keep their names: the deployed Durable Object is tied to them.
 [[d1_databases]]
 binding = "DB"
 database_name = "lazarus-relais"
@@ -19,10 +20,10 @@ class_name = "Reveil"
 tag = "v1"
 new_sqlite_classes = ["Reveil"]
 
-# Purge des messages et compteurs périmés.
+# Removal of expired messages and counters.
 [triggers]
 crons = ["17 3 * * *"]
 
-# Pas de journal des requêtes : il contiendrait les adresses IP et les destinataires.
+# No log of the requests: it would contain the IP addresses and the recipients.
 [observability]
 enabled = false

@@ -1,6 +1,6 @@
-# Formatage, lints, tests et compilation (Linux + Android). Un envoi sur `main` publie aussi une nouvelle version,
-# si tout a réussi : les applications installées la prennent d'elles-mêmes (crates/lazarus-core/src/maj.rs).
-# Pour ne rien publier : « [skip ci] » dans le message du dernier commit.
+# Formatting, lints, tests and build (Linux + Android). A push to `main` also publishes a new version, if everything
+# succeeded: the installed applications pick it up by themselves (crates/lazarus-core/src/upgrade.rs).
+# To publish nothing: “[skip ci]” in the message of the last commit.
 name: CI
 
 on:
@@ -19,15 +19,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Toolchain figée : un nouveau lint clippy ne casse pas la CI à l'improviste.
-  # À monter volontairement, avec celle du poste de développement.
+  # Pinned toolchain: a new clippy lint doesn't break the CI out of the blue.
+  # To be raised on purpose, along with the one of the development machine.
   RUST_VERSION: "1.100.1"
   NDK_VERSION: "27.3.13750724"
 
 jobs:
   desktop:
     name: Desktop (Linux)
-    # 22.04 = glibc 2.35 : comme le binaire publié, compatible avec les distributions plus anciennes.
+    # 22.04 = glibc 2.35: like the published binary, compatible with older distributions.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -35,43 +35,43 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
-          # Un test compile l'extension LaTeX en module.
+          # A test compiles the LaTeX extension as a module.
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Dépendances système (fenêtrage X11/Wayland)
+      - name: System dependencies (X11/Wayland windowing)
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libasound2-dev
-      # libsignal compile ses fichiers .proto.
+      # libsignal compiles its .proto files.
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: protoc
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
-      - name: Relais
+      - name: Relay
         run: npm test
         working-directory: server
-      - name: Formatage
+      - name: Formatting
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --exclude lazarus-android --all-targets --locked -- -D warnings
       - name: Tests
-        run: cargo test --workspace --exclude lazarus-android --locked -- --skip cookies_du_navigateur
-      # Dépend du Chrome installé sur la machine de GitHub : à surveiller, sans retenir une version.
-      - name: Connexion par le navigateur
+        run: cargo test --workspace --exclude lazarus-android --locked -- --skip browser_cookies
+      # Depends on the Chrome installed on GitHub's machine: to watch, without holding back a version.
+      - name: Sign-in through the browser
         continue-on-error: true
-        run: cargo test -p lazarus-reseaux --locked cookies_du_navigateur
-      - name: Compilation release
+        run: cargo test -p lazarus-networks --locked browser_cookies
+      - name: Release build
         run: cargo build --release -p lazarus --locked
 
   android:
     name: Android (APK debug)
-    # 24.04 : le cargo-ndk précompilé exige glibc 2.39 (l'APK, lui, ne dépend pas de l'hôte).
+    # 24.04: the prebuilt cargo-ndk requires glibc 2.39 (the APK itself doesn't depend on the host).
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -79,8 +79,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      # SDK Android préinstallé sur les runners Ubuntu : on complète avec son sdkmanager.
-      - name: SDK et NDK Android
+      # Android SDK preinstalled on the Ubuntu runners: completed with its sdkmanager.
+      - name: Android SDK and NDK
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           {
@@ -104,35 +104,35 @@ jobs:
         with:
           shared-key: android
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Construction de l'APK (arm64 seulement en CI)
+      - name: APK build (arm64 only in CI)
         env:
           LAZARUS_ABIS: arm64-v8a
-        # En cas d'échec, la fin du journal devient une annotation (lisible sans droits admin).
+        # On failure, the end of the log becomes an annotation (readable without admin rights).
         run: |
           set -o pipefail
           apps/android/build-apk.sh debug 2>&1 | tee "$RUNNER_TEMP/apk.log" || {
             echo "::error title=build-apk.sh::$(grep -v Compiling "$RUNNER_TEMP/apk.log" | tail -30 | sed -e ':a;N;$!ba' -e 's/%/%25/g;s/\r//g;s/\n/%0A/g')"
             exit 1
           }
-      - name: Clippy (cible Android)
+      - name: Clippy (Android target)
         run: |
           cargo ndk --platform 26 -t arm64-v8a clippy -p lazarus-android --locked -- -D warnings
-      - name: Version de l'APK = version de Cargo.toml
+      - name: Version of the APK = version of Cargo.toml
         run: |
           V=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging target/apk/debug/lazarus.apk | tee /tmp/badging | head -1
-          grep -q "versionName='$V'" /tmp/badging || { echo "::error::versionName de l'APK différent de $V"; exit 1; }
+          grep -q "versionName='$V'" /tmp/badging || { echo "::error::the versionName of the APK isn't $V"; exit 1; }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lazarus-debug-apk
           path: target/apk/debug/lazarus.apk
           retention-days: 7
-      - name: Nettoyage des intermédiaires lourds
+      - name: Removal of the heavy intermediates
         if: always()
         run: rm -rf target/apk
 
   version:
-    name: Numéro de version
+    name: Version number
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
@@ -141,7 +141,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      # Le numéro de Cargo.toml s'il est plus grand, sinon le suivant du dernier publié. build-apk.sh veut des nombres < 100.
+      # The number in Cargo.toml if it is greater, otherwise the one after the last published. build-apk.sh wants numbers < 100.
       - id: v
         run: |
           C=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
@@ -156,7 +156,7 @@ jobs:
           echo "Version $V"
 
   linux:
-    name: Archive Linux
+    name: Linux archive
     needs: version
     runs-on: ubuntu-22.04
     environment: release
@@ -168,7 +168,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: linux-release
-      - name: Dépendances système
+      - name: System dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev \
@@ -176,7 +176,7 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: protoc
-      - name: Compilation
+      - name: Build
         env:
           V: ${{ needs.version.outputs.v }}
           LAZARUS_PUBLIEE: "1"
@@ -184,7 +184,7 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           KLIPY_CLE: ${{ secrets.KLIPY_CLE }}
         run: |
-          [ -n "$TELEGRAM_API_ID" ] || echo "::warning::Secret TELEGRAM_API_ID absent : Telegram ne marchera pas dans cette version."
+          [ -n "$TELEGRAM_API_ID" ] || echo "::warning::Secret TELEGRAM_API_ID missing: Telegram won't work in this version."
           scripts/version.sh "$V"
           cargo build --release -p lazarus --locked
       - name: Archive
@@ -200,10 +200,10 @@ jobs:
           path: lazarus-linux-x86_64.tar.gz
 
   apk:
-    name: APK signé
+    name: Signed APK
     needs: version
     runs-on: ubuntu-24.04
-    # Les secrets de signature ne sont donnés qu'à cet environnement.
+    # The signing secrets are only given to this environment.
     environment: release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -211,8 +211,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      # SDK Android préinstallé sur les runners Ubuntu : on complète avec son sdkmanager.
-      - name: SDK et NDK Android
+      # Android SDK preinstalled on the Ubuntu runners: completed with its sdkmanager.
+      - name: Android SDK and NDK
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           {
@@ -235,7 +235,7 @@ jobs:
         with:
           shared-key: android-release
           cache-directories: target/android
-      - name: Construction et signature
+      - name: Build and signature
         env:
           V: ${{ needs.version.outputs.v }}
           LAZARUS_PUBLIEE: "1"
@@ -246,7 +246,7 @@ jobs:
           LAZARUS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
         run: |
           set -o pipefail
-          [ -n "$ANDROID_KEYSTORE_BASE64" ] || { echo "::error::Secret ANDROID_KEYSTORE_BASE64 absent (environnement release)."; exit 1; }
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || { echo "::error::Secret ANDROID_KEYSTORE_BASE64 missing (release environment)."; exit 1; }
           export LAZARUS_KS="$RUNNER_TEMP/lazarus.jks"
           trap 'rm -f "$LAZARUS_KS"' EXIT
           (umask 077; echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$LAZARUS_KS")
@@ -265,8 +265,8 @@ jobs:
           name: android
           path: target/apk/release/lazarus.apk
 
-  publier:
-    name: Publication
+  publish:
+    name: Release
     needs: [version, desktop, android, linux, apk]
     runs-on: ubuntu-24.04
     permissions:
@@ -279,42 +279,42 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          # Pas l'APK de test, qui porte le même nom de fichier.
+          # Not the test APK, which has the same file name.
           pattern: "{linux,android}"
           path: dist
           merge-multiple: true
-      - name: Dernier contrôle de ce qui va partir
+      - name: Last check of what is about to leave
         run: |
           [ "$(ls dist | xargs)" = "lazarus-linux-x86_64.tar.gz lazarus.apk" ] || { ls -l dist; exit 1; }
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          "$BT/apksigner" verify --print-certs dist/lazarus.apk | tee /dev/stderr | grep -q "SHA-256 digest: $CLE"
-          [ "$(stat -c %s dist/lazarus.apk)" -lt 200000000 ] || { echo "::error::APK trop lourd"; exit 1; }
+          "$BT/apksigner" verify --print-certs dist/lazarus.apk | tee /dev/stderr | grep -q "SHA-256 digest: $CERT"
+          [ "$(stat -c %s dist/lazarus.apk)" -lt 200000000 ] || { echo "::error::APK too big"; exit 1; }
           tar tzf dist/lazarus-linux-x86_64.tar.gz | grep -q '/lazarus$'
         env:
-          # Certificat de lazarus.jks : avec un autre, les téléphones refuseraient la mise à jour.
-          CLE: 0e5e59cb0ef42e0d2f52ab7ae98da1ec44d7783a89737a1d0e1b8a823983ac63
-      - name: Sommes SHA-256
+          # Certificate of lazarus.jks: with another one, phones would refuse the update.
+          CERT: 0e5e59cb0ef42e0d2f52ab7ae98da1ec44d7783a89737a1d0e1b8a823983ac63
+      - name: SHA-256 sums
         working-directory: dist
         run: sha256sum lazarus.apk lazarus-linux-x86_64.tar.gz | tee SHA256SUMS
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: "dist/lazarus*"
-      # `gh` ne rend la version visible qu'une fois tous les fichiers envoyés.
-      - name: Version GitHub
+      # `gh` only makes the version visible once all the files are uploaded.
+      - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           V: ${{ needs.version.outputs.v }}
         run: |
           D=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
           {
-            echo "## Changements"
+            echo "## Changes"
             git log --no-merges --pretty='- %s' ${D:+$D..HEAD} | head -40
             echo
             echo "## Installation"
-            echo "- **Android** : ouvrir \`lazarus.apk\` sur le téléphone et accepter l'installation."
-            echo "- **Linux** : \`tar xzf lazarus-linux-x86_64.tar.gz && ./lazarus-linux-x86_64/install.sh\`"
-            echo "- Déjà installé : Lazarus trouve la nouvelle version tout seul."
+            echo "- **Android**: open \`lazarus.apk\` on the phone and accept the installation."
+            echo "- **Linux**: \`tar xzf lazarus-linux-x86_64.tar.gz && ./lazarus-linux-x86_64/install.sh\`"
+            echo "- Already installed: Lazarus finds the new version by itself."
             echo
-            echo "Vérification : \`gh attestation verify <fichier> -R $GITHUB_REPOSITORY\`."
+            echo "Verification: \`gh attestation verify <file> -R $GITHUB_REPOSITORY\`."
           } > notes.md
           gh release create "v$V" --target "$GITHUB_SHA" --title "Lazarus $V" --notes-file notes.md dist/*

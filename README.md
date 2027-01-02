@@ -1,131 +1,148 @@
 # Lazarus
 
-> **Projet 100 % vibe codé.** Tout le code a été écrit par une IA (Claude, d'Anthropic), guidée et testée à l'usage par un humain. Aucun expert en sécurité ne l'a relu. Lisez les [limites](#limites) avant de lui confier quoi que ce soit d'important.
+> **A 100% vibe-coded project.** All the code was written by an AI (Claude, by Anthropic), guided and tested in use by a human. No security expert has reviewed it. Read the [limits](#limits) before trusting it with anything important.
 
-## Le principe
+## The idea
 
-Vos conversations sont éparpillées entre plusieurs applications. Lazarus les réunit dans une seule, sur Linux et Android :
+Your conversations are scattered across several apps. Lazarus brings them together in one, on Linux and Android:
 
-- **Tout au même endroit** : WhatsApp, Telegram, Instagram, et les SMS et RCS (par Google Messages, téléphone allumé et connecté). Les comptes d'une même personne se regroupent.
-- **Une messagerie à soi** : entre utilisateurs de Lazarus, messages et appels vocaux sont chiffrés de bout en bout.
-- **Sans intermédiaire** : l'application se connecte elle-même à chaque réseau, et vos messages restent sur vos appareils. Aucun serveur de Lazarus ne voit vos conversations WhatsApp, Telegram, Instagram ou SMS.
-- **Sur tous vos appareils** : le téléphone et le PC se synchronisent directement.
-- **À votre goût** : chaque fonction se désactive, et des [extensions](#extensions) en Rust s'ajoutent.
+- **Everything in one place**: WhatsApp, Telegram, Instagram, and SMS and RCS (through Google Messages, with the phone on and connected). The accounts of one person can be grouped.
+- **Messaging of its own**: between Lazarus users, messages and voice calls are end-to-end encrypted.
+- **No middleman**: the app connects to each network itself, and your messages stay on your devices. No Lazarus server sees your WhatsApp, Telegram, Instagram or SMS conversations.
+- **On all your devices**: the phone and the PC sync directly.
+- **To your taste**: 18 themes, features you can switch off, and [extensions](#extensions) that add networks, themes and more.
 
-## Installer
+## Installing
 
-Dans la [dernière version](https://github.com/BerretMan/Lazarus/releases/latest) :
+From the [latest release](https://github.com/BerretMan/Lazarus/releases/latest):
 
-- **Android** : ouvrir `lazarus.apk` sur le téléphone et accepter l'installation.
-- **Linux** : télécharger `lazarus-linux-x86_64.tar.gz`, puis `tar xzf lazarus-linux-x86_64.tar.gz && ./lazarus-linux-x86_64/install.sh`.
+- **Android**: open `lazarus.apk` on the phone and accept the installation.
+- **Linux**: download `lazarus-linux-x86_64.tar.gz`, then `tar xzf lazarus-linux-x86_64.tar.gz && ./lazarus-linux-x86_64/install.sh`.
 
-Lazarus cherche ensuite les nouvelles versions tout seul. Sur Linux il les installe pour le prochain lancement ; sur Android il propose, et le système demande votre accord. Cela se coupe dans « Paramètres ».
+Lazarus then looks for new versions by itself. On Linux it installs them for the next start; on Android it offers them, and the system asks for your agreement. This can be turned off in “Settings”.
 
-## Messagerie chiffrée
+## Encrypted messaging
 
-Lazarus utilise [libsignal](https://github.com/signalapp/libsignal), la bibliothèque de Signal : PQXDH, Double Ratchet et SPQR (résistance aux ordinateurs quantiques).
-On crée son compte avec un simple nom. On ajoute quelqu'un avec son **numéro de téléphone**, si WhatsApp est relié des deux côtés : Lazarus lui envoie une invitation par WhatsApp, et la personne n'a qu'à l'accepter dans son Lazarus.
-L'invitation porte un **ticket**, qui contient l'empreinte de la clé. Sans WhatsApp, on peut échanger les tickets soi-même (QR code ou texte). Le relais ne voit jamais de numéro.
+Lazarus uses [libsignal](https://github.com/signalapp/libsignal), Signal's library: PQXDH, Double Ratchet and SPQR (resistance to quantum computers).
+A name is enough to create an account. You add someone with their **phone number**, if WhatsApp is linked on both sides: Lazarus sends them an invitation through WhatsApp, and they only have to accept it in their Lazarus.
+The invitation carries a **ticket**, which contains the fingerprint of the key. Without WhatsApp, you can exchange tickets yourselves (QR code or text). The relay never sees a number.
 
-Les messages passent par un petit **relais** (`server/`), qui les garde jusqu'à leur réception, 30 jours au plus.
+Messages go through a small **relay** (`server/`), which keeps them until they are received, 30 days at most.
 
-| Le relais voit | Le relais ne voit pas |
+| The relay sees | The relay doesn't see |
 |---|---|
-| le compte destinataire | le texte |
-| l'heure et une taille arrondie | le nom et la clé de l'expéditeur |
-| l'adresse IP de qui s'y connecte | la liste des contacts |
+| the recipient's account | the text |
+| the time and a rounded size | the sender's name and key |
+| the IP address of whoever connects | the list of contacts |
 
-Qui exploite le relais peut toutefois rapprocher les adresses IP et les horaires pour deviner qui parle à qui.
+Whoever runs the relay can still match IP addresses and times to guess who talks to whom.
 
-## Appels
+## Calls
 
-Le combiné, en haut d'une conversation Lazarus, appelle ce contact. L'invitation voyage dans un message chiffré par libsignal ; la voix passe ensuite directement d'un appareil à l'autre, chiffrée (QUIC et TLS 1.3, par [iroh](https://github.com/n0-computer/iroh)) avec une clé créée pour cet appel et jetée après. Quand les deux réseaux empêchent une liaison directe, un relais public d'iroh transporte la voix sans pouvoir l'écouter. Le débit est constant : la taille des paquets ne trahit pas ce qui se dit.
+The handset, at the top of a Lazarus conversation, calls that contact. The invitation travels in a message encrypted by libsignal; the voice then goes straight from one device to the other, encrypted (QUIC and TLS 1.3, by [iroh](https://github.com/n0-computer/iroh)) with a key made for that call and thrown away afterwards. When both networks prevent a direct connection, a public iroh relay carries the voice without being able to listen to it. The rate is constant: the size of the packets doesn't give away what is being said.
 
-« Déformer ma voix » (pendant l'appel, avant de répondre ou dans « Paramètres ») remplace la voix par une voix artificielle, avant qu'elle quitte l'appareil. Sa hauteur et sa mélodie ne sont jamais envoyées. Les mots, l'accent, le débit et les bruits de fond peuvent toujours trahir quelqu'un : ce n'est pas un anonymat.
+“Distort my voice” (during the call, before answering or in “Settings”) replaces the voice with an artificial one before it leaves the device. Its pitch and melody are never sent. Words, accent, pace and background noise can still give someone away: this isn't anonymity.
 
 ## Extensions
 
-Dans les paramètres, chaque fonction (GIF, messages vocaux, appels, aperçus de liens) se désactive, et des extensions s'ajoutent. L'extension LaTeX est livrée avec Lazarus, à activer : « tu es dans `$\mathbb{R}$` » part « tu es dans ℝ », sur tous les réseaux.
+On the “Extensions” page, each feature (GIFs, voice messages, calls, link previews) can be switched off, and extensions can be added. They can:
 
-Une extension est un petit programme Rust compilé en WebAssembly. Le même fichier sert sur PC et Android :
+- **add a network**: [Matrix](extensions/matrix) comes with Lazarus, to be switched on (encrypted rooms are listed, but can't be read);
+- **add themes**;
+- **change the text** of messages: [LaTeX](extensions/latex), also included, sends “you are in `$\mathbb{R}$`” as “you are in ℝ”.
+
+An extension is a small Rust program compiled to WebAssembly. The same file works on PC and Android:
 
 ```rust
-impl Extension for Cri {
-    const INFOS: Infos = Infos { nom: "Cri", description: "« !texte » part en majuscules.", version: "1.0", auteur: "Moi" };
+impl Extension for Shout {
+    const INFO: Info = Info {
+        name: "Shout",
+        description: "A message starting with \"!\" is sent in capitals.",
+        version: "1.0",
+        author: "Me",
+        text: true,
+        ..Info::EMPTY
+    };
 
-    fn a_l_envoi(&mut self, texte: &str) -> Option<String> {
-        texte.strip_prefix('!').map(str::to_uppercase)
+    fn on_send(&mut self, text: &str) -> Option<String> {
+        text.strip_prefix('!').map(str::to_uppercase)
     }
 }
 ```
 
-**[Guide : écrire et installer une extension](extensions/README.md)**, avec [LaTeX](extensions/latex) comme exemple complet.
+To install one, drop its `.wasm` file on the window, pick it, or paste its link. Lazarus shows what it will be able to do before installing it.
 
-Une extension lit et change le texte des messages, y compris chiffrés, sans accès à Internet, aux fichiers ni aux comptes. Le résultat se voit avant l'envoi.
+**[Guide: writing and installing an extension](extensions/README.md)**, which can also be read in the app.
 
-## Synchroniser ses appareils
+An extension has no access to your files or your other accounts. One that changes text reads your messages, including encrypted ones, but has no access to the Internet, and its result shows before sending. One that adds a network only reaches the servers it declares, and sees what you write and receive on that network, password included: only install it if you trust its author.
 
-Dans « Paramètres », partie « Appareils ». Reliez WhatsApp au même numéro sur les deux appareils, puis touchez « Retrouver mes autres appareils » : l'autre affiche la demande, on y tape le code à six chiffres. La demande passe par votre discussion WhatsApp avec vous-même et s'en efface ensuite. Sans WhatsApp, elle se copie à la main.
+## Syncing your devices
 
-Les appareils se parlent ensuite **directement**, par une connexion chiffrée ([iroh](https://github.com/n0-computer/iroh)), quand Lazarus est ouvert des deux côtés. Sur le même réseau, rien ne passe par Internet pour les données ; ailleurs, un relais public d'iroh peut transporter les données chiffrées, sans pouvoir les lire. Il voit les adresses IP.
+In “Settings”, under “Devices”. The quickest way: link WhatsApp to the same number on both devices, then tap “Find my other devices”: the other one shows the request, and you type the six-digit code there. The request goes through your WhatsApp chat with yourself and is then erased from it. Without WhatsApp, it is copied by hand.
 
-| | Sur l'autre appareil |
+The devices then talk to each other **directly**, over an encrypted connection ([iroh](https://github.com/n0-computer/iroh)), when Lazarus is open on both sides. On the same network, no data goes through the Internet; elsewhere, a public iroh relay may carry the encrypted data, without being able to read it. It sees the IP addresses.
+
+| | On the other device |
 |---|---|
-| Conversations, messages, suppressions | synchronisés, pour chaque compte relié des deux côtés |
-| Regroupements de comptes, brouillons | synchronisés |
-| Instagram | se relie tout seul : la session est copiée |
-| WhatsApp, Telegram | à relier une fois, chaque appareil a sa propre session |
-| SMS | à relier une fois, chaque appareil a sa propre liaison ; rien n'est échangé |
-| Lazarus | l'appareil qui a le compte garde les clés ; l'autre lit et écrit à travers lui |
+| Conversations, messages, deletions | synced |
+| Grouped accounts, drafts | synced |
+| Instagram | links by itself: the session is copied |
+| Telegram | links by itself: the device already linked approves the other (the two-step verification password is still asked for) |
+| WhatsApp, SMS | usable at once, through the device where they are linked, when Lazarus is open on it; “Link this device too” gives them a session of their own |
+| Lazarus | the device that has the account keeps the keys; the other reads and writes through it |
 
-## Limites
+## Limits
 
-- **L'intégration de libsignal dans Lazarus n'a pas été auditée.** Le protocole est celui de Signal, pas l'assurance qui va avec.
-- Les fichiers locaux (messages, clés, sessions) ne sont pas chiffrés : ils sont seulement réservés à votre session (droits 0600, ou bac à sable Android).
-- WhatsApp et Instagram n'autorisent pas les clients non officiels et peuvent suspendre un compte. Commencez avec un compte secondaire.
-- Les SMS et RCS passent par Google Messages. La liaison se fait par le compte Google, dans une fenêtre de navigateur séparée (sur Android, une page dans l'application, qui se présente comme Chrome car Google refuse parfois les pages intégrées), puis par un emoji à toucher dans Google Messages. Les cookies de ce compte, qui ouvrent bien plus que les SMS, vont dans le trousseau du système (GNOME, KWallet) et jamais dans un fichier ; sur Android, ils sont chiffrés par une clé que le Keystore ne laisse pas sortir. Google exige pour certains comptes une vérification anti-robot : après la connexion, la fenêtre se rouvre, ou reste ouverte, quelques secondes pour que son propre code la fasse. Google peut changer ces règles à tout moment, et la liaison cesser de marcher. Sur PC, sans navigateur compatible ou sans trousseau, Lazarus propose un QR code, que Google semble avoir abandonné.
-- Lazarus n'ajoute aucun chiffrement à WhatsApp, Telegram, Instagram ou aux SMS.
-- Les clés d'un compte Lazarus vivent sur un seul appareil. Le perdre, c'est perdre le compte. Un appareil synchronisé n'envoie et ne reçoit ses messages Lazarus que lorsque celui qui a les clés est ouvert. Deux comptes déjà créés sur deux appareils restent séparés.
-- Retirer un appareil arrête la synchronisation, mais n'efface pas ce qu'il a déjà. S'il est perdu, fermez aussi ses sessions sur chaque réseau.
-- Instagram passe par l'interface non documentée de son site : relève toutes les 45 s environ, et elle peut cesser de marcher sans prévenir. La connexion se fait dans une fenêtre Chrome ou Chromium séparée, sur le site d'Instagram, ou en collant le cookie `sessionid`.
-- Les comptes d'une même personne se regroupent à la main, depuis le « Profil » ouvert en haut d'une conversation. Chaque réseau garde son propre fil, en onglets.
-- Les vidéos MP4 (H.264, son AAC) se lisent dans l'application : un clic les télécharge puis les lance, 25 Mo au plus. Les reels publics aussi, y compris depuis un lien reçu sur un autre réseau, sans passer par votre compte.
-- Le premier lien d'un message a son aperçu. Il est chargé d'office pour les grands sites connus ; pour les autres, il faut cliquer sur « Afficher l'aperçu », car aller voir un site lui révèle votre adresse IP.
-- Toucher le nom en haut d'une conversation ouvre le profil de la personne (photo, réseaux, pseudo ou numéro), ou la liste des membres d'un groupe.
-- Images, GIF, autocollants reçus, photos de profil et réactions marchent partout. Sur Android, les GIF et autocollants du clavier se joignent au message. Vers WhatsApp, un GIF part converti en MP4, seule forme qu'il anime. Plusieurs photos ou vidéos reçues d'un coup sur Instagram s'affichent l'une sous l'autre. Sur Instagram, le texte joint à une image part dans un second message, et modifier ou supprimer un message n'est pas encore possible.
-- Les messages vocaux s'écoutent et s'enregistrent partout, quinze minutes au plus. Sur Telegram, une musique jointe reste une simple mention. Vers Instagram, ils partent comme le fait son site, qui peut changer. Par SMS, selon l'opérateur et le téléphone d'en face, un vocal peut ne pas passer ; les vieux vocaux AMR reçus s'enregistrent sans pouvoir être lus ici.
-- Pas encore de groupes chiffrés, ni de réception Android quand l'appli est fermée : un appel n'y sonne que si elle tourne encore.
-- Un appel montre à votre contact votre adresse IP. Il se passe sur l'appareil qui porte le compte Lazarus, pas sur un appareil relié ensuite.
+- **The way Lazarus uses libsignal hasn't been audited.** The protocol is Signal's, not the assurance that comes with it.
+- Local files (messages, keys, sessions) aren't encrypted: they are only restricted to your session (0600 permissions, or the Android sandbox).
+- WhatsApp and Instagram don't allow unofficial clients and can suspend an account. Start with a secondary account.
+- SMS and RCS go through Google Messages. Linking is done through the Google account, in a separate browser window (on Android, a page inside the app, which presents itself as Chrome because Google sometimes refuses embedded pages), then with an emoji to tap in Google Messages. The cookies of that account, which open far more than SMS, go into the system's keyring (GNOME, KWallet) and never into a file; on Android, they are encrypted by a key that the Keystore never lets out. For some accounts Google requires an anti-bot check: after signing in, the window opens again, or stays open, for a few seconds so that Google's own code can do it. Google can change these rules at any time, and linking may stop working. On PC, without a compatible browser or a keyring, Lazarus offers a QR code, which Google seems to have abandoned.
+- Lazarus adds no encryption to WhatsApp, Telegram, Instagram, SMS or the networks added by extensions.
+- The keys of a Lazarus account live on a single device. Losing it means losing the account. A synced device only sends and receives its Lazarus messages when the one that has the keys is open. Two accounts already created on two devices stay separate.
+- Removing a device stops the sync but doesn't erase what it already has. If it is lost, also close its sessions on each network.
+- Instagram goes through the undocumented interface of its website: checked about every 45 s, and it may stop working without warning. You sign in on Instagram's website, in a separate Chrome or Chromium window (on Android, a page inside the app), or by pasting the `sessionid` cookie.
+- The accounts of one person are grouped by hand, from the “Profile” opened at the top of a conversation. Each network keeps its own thread, in tabs.
+- MP4 videos (H.264, AAC sound) play in the app: a click downloads then plays them, 25 MB at most. So do public reels, even from a link received on another network, without going through your account.
+- The first link of a message gets a preview. It loads by itself for well-known sites; for the others, you have to click “Show the preview”, as visiting a site reveals your IP address to it.
+- Tapping the name at the top of a conversation opens the person's profile (photo, networks, handle or number), or the list of members of a group.
+- Pictures, GIFs, received stickers, profile photos and reactions work everywhere. On Android, the keyboard's GIFs and stickers are attached to the message. To WhatsApp, a GIF is sent converted to MP4, the only form it animates. Several photos or videos received at once on Instagram show one below the other. On Instagram, the text attached to a picture is sent as a second message, and editing or deleting a message isn't possible yet.
+- Voice messages can be played and recorded everywhere, fifteen minutes at most. On Telegram, attached music stays a mere mention. To Instagram, they are sent the way its website does it, which may change. Over SMS, depending on the carrier and the other phone, a voice message may not get through; old AMR recordings can be saved but not played here.
+- No encrypted groups yet, and no reception on Android when the app is closed: a call only rings there if it is still running.
+- A call shows your IP address to your contact. It takes place on the device that holds the Lazarus account, not on one linked afterwards.
 
-## Compiler
+## Building
 
-Il faut Rust 1.96 ou plus récent et `protoc` (`sudo apt install protobuf-compiler`), ainsi que les en-têtes ALSA pour le son (`sudo apt install libasound2-dev`).
+You need Rust 1.96 or later and `protoc` (`sudo apt install protobuf-compiler`), as well as the ALSA headers for sound (`sudo apt install libasound2-dev`).
 
 ```sh
-rustup target add wasm32-unknown-unknown  # pour les tests des extensions
-cargo run -- --demo        # essayer l'interface sans compte
+rustup target add wasm32-unknown-unknown  # for the extension tests
+cargo run -- --demo        # try the interface without an account
 cargo run --release
-apps/android/build-apk.sh  # APK debug (SDK, NDK et cargo-ndk requis)
+apps/android/build-apk.sh  # debug APK (SDK, NDK and cargo-ndk required)
 ```
 
-Telegram exige des identifiants gratuits, à créer sur <https://my.telegram.org> : variables `TELEGRAM_API_ID` et `TELEGRAM_API_HASH`, lues au lancement ou à la compilation (voir `.env.example`).
+Telegram requires free credentials, to create on <https://my.telegram.org>: variables `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`, read at start or at compile time (see `.env.example`).
 
-Les GIF viennent de KLIPY (Google a fermé l'accès à Tenor le 30 juin 2026), avec une clé gratuite à créer sur <https://partner.klipy.com> : chacun peut saisir la sienne dans le bouton « GIF », ou elle est fournie à tous par la variable `KLIPY_CLE`. KLIPY reçoit les mots cherchés et l'adresse IP, rien des conversations.
+GIFs come from KLIPY (Google closed access to Tenor on 30 June 2026), with a free key to create on <https://partner.klipy.com>: everyone can type their own in the “GIF” button, or it is provided to all by the `KLIPY_CLE` variable. KLIPY receives the searched words and the IP address, nothing of the conversations.
 
-## Publier
+## Publishing
 
-Chaque envoi sur `main` publie une version si les tests passent (`.github/workflows/ci.yml`) : le numéro augmente seul. « [skip ci] » dans le message du commit l'évite. Secrets de l'environnement `release` : `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASS`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, et `KLIPY_CLE` (facultatif).
+Each push to `main` publishes a version if the tests pass (`.github/workflows/ci.yml`): the number goes up by itself. “[skip ci]” in the commit message prevents it. Secrets of the `release` environment: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASS`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `KLIPY_CLE` (optional).
 
-## Relais
+## Relay
 
 ```sh
 cd server
 npm test
-npm run dev -- 8788        # relais local
+npm run dev -- 8788        # local relay
 ```
 
-Le déploiement sur Cloudflare est décrit dans `server/wrangler.toml`. L'adresse obtenue s'écrit dans `RELAIS_PUBLIC` (`crates/lazarus-chiffre/src/relais.rs`) : l'inscription ne demande alors plus que le nom. `LAZARUS_RELAIS` passe avant ; sans l'un ni l'autre, l'appli demande l'adresse.
+Deployment on Cloudflare is described in `server/wrangler.toml`. The address you get goes into `PUBLIC_RELAY` (`crates/lazarus-crypto/src/relay.rs`): signing up then only asks for a name. `LAZARUS_RELAIS` goes first; without either, the app asks for the address.
+
+## Names in French
+
+The project was first written in French. Names already stored on disk or exchanged between devices keep their original spelling (SQL tables, setting keys, relay API, `LAZARUS_*` variables), so that existing installations keep working.
 
 ## Licence
 
-AGPL-3.0-only, comme libsignal.
+AGPL-3.0-only, like libsignal.

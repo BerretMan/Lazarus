@@ -24,218 +24,229 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 /**
- * Fenêtre de l'appli. `NativeActivity` seule ne donne au clavier aucun champ de texte et ne sait pas ouvrir la galerie :
- * les deux passent par ici, le reste est dessiné par le code Rust.
+ * The app's window. `NativeActivity` alone gives the keyboard no text field and can't open the gallery: both
+ * go through here, the rest is drawn by the Rust code. The class keeps its French name (“Window”): launchers
+ * remember it, and a rename would remove the icon people placed on their home screen.
  */
 public class Fenetre extends NativeActivity {
-    private static final int CHOIX = 11;
-    private static final int MICRO = 12;
-    /** Comme `medias::MAX_ENVOI`. */
+    private static final int CHOICE = 11;
+    private static final int MIC = 12;
+    /** Same as `medias::MAX_SENDING`. */
     private static final long MAX = 100L * 1024 * 1024;
 
     static {
-        // La même bibliothèque que celle de NativeActivity : elle porte les méthodes natives ci-dessous.
+        // The same library as NativeActivity's: it carries the native methods below.
         System.loadLibrary("lazarus_android");
     }
 
-    static native void saisi(int epoque, String texte, int debut, int fin);
+    static native void typedText(int epoch, String text, int beginning, int end);
 
-    static native void valider();
+    static native void validate();
 
-    /** Les marges ont changé, il faut redessiner. */
-    static native void reveil();
+    /** The margins changed, it has to be redrawn. */
+    static native void wake();
 
-    /** Fichier copié dans le cache, ou `null` avec la raison (`null` aussi si rien n'est choisi). */
-    static native void choisi(String chemin, String erreur);
+    /** File copied to the cache, or `null` with the reason (`null` too if nothing is chosen). */
+    static native void picked(String path, String error);
 
-    /** Image donnée par le clavier : fichier copié dans le cache, ou `null` avec la raison. */
-    static native void recu(String chemin, String erreur);
+    /** Image given by the keyboard: file copied to the cache, or `null` with the reason. */
+    static native void got(String path, String error);
 
-    /** Demande de liaison lue dans un QR code. */
-    static native void demande(String texte);
+    /** Link request read in a QR code. */
+    static native void prompt(String text);
 
-    /** Réponse à la demande d'utiliser le micro. */
-    static native void micro(boolean permis);
+    /** Notification tapped: its conversation. */
+    static native void touched(String conv);
 
-    private interface Reponse {
-        void dire(String chemin, String erreur);
+    static final String CONV = "conv";
+
+    /** Answer to the request to use the microphone. */
+    static native void mic(boolean allowed);
+
+    private interface Answer {
+        void tell(String path, String error);
     }
 
-    private Champ champ;
-    private final PageWeb web = new PageWeb(this);
-    /** Bas de la fenêtre pendant que le clavier glisse, -1 sinon. */
-    volatile int basEnMouvement = -1;
-    /** Un appel a besoin du micro. */
-    private boolean appel;
-    /** L'appli est à l'écran. */
-    static volatile boolean devant;
+    private Field field;
+    private final WebPage web = new WebPage(this);
+    /** Bottom of the window while the keyboard slides, -1 otherwise. */
+    volatile int bottomMoving = -1;
+    /** A call needs the microphone. */
+    private boolean call;
+    /** The app is on screen. */
+    static volatile boolean in_front;
 
     @Override
-    protected void onCreate(Bundle etat) {
-        super.onCreate(etat);
-        champ = new Champ(this);
-        addContentView(champ, new FrameLayout.LayoutParams(1, 1));
-        View racine = getWindow().getDecorView();
-        racine.setOnApplyWindowInsetsListener((v, i) -> {
-            reveil();
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        field = new Field(this);
+        addContentView(field, new FrameLayout.LayoutParams(1, 1));
+        View root_dir = getWindow().getDecorView();
+        root_dir.setOnApplyWindowInsetsListener((v, i) -> {
+            wake();
             return v.onApplyWindowInsets(i);
         });
-        if (Build.VERSION.SDK_INT >= 30) Glissement.suivre(this, racine);
-        ouvrir(getIntent());
+        if (Build.VERSION.SDK_INT >= 30) Dragging.follow_up(this, root_dir);
+        open(getIntent());
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        devant = true;
+        in_front = true;
     }
 
     @Override
     protected void onPause() {
-        devant = false;
+        in_front = false;
         super.onPause();
     }
 
     @Override
     protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
-        ouvrir(i);
+        open(i);
     }
 
-    private static void ouvrir(Intent i) {
+    private static void open(Intent i) {
         String t = i != null && Intent.ACTION_VIEW.equals(i.getAction()) ? i.getDataString() : null;
-        if (t != null && t.length() < 4096) demande(t);
+        if (t != null && t.length() < 4096) prompt(t);
+        String c = i != null ? i.getStringExtra(CONV) : null;
+        if (c != null && c.length() < 1024) touched(c);
     }
 
     /**
-     * Android recrée parfois la fenêtre (thème du système, langue…). La boucle d'événements de winit n'en sort jamais :
-     * l'attendre figerait l'appli sur son écran de démarrage. On termine donc le processus : elle se rouvre normalement.
+     * Android sometimes creates the window again (system theme, language…). winit's event loop never gets out
+     * of it: waiting for it would freeze the app on its start screen. So we end the process: it opens again
+     * normally.
      */
     @Override
     protected void onDestroy() {
         Process.killProcess(Process.myPid());
     }
 
-    // Appelées par le code Rust, depuis son propre fil.
+    // Called by the Rust code, from its own thread.
 
-    /** Marges du système en pixels : haut, droite, bas, gauche. */
-    public int[] marges() {
+    /** System margins in pixels: top, right, bottom, left. */
+    public int[] margins() {
         WindowInsets i = getWindow().getDecorView().getRootWindowInsets();
         if (i == null) return null;
-        int bas = basEnMouvement;
+        int bottom = bottomMoving;
         return new int[] {i.getSystemWindowInsetTop(), i.getSystemWindowInsetRight(),
-                bas >= 0 ? bas : i.getSystemWindowInsetBottom(), i.getSystemWindowInsetLeft()};
+                bottom >= 0 ? bottom : i.getSystemWindowInsetBottom(), i.getSystemWindowInsetLeft()};
     }
 
-    public void ecrire(int epoque, String texte, int debut, int fin, int genre, boolean montrer) {
-        runOnUiThread(() -> champ.poser(epoque, texte, debut, fin, genre, montrer));
+    public void write(int epoch, String text, int beginning, int end, int kind, boolean show) {
+        runOnUiThread(() -> field.put_down(epoch, text, beginning, end, kind, show));
     }
 
-    public void montrerClavier() {
-        runOnUiThread(() -> champ.montrer());
+    public void showKeyboard() {
+        runOnUiThread(() -> field.show());
     }
 
-    public void cacherClavier() {
-        runOnUiThread(() -> champ.cacher());
+    public void hideKeyboard() {
+        runOnUiThread(() -> field.hide());
     }
 
-    /** Reste actif le temps de recopier ce code dans une autre appli ; `null` : c'est fini. */
-    public void garder(String code) {
+    /** Stays active for as long as it takes to copy this code into another app; `null`: it is over. */
+    public void keep(String code) {
         runOnUiThread(() -> {
-            Intent i = new Intent(this, Garde.class);
+            Intent i = new Intent(this, Guard.class);
             try {
                 if (code == null) stopService(i);
                 else startForegroundService(i.putExtra("code", code));
             } catch (RuntimeException e) {
-                // Android refuse depuis l'arrière-plan : le code reste affiché dans l'appli.
-                Log.w("lazarus", "liaison : appli non gardée active");
+                // Android refuses from the background: the code stays shown in the app.
+                Log.w("lazarus", "link: app not kept active");
             }
         });
     }
 
-    public void webOuvrir(String url) {
-        web.ouvrir(url);
+    public void webOpen(String url) {
+        web.open(url);
     }
 
-    public boolean webFermee() {
-        return web.fermee();
+    public boolean webClosed() {
+        return web.closed();
     }
 
-    public String webAdresse() {
-        return web.adresse();
+    public String webAddress() {
+        return web.address();
     }
 
     public String webCookies(String url) {
         return web.cookies(url);
     }
 
-    public String webEvaluer(String js) {
-        return web.evaluer(js);
+    public String webEvaluate(String js) {
+        return web.evaluate(js);
     }
 
-    public void webFermer() {
-        web.fermer();
+    public void webClose() {
+        web.close();
     }
 
-    /** `null` si le Keystore refuse. */
-    public String sceller(String clair) {
+    /** `null` if the Keystore refuses. */
+    public String seal(String plain) {
         try {
-            return Coffre.sceller(clair);
+            return Vault.seal(plain);
         } catch (java.security.GeneralSecurityException | IOException | RuntimeException e) {
-            Log.w("lazarus", "coffre : chiffrement refusé, " + e.getClass().getSimpleName());
+            Log.w("lazarus", "vault: encryption refused, " + e.getClass().getSimpleName());
             return null;
         }
     }
 
-    public String desceller(String scelle) {
+    public String unseal(String sealed) {
         try {
-            return Coffre.ouvrir(scelle);
+            return Vault.open(sealed);
         } catch (java.security.GeneralSecurityException | IOException | RuntimeException e) {
-            Log.w("lazarus", "coffre : lecture refusée, " + e.getClass().getSimpleName());
+            Log.w("lazarus", "vault: reading refused, " + e.getClass().getSimpleName());
             return null;
         }
     }
 
-    /** Vrai si le micro est déjà permis ; sinon le demande, et la réponse arrive par `micro`. */
-    public boolean demanderMicro() {
+    /**
+     * True if the microphone is already allowed; otherwise asks for it, and the answer comes through `mic`.
+     */
+    public boolean askMic() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) return true;
-        runOnUiThread(() -> requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, MICRO));
+        runOnUiThread(() -> requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, MIC));
         return false;
     }
 
     @Override
-    public void onRequestPermissionsResult(int demande, String[] noms, int[] reponses) {
-        super.onRequestPermissionsResult(demande, noms, reponses);
-        // Relu plutôt que déduit : une demande interrompue revient sans réponse.
-        if (demande != MICRO) return;
-        micro(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED);
-        // Au premier appel, le service attendait cet accord pour démarrer.
-        if (appel) garderMicro(true);
+    public void onRequestPermissionsResult(int prompt, String[] names, int[] answers) {
+        super.onRequestPermissionsResult(prompt, names, answers);
+        // Read again rather than deduced: an interrupted request comes back without an answer.
+        if (prompt != MIC) return;
+        mic(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED);
+        // At the first call, the service was waiting for this agreement to start.
+        if (call) keepMic(true);
     }
 
-    /** Un appel commence ou se termine. */
-    public void garderMicro(boolean oui) {
+    /** A call starts or ends. */
+    public void keepMic(boolean yes) {
         runOnUiThread(() -> {
-            appel = oui;
-            Intent i = new Intent(this, Ligne.class);
+            call = yes;
+            Intent i = new Intent(this, Line.class);
             try {
-                if (!oui) stopService(i);
+                if (!yes) stopService(i);
                 else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startForegroundService(i);
             } catch (RuntimeException e) {
-                Log.w("lazarus", "appel : appli non gardée active");
+                Log.w("lazarus", "call: app not kept active");
             }
         });
     }
 
-    /** 0 : images ; 1 : images et vidéos ; 2 : n'importe quel fichier. */
-    public void choisir(int quoi) {
-        boolean videos = quoi == 1;
+    /** 0: images; 1: images and videos; 2: any file. */
+    public void pick(int what_part) {
+        boolean videos = what_part == 1;
         runOnUiThread(() -> {
             Intent i;
-            if (quoi == 2) {
+            if (what_part == 2) {
                 i = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
             } else if (Build.VERSION.SDK_INT >= 33) {
-                // Sélecteur du système : aucune permission à demander, l'appli ne reçoit que le fichier choisi.
+                // System picker: no permission to ask for, the app only receives the chosen file.
                 i = new Intent(MediaStore.ACTION_PICK_IMAGES);
                 if (!videos) i.setType("image/*");
             } else {
@@ -243,50 +254,50 @@ public class Fenetre extends NativeActivity {
                 if (videos) i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"image/*", "video/*"});
             }
             try {
-                startActivityForResult(i, CHOIX);
+                startActivityForResult(i, CHOICE);
             } catch (RuntimeException e) {
-                choisi(null, quoi == 2 ? "Aucun gestionnaire de fichiers sur cet appareil." : "Aucune galerie sur cet appareil.");
+                picked(null, what_part == 2 ? "No file manager on this device." : "No gallery on this device.");
             }
         });
     }
 
     @Override
-    protected void onActivityResult(int demande, int resultat, Intent donnees) {
-        super.onActivityResult(demande, resultat, donnees);
-        if (demande != CHOIX) return;
-        Uri u = resultat == Activity.RESULT_OK && donnees != null ? donnees.getData() : null;
+    protected void onActivityResult(int prompt, int outcome, Intent data) {
+        super.onActivityResult(prompt, outcome, data);
+        if (prompt != CHOICE) return;
+        Uri u = outcome == Activity.RESULT_OK && data != null ? data.getData() : null;
         if (u == null) {
-            choisi(null, null);
+            picked(null, null);
             return;
         }
-        new Thread(() -> prendre(u, Fenetre::choisi)).start();
+        new Thread(() -> take(u, Fenetre::picked)).start();
     }
 
-    /** `fin` : rend au clavier l'accès au fichier. */
-    void recevoir(Uri u, Runnable fin) {
+    /** `end`: gives the access to the file back to the keyboard. */
+    void receive(Uri u, Runnable end) {
         new Thread(() -> {
-            prendre(u, Fenetre::recu);
-            fin.run();
+            take(u, Fenetre::got);
+            end.run();
         }).start();
     }
 
-    private void prendre(Uri u, Reponse r) {
+    private void take(Uri u, Answer r) {
         File f = null;
         try {
             f = File.createTempFile("choix", null, getCacheDir());
-            copier(u, f);
-            r.dire(f.getPath(), null);
+            copy_it(u, f);
+            r.tell(f.getPath(), null);
         } catch (IOException | RuntimeException e) {
             if (f != null) f.delete();
-            r.dire(null, e instanceof TropGros ? "Fichier trop gros : 100 Mo au plus." : "Fichier illisible.");
+            r.tell(null, e instanceof TooBig ? "The file is too big: 100 MB at most." : "The file can't be read.");
         }
     }
 
-    private static final class TropGros extends IOException {}
+    private static final class TooBig extends IOException {}
 
-    private void copier(Uri u, File f) throws IOException {
+    private void copy_it(Uri u, File f) throws IOException {
         String type = getContentResolver().getType(u);
-        // Format des photos de bien des téléphones, que ni l'appli ni les réseaux ne lisent.
+        // Format of the photos of many phones, which neither the app nor the networks can read.
         if (type != null && (type.startsWith("image/hei") || type.equals("image/avif"))) {
             Bitmap b;
             if (Build.VERSION.SDK_INT >= 28) {
@@ -309,7 +320,7 @@ public class Fenetre extends NativeActivity {
             long total = 0;
             for (int n; (n = e.read(t)) > 0; ) {
                 total += n;
-                if (total > MAX) throw new TropGros();
+                if (total > MAX) throw new TooBig();
                 s.write(t, 0, n);
             }
         }

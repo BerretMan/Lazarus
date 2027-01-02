@@ -5,32 +5,33 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Lazarus : interface egui partagée PC / Android"
+description = "Lazarus: egui interface shared by PC and Android"
 
 [dependencies]
-lazarus-appel.workspace = true
+lazarus-call.workspace = true
 lazarus-core.workspace = true
-lazarus-vocal.workspace = true
+lazarus-voice.workspace = true
 eframe.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 log.workspace = true
 unicode-normalization = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-# Les « GIF » de WhatsApp et de Telegram sont des MP4 H.264 muets.
+# The “GIFs” of WhatsApp and Telegram are silent H.264 MP4s.
 openh264 = "0.9"
 re_mp4 = "0.6"
 qrcode = { version = "0.15", default-features = false }
-# Dessin des emojis : police vectorielle COLRv1 lue par skrifa (celui d'egui), peinte par tiny-skia.
+# Drawing of emojis: COLRv1 vector font read by skrifa (egui's), painted by tiny-skia.
 skrifa = "0.42"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 cpal = { version = "0.18", default-features = false }
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-# Sélecteur de fichiers du bureau (portail XDG).
+# File picker of the desktop (XDG portal).
 rfd = "0.18"
-# Coller une image, y compris sous Wayland.
+# Pasting an image, including under Wayland.
 arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 
 [dev-dependencies]

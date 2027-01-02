@@ -2333,6 +2333,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "extension-matrix"
+version = "1.0.0"
+dependencies = [
+ "lazarus-extension",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4137,42 +4144,42 @@ dependencies = [
 
 [[package]]
 name = "lazarus"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "eframe",
  "env_logger",
  "lazarus-core",
- "lazarus-reseaux",
+ "lazarus-networks",
  "lazarus-ui",
  "tokio",
 ]
 
 [[package]]
 name = "lazarus-android"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "android-activity",
  "android_logger",
  "eframe",
  "jni 0.22.5",
- "lazarus-appel",
+ "lazarus-call",
  "lazarus-core",
- "lazarus-reseaux",
+ "lazarus-networks",
  "lazarus-ui",
  "log",
  "tokio",
 ]
 
 [[package]]
-name = "lazarus-appel"
-version = "0.5.1"
+name = "lazarus-call"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "cpal",
  "getrandom 0.3.4",
  "iroh",
  "lazarus-core",
- "lazarus-vocal",
+ "lazarus-voice",
  "log",
  "opus",
  "serde_json",
@@ -4181,8 +4188,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazarus-chiffre"
-version = "0.5.1"
+name = "lazarus-core"
+version = "0.6.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs",
+ "extension-latex",
+ "extension-matrix",
+ "flate2",
+ "getrandom 0.3.4",
+ "lazarus-extension",
+ "log",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tokio",
+ "tokio-rustls",
+ "unicode-normalization",
+ "wasmi",
+ "wat",
+ "webpki-roots",
+]
+
+[[package]]
+name = "lazarus-crypto"
+version = "0.6.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
@@ -4203,39 +4236,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazarus-core"
-version = "0.5.1"
+name = "lazarus-extension"
+version = "0.6.0"
 dependencies = [
- "base64 0.22.1",
- "dirs",
- "extension-latex",
- "flate2",
- "getrandom 0.3.4",
- "lazarus-extension",
- "log",
- "reqwest 0.13.5",
- "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tar",
- "tokio",
- "tokio-rustls",
- "unicode-normalization",
- "wasmi",
- "wat",
- "webpki-roots",
 ]
 
 [[package]]
-name = "lazarus-extension"
-version = "0.5.1"
-
-[[package]]
-name = "lazarus-reseaux"
-version = "0.5.1"
+name = "lazarus-networks"
+version = "0.6.0"
 dependencies = [
  "aes 0.9.4",
+ "base64 0.22.1",
  "cbc",
  "futures-util",
  "getrandom 0.3.4",
@@ -4244,10 +4257,10 @@ dependencies = [
  "grammers-mtsender",
  "grammers-session",
  "image",
- "lazarus-chiffre",
  "lazarus-core",
- "lazarus-synchro",
- "lazarus-vocal",
+ "lazarus-crypto",
+ "lazarus-sync",
+ "lazarus-voice",
  "log",
  "mp4",
  "openh264",
@@ -4262,8 +4275,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazarus-synchro"
-version = "0.5.1"
+name = "lazarus-sync"
+version = "0.6.0"
 dependencies = [
  "getrandom 0.3.4",
  "iroh",
@@ -4277,7 +4290,7 @@ dependencies = [
 
 [[package]]
 name = "lazarus-ui"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -4285,11 +4298,12 @@ dependencies = [
  "eframe",
  "extension-latex",
  "image",
- "lazarus-appel",
+ "lazarus-call",
  "lazarus-core",
- "lazarus-vocal",
+ "lazarus-voice",
  "log",
  "openh264",
+ "pulldown-cmark",
  "qrcode",
  "re_mp4",
  "rfd",
@@ -4301,8 +4315,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazarus-vocal"
-version = "0.5.1"
+name = "lazarus-voice"
+version = "0.6.0"
 dependencies = [
  "ogg",
  "opus",
@@ -6582,6 +6596,17 @@ checksum = "6f42ea446cab60335f76979ec15e12619a2165b5ae2c12166bef27d283a9fadf"
 dependencies = [
  "idna",
  "psl-types",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]

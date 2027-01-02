@@ -1,8 +1,7 @@
-//! Presse-papiers système fourni par l'hôte (Android : `ClipboardManager` via JNI).
+//! System clipboard provided by the host (Android: `ClipboardManager` through JNI).
 //!
-//! Sur Android en `NativeActivity`, il n'y a pas d'`InputConnection` : le « Coller » du clavier
-//! ne parvient jamais à l'appli et egui-winit n'a pas de presse-papiers. L'appli affiche donc sa
-//! propre pastille « COLLER » et renvoie elle-même les copies d'egui vers le système.
+//! On Android with `NativeActivity`, there is no `InputConnection`: the keyboard's “Paste” never reaches the app and
+//! egui-winit has no clipboard. So the app shows its own “Paste” badge and sends egui's copies to the system itself.
 use std::sync::OnceLock;
 
 type Get = Box<dyn Fn() -> Option<String> + Send + Sync>;
@@ -13,7 +12,7 @@ pub fn set_provider(get: impl Fn() -> Option<String> + Send + Sync + 'static, se
     let _ = PROVIDER.set((Box::new(get), Box::new(set)));
 }
 
-/// Vrai si l'hôte fournit son propre presse-papiers (Android).
+/// True if the host provides its own clipboard (Android).
 pub fn native() -> bool {
     PROVIDER.get().is_some()
 }

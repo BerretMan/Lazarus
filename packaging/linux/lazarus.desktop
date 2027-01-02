@@ -2,12 +2,14 @@
 Type=Application
 Version=1.0
 Name=Lazarus
-GenericName=Messagerie
-Comment=Toutes vos messageries, et des messages chiffrés de bout en bout
+GenericName=Messaging
+GenericName[fr]=Messagerie
+Comment=All your messaging apps, and end-to-end encrypted messages
+Comment[fr]=Toutes vos messageries, et des messages chiffrés de bout en bout
 Exec=lazarus
 Icon=lazarus
 Terminal=false
 Categories=Network;InstantMessaging;
-Keywords=message;chat;whatsapp;telegram;signal;chiffré;
+Keywords=message;chat;whatsapp;telegram;signal;encrypted;
 StartupWMClass=lazarus
 StartupNotify=true

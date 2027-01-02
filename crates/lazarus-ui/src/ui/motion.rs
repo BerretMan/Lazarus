@@ -1,14 +1,14 @@
-//! Mouvement : ressorts pilotés par la vélocité, interruptibles, désactivables (Reduce Motion).
+//! Motion: springs driven by velocity, interruptible, that can be turned off (Reduce Motion).
 //!
-//! Principes (HIG `motion.md › Let people cancel motion`, `accessibility.md › Reduce Motion`) :
-//! - un changement de cible en cours de route CONSERVE la vitesse : pas de saut, pas de file d'attente ;
-//! - le retour d'appui est immédiat (même frame que le `pointer-down`), le relâchement ne bloque rien ;
-//! - si l'utilisateur demande moins de mouvement, tout passe directement à la valeur cible.
+//! Principles (HIG `motion.md › Let people cancel motion`, `accessibility.md › Reduce Motion`):
+//! - a change of target on the way KEEPS the velocity: no jump, no queue;
+//! - the response to a press is immediate (same frame as the `pointer-down`), the release blocks nothing;
+//! - if the user asks for less motion, everything goes straight to the target value.
 
 use eframe::egui::{Context, Id};
 use std::sync::OnceLock;
 
-/// Raideur / amortissement : ζ ≈ 0,9 (un soupçon de rebond, jamais de flottement), ~140 ms.
+/// Stiffness / damping: ζ ≈ 0.9 (a hint of bounce, never floaty), ~140 ms.
 const STIFFNESS: f32 = 900.0;
 const DAMPING: f32 = 54.0;
 const SUBSTEP: f32 = 1.0 / 240.0;
@@ -20,8 +20,8 @@ struct Spring {
     init: bool,
 }
 
-/// `true` si l'utilisateur a demandé moins d'animations (`LAZARUS_REDUCE_MOTION=1`
-/// ou GNOME : `enable-animations=false`). Évalué une seule fois.
+/// `true` if the user asked for fewer animations (`LAZARUS_REDUCE_MOTION=1` or GNOME: `enable-animations=false`).
+/// Evaluated only once.
 pub fn reduced() -> bool {
     static R: OnceLock<bool> = OnceLock::new();
     *R.get_or_init(|| {
@@ -46,8 +46,8 @@ fn system_reduced() -> bool {
     false
 }
 
-/// Avance le ressort `id` vers `target` et renvoie sa position. Demande un nouveau rendu
-/// tant que le ressort n'est pas au repos (et seulement dans ce cas).
+/// Moves the spring `id` towards `target` and returns its position. Asks for a new rendering as long as the spring
+/// isn't at rest (and only then).
 pub fn spring(ctx: &Context, id: Id, target: f32) -> f32 {
     if reduced() {
         return target;
@@ -75,7 +75,7 @@ pub fn spring(ctx: &Context, id: Id, target: f32) -> f32 {
     s.x
 }
 
-/// Même chose, mais en forçant la position (appui : réponse visible dans la frame même).
+/// Same thing, but forcing the position (press: response visible in the very same frame).
 pub fn snap_at_least(ctx: &Context, id: Id, min: f32) {
     if reduced() {
         return;
@@ -88,9 +88,8 @@ pub fn snap_at_least(ctx: &Context, id: Id, min: f32) {
     }
 }
 
-/// Retour tactile d'un élément cliquable : `(survol, appui)` entre 0 et 1.
-/// L'appui répond dès le `pointer-down` ; l'action, elle, reste au relâchement
-/// (on peut annuler en sortant de la cible).
+/// Tactile feedback of a clickable item: `(hover, press)` between 0 and 1. The press responds from the `pointer-down`;
+/// the action stays at the release (it can be cancelled by leaving the target).
 pub fn press(ctx: &Context, id: Id, hovered: bool, down: bool) -> (f32, f32) {
     let hid = id.with("hov");
     let pid = id.with("prs");

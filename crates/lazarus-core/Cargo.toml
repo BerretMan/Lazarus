@@ -5,10 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Lazarus : modèle, base locale et contrat des connecteurs, sans interface"
+description = "Lazarus: model, local database and contract of the connectors, without an interface"
 
 [dependencies]
 extension-latex.workspace = true
+extension-matrix.workspace = true
 lazarus-extension.workspace = true
 base64 = "0.22"
 reqwest.workspace = true
@@ -21,12 +22,12 @@ tokio-rustls.workspace = true
 webpki-roots.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# Bac à sable des extensions : interpréteur en Rust pur, le même sur PC et Android.
+# Sandbox of the extensions: interpreter in pure Rust, the same on PC and Android.
 wasmi = { version = "2.0.6", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 dirs.workspace = true
-# Mise à jour sur PC : contrôle et extraction de l'archive.
+# Update on PC: check and extraction of the archive.
 sha2 = "0.10"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }

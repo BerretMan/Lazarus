@@ -1,21 +1,21 @@
-//! Cœur de Lazarus : aucune interface, aucune hypothèse sur le système.
-pub mod appel;
+//! Heart of Lazarus: no interface, no assumption about the system.
 pub mod base;
-pub mod connecteur;
+pub mod call;
+pub mod connector;
 pub mod demo;
-pub mod dossiers;
+pub mod driver;
 pub mod extensions;
+pub mod folders;
 pub mod gifs;
 pub mod hub;
 pub mod invitation;
-pub mod liens;
-pub mod maj;
+pub mod links;
 pub mod medias;
-pub mod modele;
+pub mod model;
 pub mod net;
-pub mod personnes;
-pub mod pilote;
+pub mod persons;
 pub mod platform;
 pub mod supervision;
-pub mod synchro;
+pub mod sync;
 pub mod ticket;
+pub mod upgrade;

@@ -1,0 +1,14 @@
+[package]
+name = "lazarus-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Lazarus: voice messages, from sound to file and back"
+
+[dependencies]
+opus = "0.4"
+ogg = "0.9"
+# Without Opus: `opus` reads it. The rest comes from Instagram (AAC) and SMS.
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }

@@ -1,30 +1,29 @@
-//! TLS et clients HTTP.
+//! TLS and HTTP clients.
 //!
-//! Le programme embarque deux moteurs de chiffrement : `aws-lc-rs` (reqwest) et `ring` (autres bibliothèques).
-//! Rustls ne peut alors plus choisir seul un fournisseur par défaut et *panique* au premier
-//! `ClientConfig::builder()` ; avec `panic = "abort"` (release) l'appli se ferme aussitôt.
-//! On impose donc explicitement `aws-lc-rs`, ici, pour tout le monde.
+//! The program embeds two encryption engines: `aws-lc-rs` (reqwest) and `ring` (other libraries). Rustls can then no
+//! longer choose a default provider by itself and *panics* at the first `ClientConfig::builder()`; with `panic =
+//! "abort"` (release) the app closes at once. So we explicitly impose `aws-lc-rs`, here, for everyone.
 use std::sync::{Arc, Once};
 use tokio_rustls::rustls;
 
-/// Installe `aws-lc-rs` comme fournisseur par défaut du processus (idempotent).
-/// À appeler au démarrage ; les fonctions de ce module l'appellent aussi par sécurité.
+/// Installs `aws-lc-rs` as the default provider of the process (idempotent). To be called at start; the functions of
+/// this module also call it to be safe.
 pub fn crypto_init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        // `Err` = un autre code a déjà installé un fournisseur : très bien.
+        // `Err` = other code has already installed a provider: very well.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
-/// Configuration TLS cliente avec les racines `webpki-roots` (HTTP sur Android où
-/// le vérificateur « plateforme » exigerait du code Java absent de l'APK).
+/// TLS client configuration with the `webpki-roots` roots (HTTP on Android, where the “platform” verifier would require
+/// Java code missing from the APK).
 pub fn tls_client_config() -> rustls::ClientConfig {
     crypto_init();
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
-        .expect("versions TLS par défaut")
+        .expect("default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
 }

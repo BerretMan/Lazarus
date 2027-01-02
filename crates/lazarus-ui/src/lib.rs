@@ -1,12 +1,12 @@
-//! Interface partagée PC / Android.
+//! Interface shared by PC and Android.
 pub mod app;
-pub mod clavier;
 pub mod clipboard;
-pub mod decodage;
-pub mod fichiers;
+pub mod decoding;
+pub mod files;
 pub mod insets;
-mod lecteur;
-pub mod maj;
+pub mod keyboard;
 pub mod notify;
+mod player;
 pub mod sysprefs;
 pub mod ui;
+pub mod upgrade;

@@ -1,30 +1,30 @@
-//! Ticket de contact, montré en QR ou copié : où déposer un message, et l'empreinte de la clé attendue.
+//! Contact ticket, shown as a QR code or copied: where to drop a message, and the fingerprint of the expected key.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 
-pub const PREFIXE: &str = "lazarus1:";
-pub const MAX_NOM: usize = 40;
+pub const PREFIX: &str = "lazarus1:";
+pub const MAX_NAME: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ticket {
-    pub relais: String,
-    pub boite: [u8; 16],
-    /// Autorise à déposer dans cette boîte.
-    pub depot: [u8; 32],
-    /// SHA-256 de la clé d'identité : le relais ne peut donc pas en fournir une autre.
-    pub empreinte: [u8; 32],
-    pub nom: String,
+    pub relay: String,
+    pub mailbox: [u8; 16],
+    /// Allows dropping in this mailbox.
+    pub repository: [u8; 32],
+    /// SHA-256 of the identity key: so the relay can't provide another one.
+    pub fingerprint: [u8; 32],
+    pub name: String,
 }
 
-/// Nom affichable : sans caractère de contrôle ni d'inversion de sens, borné.
-pub fn nettoyer_nom(s: &str) -> String {
-    let interdit =
+/// Displayable name: without control characters or reversed direction, bounded.
+pub fn clean_name(s: &str) -> String {
+    let forbidden =
         |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
-    let s: String = s.chars().filter(|c| !interdit(*c)).collect();
-    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NOM).collect::<String>().trim().to_string()
+    let s: String = s.chars().filter(|c| !forbidden(*c)).collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NAME).collect::<String>().trim().to_string()
 }
 
-/// HTTPS obligatoire, sauf vers sa propre machine (essais).
-pub fn relais_valide(u: &str) -> Option<String> {
+/// HTTPS mandatory, except towards one's own machine (tests).
+pub fn valid_relay(u: &str) -> Option<String> {
     let u = u.trim().trim_end_matches('/');
     let url = reqwest::Url::parse(u).ok()?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
@@ -40,38 +40,38 @@ pub fn relais_valide(u: &str) -> Option<String> {
 }
 
 impl Ticket {
-    /// Identifiant du contact : celui de sa conversation Lazarus.
+    /// Identifier of the contact: that of their Lazarus conversation.
     pub fn contact(&self) -> String {
-        self.empreinte.iter().map(|b| format!("{b:02x}")).collect()
+        self.fingerprint.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    pub fn ecrire(&self) -> String {
-        let nom = nettoyer_nom(&self.nom);
-        let mut b = Vec::with_capacity(81 + nom.len() + self.relais.len());
-        b.extend(self.boite);
-        b.extend(self.depot);
-        b.extend(self.empreinte);
-        b.push(nom.len() as u8); // 40 caractères : 160 octets au plus
-        b.extend(nom.as_bytes());
-        b.extend(self.relais.as_bytes());
-        format!("{PREFIXE}{}", B64.encode(b))
+    pub fn write(&self) -> String {
+        let name = clean_name(&self.name);
+        let mut b = Vec::with_capacity(81 + name.len() + self.relay.len());
+        b.extend(self.mailbox);
+        b.extend(self.repository);
+        b.extend(self.fingerprint);
+        b.push(name.len() as u8); // 40 characters: 160 bytes at most
+        b.extend(name.as_bytes());
+        b.extend(self.relay.as_bytes());
+        format!("{PREFIX}{}", B64.encode(b))
     }
 
-    pub fn lire(s: &str) -> Option<Self> {
-        // Une messagerie peut couper le ticket en plusieurs lignes.
+    pub fn read(s: &str) -> Option<Self> {
+        // A messaging app may cut the ticket into several lines.
         let s: String = s.split_whitespace().collect();
         if s.len() > 1000 {
             return None;
         }
-        let b = B64.decode(s.strip_prefix(PREFIXE)?).ok()?;
-        let (boite, r) = b.split_first_chunk::<16>()?;
-        let (depot, r) = r.split_first_chunk::<32>()?;
-        let (empreinte, r) = r.split_first_chunk::<32>()?;
+        let b = B64.decode(s.strip_prefix(PREFIX)?).ok()?;
+        let (mailbox, r) = b.split_first_chunk::<16>()?;
+        let (repository, r) = r.split_first_chunk::<32>()?;
+        let (fingerprint, r) = r.split_first_chunk::<32>()?;
         let (n, r) = r.split_first()?;
-        let (nom, relais) = r.split_at_checked(*n as usize)?;
-        let nom = nettoyer_nom(std::str::from_utf8(nom).ok()?);
-        let relais = relais_valide(std::str::from_utf8(relais).ok()?)?;
-        (!nom.is_empty()).then_some(Self { relais, boite: *boite, depot: *depot, empreinte: *empreinte, nom })
+        let (name, relay) = r.split_at_checked(*n as usize)?;
+        let name = clean_name(std::str::from_utf8(name).ok()?);
+        let relay = valid_relay(std::str::from_utf8(relay).ok()?)?;
+        (!name.is_empty()).then_some(Self { relay, mailbox: *mailbox, repository: *repository, fingerprint: *fingerprint, name })
     }
 }
 
@@ -80,31 +80,31 @@ mod tests {
     use super::*;
 
     fn t() -> Ticket {
-        Ticket { relais: "https://relais.example".into(), boite: [1; 16], depot: [2; 32], empreinte: [3; 32], nom: "Zoé".into() }
+        Ticket { relay: "https://relais.example".into(), mailbox: [1; 16], repository: [2; 32], fingerprint: [3; 32], name: "Zoé".into() }
     }
 
     #[test]
-    fn aller_retour() {
-        let s = t().ecrire();
-        assert_eq!(Ticket::lire(&s), Some(t()));
-        assert_eq!(Ticket::lire(&format!(" {}\n{} ", &s[..50], &s[50..])), Some(t()));
+    fn round_trip() {
+        let s = t().write();
+        assert_eq!(Ticket::read(&s), Some(t()));
+        assert_eq!(Ticket::read(&format!(" {}\n{} ", &s[..50], &s[50..])), Some(t()));
     }
 
     #[test]
-    fn tickets_refuses() {
-        let s = t().ecrire();
+    fn tickets_refused() {
+        let s = t().write();
         for n in 0..90 {
-            assert!(Ticket::lire(&s[..n]).is_none(), "tronqué à {n}");
+            assert!(Ticket::read(&s[..n]).is_none(), "truncated to {n}");
         }
         for r in ["http://relais.example", "https://a:b@relais.example", "https://relais.example/x", "ftp://localhost", "x"] {
-            assert!(Ticket::lire(&Ticket { relais: r.into(), ..t() }.ecrire()).is_none(), "{r}");
+            assert!(Ticket::read(&Ticket { relay: r.into(), ..t() }.write()).is_none(), "{r}");
         }
-        assert!(relais_valide("http://127.0.0.1:8788/").is_some());
+        assert!(valid_relay("http://127.0.0.1:8788/").is_some());
     }
 
     #[test]
-    fn nom_nettoye() {
-        assert_eq!(nettoyer_nom("  A\u{202e}li\n ce "), "Ali ce");
-        assert_eq!(nettoyer_nom(&"é".repeat(99)).chars().count(), MAX_NOM);
+    fn cleaned_name() {
+        assert_eq!(clean_name("  A\u{202e}li\n ce "), "Ali ce");
+        assert_eq!(clean_name(&"é".repeat(99)).chars().count(), MAX_NAME);
     }
 }

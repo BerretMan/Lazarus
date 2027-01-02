@@ -1,30 +1,33 @@
-pub mod appareils;
-pub mod appel;
-pub mod comptes;
+pub mod accounts;
+pub mod call;
+pub mod chat;
+pub mod devices;
 pub mod emoji;
 pub mod extensions;
-pub mod fiche;
-pub mod fil;
-pub mod galerie;
+pub mod fonts;
+pub mod gallery;
 pub mod gifs;
-pub mod icone;
-pub mod liste;
+pub mod icon;
+pub mod list;
+pub mod markdown;
 pub mod motion;
-pub mod parametres;
-pub mod polices;
+pub mod pictograms;
+pub mod profile;
 pub mod qr;
+pub mod settings;
 pub mod theme;
-pub mod vocal;
+mod tint;
+pub mod voice_note;
 
 use eframe::egui::{self, Color32};
-use lazarus_core::modele::Reseau;
+use lazarus_core::model::Network;
 
-/// Teinte du texte d'un réseau : seul Lazarus a la sienne, les autres restent neutres, leur icône suffit.
-pub fn couleur(r: Reseau) -> Color32 {
-    if r.chiffre() { theme::SCEAU() } else { theme::MUTED() }
+/// Hue of a network's text: only Lazarus has its own, the others stay neutral, their icon is enough.
+pub fn color_of(r: Network) -> Color32 {
+    if r.encrypted() { theme::SEAL_COLOR() } else { theme::MUTED() }
 }
 
-/// Texte sur une ligne, emojis en couleur, terminé par « … » s'il dépasse `large`.
-pub fn tronque(p: &egui::Painter, t: &str, police: egui::FontId, c: Color32, large: f32) -> emoji::Texte {
-    emoji::texte(p.ctx(), t, police, c, egui::text::TextWrapping::truncate_at_width(large.max(0.0)))
+/// Text on one line, emojis in colour, ending with “…” if it exceeds `wide`.
+pub fn truncated(p: &egui::Painter, t: &str, font: egui::FontId, c: Color32, wide: f32) -> emoji::Text {
+    emoji::text(p.ctx(), t, font, c, egui::text::TextWrapping::truncate_at_width(wide.max(0.0)))
 }

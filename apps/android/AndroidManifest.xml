@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="fr.lazarus.app">
-    <!-- versionCode / versionName : injectés par build-apk.sh depuis Cargo.toml. -->
+    <!-- versionCode / versionName: injected by build-apk.sh from Cargo.toml. -->
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <!-- Appels : le micro n'est demandé qu'au premier appel. -->
+    <!-- Calls: the microphone is only asked for at the first call. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
-    <!-- allowBackup=false : les clés de chiffrement et les sessions ne partent pas dans la sauvegarde Google. -->
+    <!-- allowBackup=false: encryption keys and sessions don't leave in Google's backup. -->
     <application
         android:label="Lazarus"
         android:icon="@drawable/ic_lazarus"
@@ -29,7 +29,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- QR code d'un autre appareil, lu par l'appareil photo. Il ne donne accès à rien sans le code à six chiffres. -->
+            <!-- QR code of another device, read by the camera. It gives access to nothing without the six-digit code. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -38,8 +38,8 @@
             </intent-filter>
         </activity>
         <receiver android:name="fr.lazarus.app.Notif" android:exported="false" />
-        <!-- Trois minutes au plus : le temps de recopier un code dans WhatsApp. -->
-        <service android:name="fr.lazarus.app.Garde" android:exported="false" android:foregroundServiceType="shortService" />
-        <service android:name="fr.lazarus.app.Ligne" android:exported="false" android:foregroundServiceType="microphone" />
+        <!-- Three minutes at most: the time to copy a code into WhatsApp. -->
+        <service android:name="fr.lazarus.app.Guard" android:exported="false" android:foregroundServiceType="shortService" />
+        <service android:name="fr.lazarus.app.Line" android:exported="false" android:foregroundServiceType="microphone" />
     </application>
 </manifest>

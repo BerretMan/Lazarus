@@ -1,29 +1,30 @@
 [workspace]
 resolver = "3"
-members = ["crates/lazarus-appel", "crates/lazarus-chiffre", "crates/lazarus-core", "crates/lazarus-extension", "crates/lazarus-reseaux", "crates/lazarus-synchro", "crates/lazarus-ui", "crates/lazarus-vocal", "apps/desktop", "apps/android", "extensions/latex"]
+members = ["crates/lazarus-call", "crates/lazarus-crypto", "crates/lazarus-core", "crates/lazarus-extension", "crates/lazarus-networks", "crates/lazarus-sync", "crates/lazarus-ui", "crates/lazarus-voice", "apps/desktop", "apps/android", "extensions/latex", "extensions/matrix"]
 default-members = ["apps/desktop"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.96"
 license = "AGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
-lazarus-appel = { path = "crates/lazarus-appel" }
-lazarus-chiffre = { path = "crates/lazarus-chiffre" }
+lazarus-call = { path = "crates/lazarus-call" }
+lazarus-crypto = { path = "crates/lazarus-crypto" }
 lazarus-core = { path = "crates/lazarus-core" }
 extension-latex = { path = "extensions/latex" }
+extension-matrix = { path = "extensions/matrix" }
 lazarus-extension = { path = "crates/lazarus-extension" }
-lazarus-reseaux = { path = "crates/lazarus-reseaux" }
-lazarus-synchro = { path = "crates/lazarus-synchro" }
+lazarus-networks = { path = "crates/lazarus-networks" }
+lazarus-sync = { path = "crates/lazarus-sync" }
 lazarus-ui = { path = "crates/lazarus-ui" }
-lazarus-vocal = { path = "crates/lazarus-vocal" }
+lazarus-voice = { path = "crates/lazarus-voice" }
 eframe = { version = "0.35.0", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["cookies", "rustls", "form", "json"] }
-# 0.43 et pas plus : `whatsapp-rust` impose libsqlite3-sys 0.40, et un binaire n'accepte qu'un seul SQLite.
+# 0.43 and no more: `whatsapp-rust` imposes libsqlite3-sys 0.40, and a binary only accepts a single SQLite.
 rusqlite = { version = "0.43", features = ["bundled"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
 serde = { version = "1", features = ["derive"] }
@@ -41,14 +42,14 @@ debug = "line-tables-only"
 [profile.release]
 opt-level = 3
 strip = true
-# `unwind` (Cydera : `abort`) : une panique dans un connecteur ne doit pas fermer toute l'appli.
+# `unwind`: a panic in a connector must not close the whole app.
 panic = "unwind"
 
 [patch.crates-io]
-# Un champ ajouté pour la liaison par compte Google : voir vendor/gmessages-proto/LAZARUS.md.
+# One field added for linking through a Google account: see vendor/gmessages-proto/LAZARUS.md.
 gmessages-proto = { path = "vendor/gmessages-proto" }
 
-# Sans optimisation, le traitement du son des appels ne tient pas le temps réel.
+# Without optimisation, the audio processing of calls doesn't keep up with real time.
 [profile.dev.package.opusic-sys]
 opt-level = 3
 
@@ -76,5 +77,5 @@ opt-level = 3
 [profile.dev.package.wasmi]
 opt-level = 3
 
-[profile.dev.package.lazarus-appel]
+[profile.dev.package.lazarus-call]
 opt-level = 3

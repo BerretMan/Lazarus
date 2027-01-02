@@ -1,6 +1,5 @@
-//! Marges système (barre d'état, barre de navigation, encoche, clavier).
-//! L'hôte (Android) fournit une fonction qui les renvoie en pixels physiques
-//! `[haut, droite, bas, gauche]` ; `App::raw_input_hook` les transmet à egui.
+//! System margins (status bar, navigation bar, notch, keyboard). The host (Android) provides a function that returns
+//! them in physical pixels `[top, right, bottom, left]`; `App::raw_input_hook` passes them on to egui.
 use std::sync::OnceLock;
 
 type Provider = Box<dyn Fn() -> [f32; 4] + Send + Sync>;

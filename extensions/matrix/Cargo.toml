@@ -1,0 +1,15 @@
+[package]
+name = "extension-matrix"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Lazarus extension: adds the Matrix network"
+
+[lib]
+# `cdylib`: the .wasm module. `rlib`: bundled with Lazarus, and tested like any Rust code.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lazarus-extension.workspace = true

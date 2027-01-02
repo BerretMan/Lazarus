@@ -1,5 +1,5 @@
-//! Répertoires de l'application. Sur desktop ils viennent de `dirs` ; sur Android
-//! l'hôte appelle `init` avec le dossier privé de l'appli (`internal_data_path`).
+//! Folders of the application. On desktop they come from `dirs`; on Android the host calls `init` with the app's
+//! private folder (`internal_data_path`).
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -12,7 +12,7 @@ pub struct Dirs {
 }
 
 impl Dirs {
-    /// Tout sous une seule racine (Android : `files/`).
+    /// Everything under a single root (Android: `files/`).
     pub fn under(root: PathBuf) -> Self {
         Self { config: root.join("config"), cache: root.join("cache"), data: root.join("data"), home: None }
     }
@@ -20,7 +20,7 @@ impl Dirs {
 
 static DIRS: OnceLock<Dirs> = OnceLock::new();
 
-/// À appeler une fois au démarrage (obligatoire sur Android, facultatif sur desktop).
+/// To be called once at start (mandatory on Android, optional on desktop).
 pub fn init(d: Dirs) {
     let _ = DIRS.set(d);
 }
@@ -41,78 +41,78 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
-type Garde = Box<dyn Fn(Option<&str>) + Send + Sync>;
-static GARDE: OnceLock<Garde> = OnceLock::new();
+type Guard = Box<dyn Fn(Option<&str>) + Send + Sync>;
+static GUARD: OnceLock<Guard> = OnceLock::new();
 
-/// Fourni par Android, qui coupe sinon les connexions d'une appli passée à l'arrière-plan.
-pub fn set_garde(f: impl Fn(Option<&str>) + Send + Sync + 'static) {
-    let _ = GARDE.set(Box::new(f));
+/// Provided by Android, which otherwise cuts the connections of an app that went to the background.
+pub fn set_guard(f: impl Fn(Option<&str>) + Send + Sync + 'static) {
+    let _ = GUARD.set(Box::new(f));
 }
 
-/// Reste actif pendant que l'utilisateur recopie ce code dans une autre appli ; `None` : c'est fini.
-pub fn garder_actif(code: Option<&str>) {
-    if let Some(f) = GARDE.get() {
+/// Stays active while the user copies this code into another app; `None`: it is over.
+pub fn keep_active(code: Option<&str>) {
+    if let Some(f) = GUARD.get() {
         f(code);
     }
 }
 
-/// Page de connexion à un réseau, montrée par-dessus l'application. Fournie par Android ; sur PC, c'est un vrai navigateur.
-pub trait PageWeb: Send + Sync {
-    /// Sans aucun cookie d'une connexion précédente.
-    fn ouvrir(&self, url: &str);
-    fn fermee(&self) -> bool;
-    /// Adresse de la page une fois chargée, vide avant.
-    fn adresse(&self) -> String;
-    /// Cookies envoyés à cette adresse, sous la forme `nom=valeur; nom=valeur`.
+/// Sign-in page of a network, shown on top of the application. Provided by Android; on PC, it is a real browser.
+pub trait WebPage: Send + Sync {
+    /// Without any cookie from a previous connection.
+    fn open(&self, url: &str);
+    fn closed(&self) -> bool;
+    /// Address of the page once loaded, empty before.
+    fn address(&self) -> String;
+    /// Cookies sent to this address, in the form `name=value; name=value`.
     fn cookies(&self, url: &str) -> String;
-    /// Résultat en JSON. Bloque.
-    fn evaluer(&self, js: &str) -> Option<String>;
-    /// Referme et efface ses cookies.
-    fn fermer(&self);
+    /// Result in JSON. Blocks.
+    fn evaluate(&self, js: &str) -> Option<String>;
+    /// Closes and erases its cookies.
+    fn close(&self);
 }
 
-/// Chiffrement par une clé que le système garde. Fourni par Android ; sur PC, c'est le trousseau de la session.
-pub trait Coffre: Send + Sync {
-    fn sceller(&self, clair: &str) -> Option<String>;
-    fn ouvrir(&self, scelle: &str) -> Option<String>;
+/// Encryption by a key that the system keeps. Provided by Android; on PC, it is the session's keyring.
+pub trait Vault: Send + Sync {
+    fn seal(&self, plain: &str) -> Option<String>;
+    fn open(&self, sealed: &str) -> Option<String>;
 }
 
-static PAGE: OnceLock<Box<dyn PageWeb>> = OnceLock::new();
-static COFFRE: OnceLock<Box<dyn Coffre>> = OnceLock::new();
+static PAGE: OnceLock<Box<dyn WebPage>> = OnceLock::new();
+static VAULT: OnceLock<Box<dyn Vault>> = OnceLock::new();
 
-pub fn set_page_web(p: impl PageWeb + 'static) {
+pub fn set_page_web(p: impl WebPage + 'static) {
     let _ = PAGE.set(Box::new(p));
 }
 
-pub fn page_web() -> Option<&'static dyn PageWeb> {
+pub fn web_page() -> Option<&'static dyn WebPage> {
     PAGE.get().map(|p| &**p)
 }
 
-pub fn set_coffre(c: impl Coffre + 'static) {
-    let _ = COFFRE.set(Box::new(c));
+pub fn set_vault(c: impl Vault + 'static) {
+    let _ = VAULT.set(Box::new(c));
 }
 
-pub fn coffre() -> Option<&'static dyn Coffre> {
-    COFFRE.get().map(|c| &**c)
+pub fn vault() -> Option<&'static dyn Vault> {
+    VAULT.get().map(|c| &**c)
 }
 
-type Micro = Box<dyn Fn(bool) + Send + Sync>;
-static MICRO: OnceLock<Micro> = OnceLock::new();
+type Mic = Box<dyn Fn(bool) + Send + Sync>;
+static MIC: OnceLock<Mic> = OnceLock::new();
 
-/// Fourni par Android, qui coupe sinon le micro d'une appli passée à l'arrière-plan.
-pub fn set_garde_micro(f: impl Fn(bool) + Send + Sync + 'static) {
-    let _ = MICRO.set(Box::new(f));
+/// Provided by Android, which otherwise cuts the microphone of an app that went to the background.
+pub fn set_mic_guard(f: impl Fn(bool) + Send + Sync + 'static) {
+    let _ = MIC.set(Box::new(f));
 }
 
-/// Un appel commence (vrai) ou se termine.
-pub fn garder_micro(oui: bool) {
-    if let Some(f) = MICRO.get() {
-        f(oui);
+/// A call starts (true) or ends.
+pub fn keep_mic(yes: bool) {
+    if let Some(f) = MIC.get() {
+        f(yes);
     }
 }
 
-/// Dossier Téléchargements de l'utilisateur ; aucun sur Android.
-pub fn telechargements() -> Option<PathBuf> {
+/// The user's Downloads folder; none on Android.
+pub fn downloads() -> Option<PathBuf> {
     #[cfg(not(target_os = "android"))]
     return dirs::download_dir().or_else(dirs::home_dir);
     #[cfg(target_os = "android")]

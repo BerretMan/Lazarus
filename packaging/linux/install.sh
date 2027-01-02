@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
-# Installe Lazarus pour l'utilisateur courant (aucun droit administrateur requis) :
-#   ~/.local/bin/lazarus, icône et lanceur dans ~/.local/share.
-# Désinstallation : ./install.sh --desinstaller (les données et la config sont conservées).
+# Installs Lazarus for the current user (no administrator rights needed):
+#   ~/.local/bin/lazarus, icon and launcher in ~/.local/share.
+# To uninstall: ./install.sh --uninstall (data and settings are kept).
 set -euo pipefail
-ICI=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${XDG_BIN_HOME:-$HOME/.local/bin}
 DATA=${XDG_DATA_HOME:-$HOME/.local/share}
-ICONE=$DATA/icons/hicolor/scalable/apps/lazarus.svg
-LANCEUR=$DATA/applications/lazarus.desktop
+ICON=$DATA/icons/hicolor/scalable/apps/lazarus.svg
+LAUNCHER=$DATA/applications/lazarus.desktop
 
-if [ "${1:-}" = "--desinstaller" ]; then
-  rm -f "$BIN/lazarus" "$ICONE" "$LANCEUR"
-  echo "Lazarus désinstallé (données conservées dans ~/.local/share/lazarus)."
+if [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = "--desinstaller" ]; then
+  rm -f "$BIN/lazarus" "$ICON" "$LAUNCHER"
+  echo "Lazarus uninstalled (data kept in ~/.local/share/lazarus)."
   exit 0
 fi
 
-install -Dm755 "$ICI/lazarus" "$BIN/lazarus"
-install -Dm644 "$ICI/lazarus.svg" "$ICONE"
-mkdir -p "$(dirname "$LANCEUR")"
-# Chemin absolu : le lanceur marche même si ~/.local/bin n'est pas dans le PATH de la session graphique.
-sed "s|^Exec=.*|Exec=$BIN/lazarus|" "$ICI/lazarus.desktop" > "$LANCEUR"
+install -Dm755 "$HERE/lazarus" "$BIN/lazarus"
+install -Dm644 "$HERE/lazarus.svg" "$ICON"
+mkdir -p "$(dirname "$LAUNCHER")"
+# Absolute path: the launcher works even if ~/.local/bin isn't in the PATH of the graphical session.
+sed "s|^Exec=.*|Exec=$BIN/lazarus|" "$HERE/lazarus.desktop" > "$LAUNCHER"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$DATA/icons/hicolor" || true
 
-echo "Lazarus installé : $BIN/lazarus"
-case ":$PATH:" in *":$BIN:"*) ;; *) echo "Astuce : ajoutez $BIN au PATH pour lancer « lazarus » depuis un terminal." ;; esac
+echo "Lazarus installed: $BIN/lazarus"
+case ":$PATH:" in *":$BIN:"*) ;; *) echo "Tip: add $BIN to the PATH to start “lazarus” from a terminal." ;; esac

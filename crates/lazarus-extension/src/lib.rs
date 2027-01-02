@@ -1,52 +1,95 @@
-//! Kit pour écrire une extension Lazarus en Rust. Guide : `extensions/README.md`.
+//! Kit for writing a Lazarus extension in Rust. Guide: `extensions/README.md`.
 //!
 //! ```
-//! use lazarus_extension::{Extension, Infos, exporter};
+//! use lazarus_extension::{Extension, Info, export};
 //!
 //! #[derive(Default)]
-//! struct Cri;
+//! struct Shout;
 //!
-//! impl Extension for Cri {
-//!     const INFOS: Infos = Infos { nom: "Cri", description: "« !texte » part en majuscules.", version: "1.0", auteur: "Moi" };
+//! impl Extension for Shout {
+//!     const INFO: Info = Info {
+//!         name: "Shout",
+//!         description: "A message starting with \"!\" is sent in capitals.",
+//!         version: "1.0",
+//!         author: "Me",
+//!         text: true,
+//!         ..Info::EMPTY
+//!     };
 //!
-//!     fn a_l_envoi(&mut self, texte: &str) -> Option<String> {
-//!         texte.strip_prefix('!').map(str::to_uppercase)
+//!     fn on_send(&mut self, text: &str) -> Option<String> {
+//!         text.strip_prefix('!').map(str::to_uppercase)
 //!     }
 //! }
 //!
-//! exporter!(Cri);
+//! export!(Shout);
 //! ```
 
-/// Version du contrat entre Lazarus et ses extensions.
-pub const CONTRAT: u32 = 1;
+pub mod network;
 
-/// Ce que Lazarus montre avant l'installation. Le nom identifie l'extension : le réinstaller la remplace.
-pub struct Infos {
-    pub nom: &'static str,
+pub use network::{Action, Attachment, Body, Event, Kind, Media, Network, Request};
+/// So that an extension can read and write JSON without choosing a version of its own.
+pub use serde_json as json;
+
+use serde::Serialize;
+
+/// Version of the contract between Lazarus and its extensions.
+pub const CONTRACT: u32 = 2;
+
+/// What Lazarus shows before installing. The name identifies the extension: installing it again replaces it.
+/// Everything the extension needs is declared here; Lazarus refuses the rest.
+#[derive(Serialize)]
+pub struct Info {
+    pub name: &'static str,
     pub description: &'static str,
     pub version: &'static str,
-    pub auteur: &'static str,
+    pub author: &'static str,
+    /// Reads and changes the text of messages (`on_send`, `on_display`), on every network.
+    pub text: bool,
+    /// Adds a network to Lazarus (`on_event`).
+    pub network: Option<Network>,
+    /// Adds themes to the settings.
+    pub themes: &'static [Theme],
 }
 
-/// Rendre `None` laisse le texte tel quel. Les deux fonctions sont appelées souvent : elles doivent être rapides,
-/// et donner toujours le même résultat pour le même texte.
+impl Info {
+    /// For what an extension does not use: `..Info::EMPTY`.
+    pub const EMPTY: Info = Info { name: "", description: "", version: "", author: "", text: false, network: None, themes: &[] };
+}
+
+/// Two colours (0xRRGGBB) are enough: Lazarus derives the light and dark versions, and keeps the text readable.
+#[derive(Serialize)]
+pub struct Theme {
+    pub name: &'static str,
+    /// Gives its tint to the surfaces. A grey gives neutral surfaces.
+    pub surface: u32,
+    /// Buttons, links and sent messages.
+    pub accent: u32,
+}
+
+/// Every function has a default: write only those the extension needs, and declare them in `INFO`.
 pub trait Extension: Default + 'static {
-    const INFOS: Infos;
+    const INFO: Info;
 
-    /// Texte de la saisie, tel qu'il partira. Appelée pendant la frappe : la personne voit le résultat avant d'envoyer.
-    fn a_l_envoi(&mut self, _texte: &str) -> Option<String> {
+    /// Text being typed, as it will be sent. Called while typing: the result is shown before sending. `None` leaves it
+    /// unchanged. Must be fast, and always give the same result for the same text.
+    fn on_send(&mut self, _text: &str) -> Option<String> {
         None
     }
 
-    /// Texte d'un message, tel qu'il s'affiche ici. Le message enregistré ne change pas.
-    fn a_l_affichage(&mut self, _texte: &str) -> Option<String> {
+    /// Text of a message, as shown here. The stored message does not change. Same rules as `on_send`.
+    fn on_display(&mut self, _text: &str) -> Option<String> {
         None
+    }
+
+    /// Something happened on the network this extension adds. The answer is what Lazarus must do next.
+    fn on_event(&mut self, _event: Event) -> Vec<Action> {
+        vec![]
     }
 }
 
-/// Fait du type donné l'extension de ce module WebAssembly. Sans effet hors de WebAssembly (tests, compilation directe).
+/// Makes the given type the extension of this WebAssembly module. No effect outside WebAssembly (tests, native build).
 #[macro_export]
-macro_rules! exporter {
+macro_rules! export {
     ($t:ty) => {
         #[cfg(target_arch = "wasm32")]
         const _: () = {
@@ -55,67 +98,80 @@ macro_rules! exporter {
             }
 
             #[unsafe(no_mangle)]
-            extern "C" fn lz_contrat() -> u32 {
-                $crate::CONTRAT
+            extern "C" fn lz_contract() -> u32 {
+                $crate::CONTRACT
             }
 
             #[unsafe(no_mangle)]
-            extern "C" fn lz_reserver(taille: u32) -> u32 {
-                $crate::liaison::reserver(taille)
+            extern "C" fn lz_reserve(size: u32) -> u32 {
+                $crate::bridge::reserve(size)
             }
 
             #[unsafe(no_mangle)]
-            extern "C" fn lz_infos() -> u64 {
-                $crate::liaison::infos(&<$t as $crate::Extension>::INFOS)
+            extern "C" fn lz_info() -> u64 {
+                $crate::bridge::info(&<$t as $crate::Extension>::INFO)
             }
 
             #[unsafe(no_mangle)]
-            extern "C" fn lz_envoi() -> u64 {
-                $crate::liaison::appeler(|t| EXTENSION.with_borrow_mut(|e| $crate::Extension::a_l_envoi(e, t)))
+            extern "C" fn lz_send() -> u64 {
+                $crate::bridge::call(|t| EXTENSION.with_borrow_mut(|e| $crate::Extension::on_send(e, t)))
             }
 
             #[unsafe(no_mangle)]
-            extern "C" fn lz_affichage() -> u64 {
-                $crate::liaison::appeler(|t| EXTENSION.with_borrow_mut(|e| $crate::Extension::a_l_affichage(e, t)))
+            extern "C" fn lz_display() -> u64 {
+                $crate::bridge::call(|t| EXTENSION.with_borrow_mut(|e| $crate::Extension::on_display(e, t)))
+            }
+
+            #[unsafe(no_mangle)]
+            extern "C" fn lz_event() -> u64 {
+                $crate::bridge::event(|v| EXTENSION.with_borrow_mut(|e| $crate::Extension::on_event(e, v)))
             }
         };
     };
 }
 
-/// Passage des textes par la mémoire du module : l'hôte écrit là où `reserver` le dit, et lit là où `appeler` répond.
+/// Texts go through the module's memory: the host writes where `reserve` says, and reads where the answer points.
 #[doc(hidden)]
 #[cfg(target_arch = "wasm32")]
-pub mod liaison {
-    use super::Infos;
+pub mod bridge {
+    use super::{Action, Event, Info};
     use std::cell::RefCell;
 
     thread_local! {
-        static ENTREE: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
-        static SORTIE: RefCell<String> = const { RefCell::new(String::new()) };
+        static INPUT: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
+        static OUTPUT: RefCell<String> = const { RefCell::new(String::new()) };
     }
 
-    pub fn reserver(taille: u32) -> u32 {
-        ENTREE.with_borrow_mut(|e| {
-            *e = vec![0; taille as usize];
-            e.as_ptr() as u32
+    pub fn reserve(size: u32) -> u32 {
+        INPUT.with_borrow_mut(|i| {
+            *i = vec![0; size as usize];
+            i.as_ptr() as u32
         })
     }
 
-    /// Adresse dans les 32 bits hauts, longueur dans les 32 bas.
-    fn rendre(t: String) -> u64 {
-        SORTIE.with_borrow_mut(|s| {
-            *s = t;
-            (s.as_ptr() as u64) << 32 | s.len() as u64
+    /// Address in the upper 32 bits, length in the lower 32.
+    fn answer(t: String) -> u64 {
+        OUTPUT.with_borrow_mut(|o| {
+            *o = t;
+            (o.as_ptr() as u64) << 32 | o.len() as u64
         })
     }
 
-    pub fn infos(i: &Infos) -> u64 {
-        rendre([i.nom, i.description, i.version, i.auteur].map(|t| t.replace('\n', " ")).join("\n"))
+    pub fn info(i: &Info) -> u64 {
+        answer(serde_json::to_string(i).unwrap_or_default())
     }
 
-    /// Zéro : texte inchangé.
-    pub fn appeler(f: impl FnOnce(&str) -> Option<String>) -> u64 {
-        let t = String::from_utf8(ENTREE.take()).unwrap_or_default();
-        f(&t).map_or(0, rendre)
+    /// Zero: text unchanged.
+    pub fn call(f: impl FnOnce(&str) -> Option<String>) -> u64 {
+        let t = String::from_utf8(INPUT.take()).unwrap_or_default();
+        f(&t).map_or(0, answer)
+    }
+
+    /// Zero: nothing to do.
+    pub fn event(f: impl FnOnce(Event) -> Vec<Action>) -> u64 {
+        match serde_json::from_slice(&INPUT.take()).map(f) {
+            Ok(l) if !l.is_empty() => answer(serde_json::to_string(&l).unwrap_or_default()),
+            _ => 0,
+        }
     }
 }

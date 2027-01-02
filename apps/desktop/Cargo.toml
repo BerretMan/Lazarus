@@ -5,11 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Lazarus : toutes vos messageries, plus une messagerie chiffrée"
+description = "Lazarus: all your messaging apps, plus an encrypted one"
 
 [dependencies]
 lazarus-core.workspace = true
-lazarus-reseaux.workspace = true
+lazarus-networks.workspace = true
 lazarus-ui.workspace = true
 eframe = { workspace = true, default-features = true }
 tokio.workspace = true

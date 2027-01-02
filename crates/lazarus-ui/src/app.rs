@@ -1,22 +1,25 @@
-//! État de l'application et boucle d'affichage.
-use crate::maj::Maj;
-use crate::ui::galerie::{But, Galerie, Ordre};
+//! State of the application and display loop.
+use crate::notify::Notif;
+use crate::ui::gallery::{But, Directive, Gallery};
 use crate::ui::gifs::{self, Gifs};
-use crate::ui::{appareils, appel, comptes, emoji, extensions, fiche, fil, liste, parametres, polices, theme, vocal};
-use crate::{clavier, clipboard, fichiers, insets, notify, sysprefs};
+use crate::ui::pictograms::{self, Pictogram};
+use crate::ui::{accounts, call, chat, devices, emoji, extensions, fonts, list, profile, settings, theme, voice_note};
+use crate::upgrade::Upgrade;
+use crate::{clipboard, files, insets, keyboard, notify, sysprefs};
 use eframe::egui::{self, Margin, RichText};
-use lazarus_appel::dictee::{Dictee, Etape};
-use lazarus_appel::{Sortie, Telephone};
-use lazarus_core::base::{Contact, EtatContact};
-use lazarus_core::connecteur::Commande;
-use lazarus_core::extensions::{Extensions, Fonction};
+use lazarus_call::dictation::{Dictation, Stage};
+use lazarus_call::{Exit, Phone};
+use lazarus_core::base::{Contact, ContactState};
+use lazarus_core::connector::Command;
+use lazarus_core::extensions::{Extensions, Feature, network};
 use lazarus_core::hub::Hub;
 use lazarus_core::invitation;
-use lazarus_core::liens::Apercu;
-use lazarus_core::modele::{IdConv, Media, Message, Notes, Reseau};
-use lazarus_core::personnes::Personne;
+use lazarus_core::links::Preview;
+use lazarus_core::model::{ConvId, Media, Message, Network, Notes};
+use lazarus_core::persons::Person;
 use lazarus_core::platform;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -24,513 +27,597 @@ use std::time::Duration;
 const MOBILE: f32 = 768.0;
 const MAX_MESSAGES: u32 = 400;
 
-/// Ce qu'affiche le grand panneau.
+/// What the large panel shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Fil,
-    Comptes,
-    Parametres,
+    Chat,
+    Accounts,
+    Extensions,
+    Settings,
 }
+
+const PAGES: [(Page, Pictogram, &str); 4] = [
+    (Page::Chat, Pictogram::Messages, "Messages"),
+    (Page::Accounts, Pictogram::Accounts, "Accounts"),
+    (Page::Extensions, Pictogram::Extensions, "Extensions"),
+    (Page::Settings, Pictogram::Settings, "Settings"),
+];
 
 pub struct App {
     hub: Hub,
-    personnes: Vec<Personne>,
-    active: Option<IdConv>,
+    persons: Vec<Person>,
+    active: Option<ConvId>,
     messages: Vec<Message>,
     notes: HashMap<String, Notes>,
-    invitations: HashMap<String, fil::Invitation>,
-    apercus: HashMap<String, Apercu>,
+    invitations: HashMap<String, chat::Invitation>,
+    previews: HashMap<String, Preview>,
     extensions: Extensions,
-    /// Textes des messages ouverts, là où une extension les change.
-    affiches: HashMap<String, String>,
-    /// Brouillon déjà passé aux extensions, et ce qu'elles en font.
-    partira: (String, Option<String>),
-    /// Lu par le fil du téléphone : les appels sont activés.
-    sonner: Arc<AtomicBool>,
-    membres: HashMap<String, (String, Option<String>)>,
-    /// Contact Lazarus de la conversation ouverte.
+    page_extensions: extensions::Page,
+    dir: PathBuf,
+    rt: tokio::runtime::Handle,
+    /// Texts of the open messages, where an extension changes them.
+    displayed: HashMap<String, String>,
+    /// Draft already given to the extensions, and what they make of it.
+    will_leave: (String, Option<String>),
+    /// Read by the phone thread: calls are on.
+    ring: Arc<AtomicBool>,
+    members: HashMap<String, (String, Option<String>)>,
+    /// Lazarus contact of the open conversation.
     contact: Option<Contact>,
-    fiche: bool,
-    /// Lus quand la fiche est ouverte.
-    presents: fiche::Presents,
-    /// Compte cherché dans la fiche, pour le regrouper.
-    recherche: String,
-    bloquer: bool,
-    brouillon: String,
-    /// Image prête à partir avec le prochain message.
+    profile: bool,
+    /// Read when the profile is open.
+    attendees: profile::Attendees,
+    /// Account searched for in the profile, to group it.
+    search_query: String,
+    block_out: bool,
+    draft: String,
+    /// Image ready to leave with the next message.
     piece: Option<Media>,
-    /// Message vocal en cours d'enregistrement ; vrai : l'envoyer dès qu'il est prêt.
-    dictee: Option<(Dictee, bool)>,
-    /// Message en cours de modification : la saisie contient son texte, le brouillon attend dans la base.
-    modifie: Option<String>,
-    galerie: Galerie,
-    filtre: liste::Filtre,
+    /// Voice message being recorded; true: send it as soon as it is ready.
+    dictation: Option<(Dictation, bool)>,
+    /// Message being edited: the input contains its text, the draft waits in the database.
+    edited: Option<String>,
+    gallery: Gallery,
+    filter: list::Filter,
     gifs: Gifs,
-    /// Rang dans `parametres::APPARENCES`.
-    apparence: usize,
-    comptes: comptes::Comptes,
-    parametres: parametres::Parametres,
+    /// Rank in `settings::APPEARANCES`.
+    appearance: usize,
+    accounts: accounts::Accounts,
+    settings: settings::Settings,
     page: Page,
-    maj: Maj,
-    telephone: Telephone,
-    /// Ce que le téléphone laisse à l'interface.
-    appels: mpsc::Receiver<Sortie>,
-    /// Nom de chaque contact Lazarus, pour les notifications d'appel.
-    noms: Arc<Mutex<HashMap<String, String>>>,
-    avis: Option<(String, f64)>,
-    focus_saisie: bool,
-    // Suivi du système
-    marges: ([f32; 4], f64),
-    prefs_vues: Option<f64>,
+    upgrade: Upgrade,
+    phone: Phone,
+    /// What the phone leaves to the interface.
+    calls: mpsc::Receiver<Exit>,
+    /// Name and photo of each Lazarus contact, for call notifications.
+    names: Arc<Mutex<Names>>,
+    notice: Option<(String, f64)>,
+    focus_input: bool,
+    /// Show the bottom of the thread at the next image: a message has just left.
+    scroll_down: bool,
+    // Follows the system
+    margins: ([f32; 4], f64),
+    prefs_seen: Option<f64>,
     style_mobile: Option<bool>,
-    champ: Option<(egui::Id, f64)>,
-    a_coller: Option<String>,
+    field: Option<(egui::Id, f64)>,
+    to_paste: Option<String>,
     #[cfg(not(target_os = "android"))]
-    v_connu: bool,
+    v_known: bool,
 }
 
-fn nom_contact(noms: &Mutex<HashMap<String, String>>, id: &str) -> String {
-    noms.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned().unwrap_or_else(|| "Contact Lazarus".into())
+type Names = HashMap<String, (String, Option<String>)>;
+
+fn contact(names: &Mutex<Names>, id: &str) -> (String, Option<String>) {
+    names.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned().unwrap_or_else(|| ("Lazarus contact".into(), None))
 }
 
-type Appels = (Telephone, mpsc::Receiver<Sortie>, Arc<Mutex<HashMap<String, String>>>, Arc<AtomicBool>);
+type Calls = (Phone, mpsc::Receiver<Exit>, Arc<Mutex<Names>>, Arc<AtomicBool>);
 
-/// Les messages aux contacts et les notifications partent du fil du téléphone : la fenêtre peut être masquée.
-fn telephone(hub: &Hub, rt: tokio::runtime::Handle, deformer: bool, sonner: bool) -> Appels {
+/// Messages to contacts and notifications leave from the phone thread: the window may be hidden.
+fn phone(hub: &Hub, rt: tokio::runtime::Handle, distort: bool, ring: bool) -> Calls {
     let (tx, rx) = mpsc::channel();
-    let noms = Arc::<Mutex<HashMap<String, String>>>::default();
-    let (n, commander) = (noms.clone(), hub.commandeur(Reseau::Lazarus));
-    let t = Telephone::new(rt, hub.reveil(), deformer, move |s| match s {
-        Sortie::Signal { conv, signal } => {
-            if let Some(f) = &commander {
-                f(Commande::Signaler { conv, signal });
+    let names = Arc::<Mutex<Names>>::default();
+    let (n, order, medias) = (names.clone(), hub.commander(Network::Lazarus), hub.medias().clone());
+    let announce = move |conv: String, text: &str, rings| {
+        let (name, photo) = contact(&n, &conv);
+        let photo = photo.and_then(|f| medias.read(&f).ok());
+        let conv = ConvId::new(Network::Lazarus, conv);
+        notify::notifier(Notif { title: name.clone(), text: text.into(), name, photo, conv, rings });
+    };
+    let t = Phone::new(rt, hub.wake(), distort, move |s| match s {
+        Exit::Signal { conv, signal } => {
+            if let Some(f) = &order {
+                f(Command::SignalCall { conv, signal });
             }
         }
-        Sortie::Sonne { conv } => notify::notifier(&nom_contact(&n, &conv), notify::APPEL),
-        Sortie::Manque { conv } => notify::notifier(&nom_contact(&n, &conv), "Appel manqué"),
-        Sortie::Micro(oui) => platform::garder_micro(oui),
+        Exit::Rings { conv } => announce(conv, notify::CALL, true),
+        Exit::Missing { conv } => announce(conv, "Missed call", false),
+        Exit::Mic(yes) => platform::keep_mic(yes),
         s => drop(tx.send(s)),
     });
     let standard = t.clone();
-    let sonner = Arc::new(AtomicBool::new(sonner));
-    let actif = sonner.clone();
-    hub.ecouter_appels(move |n| {
-        if actif.load(Relaxed) {
-            standard.recevoir(n);
+    let ring = Arc::new(AtomicBool::new(ring));
+    let active = ring.clone();
+    hub.listen_to_calls(move |n| {
+        if active.load(Relaxed) {
+            standard.receive(n);
         }
     });
-    (t, rx, noms, sonner)
+    (t, rx, names, ring)
 }
 
 impl App {
-    /// `rt` : pour les mises à jour ; le reste du réseau appartient aux connecteurs.
-    pub fn new(hub: Hub, rt: tokio::runtime::Handle) -> Self {
-        let lu = |c: &str| hub.base().reglage(c).ok().flatten().unwrap_or_default();
-        let (cle, th, app, sorte) = (Some(lu(gifs::CLE)), lu(parametres::THEME), lu(parametres::APPARENCE), lu(liste::SORTE));
-        let extensions = Extensions::charger(hub.base()).unwrap_or_else(|e| {
-            log::error!("extensions : {e}");
+    /// `rt`: for updates; the rest of the network belongs to the connectors.
+    /// `dir`: where the networks added by extensions keep their accounts.
+    pub fn new(hub: Hub, rt: tokio::runtime::Handle, dir: PathBuf) -> Self {
+        let read_it = |c: &str| hub.base().setting(c).ok().flatten().unwrap_or_default();
+        let (key, th, app, sort) = (Some(read_it(gifs::KEY)), read_it(settings::THEME), read_it(settings::APPEARANCE), read_it(list::SORT));
+        notify::set_wake(hub.wake());
+        let extensions = Extensions::load(hub.base()).unwrap_or_else(|e| {
+            log::error!("extensions: {e}");
             Extensions::default()
         });
-        let (telephone, appels, noms, sonner) = telephone(&hub, rt.clone(), lu(appel::DEFORMER) == "oui", extensions.a(Fonction::Appels));
+        let (phone, calls, names, ring) = phone(&hub, rt.clone(), read_it(call::DISTORT) == "oui", extensions.has(Feature::Calls));
         let mut a = Self {
             extensions,
-            affiches: HashMap::new(),
-            partira: Default::default(),
-            sonner,
-            telephone,
-            appels,
-            noms,
-            galerie: Galerie::new(hub.medias().clone()),
+            page_extensions: extensions::Page::new(rt.clone()),
+            dir,
+            rt: rt.clone(),
+            displayed: HashMap::new(),
+            will_leave: Default::default(),
+            ring,
+            phone,
+            calls,
+            names,
+            gallery: Gallery::new(hub.medias().clone()),
             piece: None,
-            dictee: None,
+            dictation: None,
             hub,
-            personnes: vec![],
+            persons: vec![],
             active: None,
             messages: vec![],
             notes: HashMap::new(),
             invitations: HashMap::new(),
-            apercus: HashMap::new(),
-            membres: HashMap::new(),
-            modifie: None,
+            previews: HashMap::new(),
+            members: HashMap::new(),
+            edited: None,
             contact: None,
-            fiche: false,
-            presents: HashMap::new(),
-            recherche: String::new(),
-            bloquer: false,
-            brouillon: String::new(),
-            filtre: Default::default(),
-            gifs: Gifs::new(rt.clone(), cle),
-            apparence: 0,
-            comptes: Default::default(),
-            parametres: Default::default(),
-            page: Page::Fil,
-            maj: Maj::new(rt),
-            avis: None,
-            focus_saisie: false,
-            marges: ([0.0; 4], -10.0),
-            prefs_vues: None,
+            profile: false,
+            attendees: HashMap::new(),
+            search_query: String::new(),
+            block_out: false,
+            draft: String::new(),
+            filter: Default::default(),
+            gifs: Gifs::new(rt.clone(), key),
+            appearance: 0,
+            accounts: Default::default(),
+            settings: Default::default(),
+            page: Page::Chat,
+            upgrade: Upgrade::new(rt),
+            notice: None,
+            focus_input: false,
+            scroll_down: false,
+            margins: ([0.0; 4], -10.0),
+            prefs_seen: None,
             style_mobile: None,
-            champ: None,
-            a_coller: None,
+            field: None,
+            to_paste: None,
             #[cfg(not(target_os = "android"))]
-            v_connu: false,
+            v_known: false,
         };
-        a.filtre.sorte = liste::Sorte::depuis_cle(&sorte);
-        a.apparence = parametres::APPARENCES.iter().position(|x| x.0 == app).unwrap_or(0);
-        theme::set_theme(theme::THEMES.iter().position(|t| t.nom == th).unwrap_or(0));
-        let r = a.hub.relever();
-        a.suivre_liaisons(&r.etats);
-        let r = a.hub.base().reglage("emojis");
-        emoji::charger(a.signaler(r));
-        a.recharger();
-        if a.personnes.is_empty() {
-            a.page = Page::Comptes;
+        a.filter.sort = list::Sort::from_key(&sort);
+        a.appearance = settings::APPEARANCES.iter().position(|x| x.0 == app).unwrap_or(0);
+        a.apply_extensions(None);
+        theme::set_theme(theme::rank(&th));
+        let r = a.hub.poll();
+        a.follow_links(&r.states);
+        let r = a.hub.base().setting("emojis");
+        emoji::load(a.signal_call(r));
+        a.reload();
+        if a.persons.is_empty() {
+            a.page = Page::Accounts;
         }
         a
     }
 
-    fn signaler<T: Default>(&mut self, r: Result<T, impl std::fmt::Display>) -> T {
+    fn signal_call<T: Default>(&mut self, r: Result<T, impl std::fmt::Display>) -> T {
         r.unwrap_or_else(|e| {
-            log::error!("base locale : {e}");
-            self.avis = Some(("Erreur de la base locale".into(), 0.0));
+            log::error!("local database: {e}");
+            self.notice = Some(("Error in the local database".into(), 0.0));
             T::default()
         })
     }
 
-    fn recharger(&mut self) {
-        let l = self.hub.base().personnes();
-        self.personnes = self.signaler(l);
-        let lazarus = self.personnes.iter().flat_map(|p| &p.comptes).filter(|c| c.cle.reseau == Reseau::Lazarus);
-        *self.noms.lock().unwrap_or_else(PoisonError::into_inner) = lazarus.map(|c| (c.cle.id.clone(), c.titre.clone())).collect();
+    fn reload(&mut self) {
+        let l = self.hub.base().persons();
+        self.persons = self.signal_call(l);
+        let lazarus = self.persons.iter().flat_map(|p| &p.accounts).filter(|c| c.key.network == Network::Lazarus);
+        *self.names.lock().unwrap_or_else(PoisonError::into_inner) =
+            lazarus.map(|c| (c.key.id.clone(), (c.title.clone(), c.avatar.clone()))).collect();
         if let Some(c) = &self.active {
             let m = self.hub.base().messages(c, MAX_MESSAGES);
             let n = self.hub.base().notes(c);
-            let p = self.hub.base().apercus(c);
-            let g = self.hub.base().membres(c);
-            self.messages = self.signaler(m);
-            self.notes = self.signaler(n);
-            self.apercus = self.signaler(p);
-            self.membres = self.signaler(g);
-            self.invitations = self.lire_invitations();
-            self.affiches.clear();
+            let p = self.hub.base().previews(c);
+            let g = self.hub.base().members(c);
+            self.messages = self.signal_call(m);
+            self.notes = self.signal_call(n);
+            self.previews = self.signal_call(p);
+            self.members = self.signal_call(g);
+            self.invitations = self.read_invitations();
+            self.displayed.clear();
             for m in self.messages.iter().filter(|m| !self.invitations.contains_key(&m.id)) {
-                if let Some(t) = self.extensions.a_l_affichage(&m.texte) {
-                    self.affiches.insert(m.id.clone(), t);
+                if let Some(t) = self.extensions.on_display(&m.text) {
+                    self.displayed.insert(m.id.clone(), t);
                 }
             }
-            self.presents.clear();
-            let qui = self.personnes.iter().find(|p| self.fiche && self.active.as_ref().is_some_and(|c| p.a(c)));
-            for c in qui.into_iter().flat_map(|p| p.comptes.iter().map(|c| c.cle.clone())).collect::<Vec<_>>() {
+            self.attendees.clear();
+            let who_is = self.persons.iter().find(|p| self.profile && self.active.as_ref().is_some_and(|c| p.a(c)));
+            for c in who_is.into_iter().flat_map(|p| p.accounts.iter().map(|c| c.key.clone())).collect::<Vec<_>>() {
                 let l = self.hub.base().participants(&c);
-                let l = self.signaler(l);
-                self.presents.insert(c, l);
+                let l = self.signal_call(l);
+                self.attendees.insert(c, l);
             }
-            if let Some(c) = self.active.clone().filter(|c| c.reseau.chiffre()) {
+            if let Some(c) = self.active.clone().filter(|c| c.network.encrypted()) {
                 let k = self.hub.base().contact(&c.id);
-                self.contact = self.signaler(k);
+                self.contact = self.signal_call(k);
             }
         }
     }
 
-    /// Seulement dans une conversation à deux : dans un groupe, on ne saurait pas à qui répondre.
-    fn lire_invitations(&mut self) -> HashMap<String, fil::Invitation> {
-        let groupe = |c: &IdConv| self.personnes.iter().any(|p| p.a(c) && p.comptes[0].groupe);
-        if self.active.as_ref().is_none_or(|c| c.reseau.chiffre() || groupe(c)) {
+    /// Only in a one-to-one conversation: in a group, there would be no telling whom to answer.
+    fn read_invitations(&mut self) -> HashMap<String, chat::Invitation> {
+        let is_group = |c: &ConvId| self.persons.iter().any(|p| p.a(c) && p.accounts[0].is_group);
+        if self.active.as_ref().is_none_or(|c| c.network.encrypted() || is_group(c)) {
             return HashMap::new();
         }
         let mut l = HashMap::new();
         for m in &self.messages {
-            let Some((t, texte)) = invitation::extraire(&m.texte) else { continue };
-            let connu = self.hub.base().contact(&t.contact()).ok().flatten().is_some_and(|k| k.etat == EtatContact::Accepte);
-            l.insert(m.id.clone(), fil::Invitation { ticket: t.ecrire(), nom: t.nom, texte, connu });
+            let Some((t, text)) = invitation::extract(&m.text) else { continue };
+            let known = self.hub.base().contact(&t.contact()).ok().flatten().is_some_and(|k| k.state == ContactState::Accepted);
+            l.insert(m.id.clone(), chat::Invitation { ticket: t.write(), name: t.name, text, known });
         }
         l
     }
 
-    fn suivre_liaisons(&mut self, l: &[Reseau]) {
+    fn follow_links(&mut self, l: &[Network]) {
         for r in l {
-            self.galerie.liaison(*r, &self.hub.etat(*r));
+            self.gallery.link_up(*r, &self.hub.state(*r));
         }
     }
 
-    fn retirer_piece(&mut self) {
-        if let Some(f) = self.piece.take().and_then(|p| p.fichier) {
-            self.hub.medias().supprimer(&f);
+    fn remove_piece(&mut self) {
+        if let Some(f) = self.piece.take().and_then(|p| p.file) {
+            self.hub.medias().delete(&f);
         }
     }
 
-    fn dicter(&mut self, ctx: &egui::Context, g: vocal::Geste) {
+    fn dictate(&mut self, ctx: &egui::Context, g: voice_note::Gesture) {
         match g {
-            vocal::Geste::Commencer => {
-                self.galerie.vocaux.taire();
-                self.gifs.quitter();
-                emoji::fermer(ctx);
-                emoji::quitter_champ(ctx);
+            voice_note::Gesture::Begin => {
+                self.gallery.voice_notes.hush();
+                self.gifs.quit();
+                emoji::close(ctx);
+                emoji::leave_field(ctx);
                 let ctx = ctx.clone();
-                self.dictee = Some((Dictee::commencer(move || ctx.request_repaint()), false));
+                self.dictation = Some((Dictation::begin(move || ctx.request_repaint()), false));
             }
-            vocal::Geste::Annuler => self.dictee = None,
-            vocal::Geste::Arreter | vocal::Geste::Envoyer => {
-                if let Some((d, envoyer)) = &mut self.dictee {
-                    *envoyer = g == vocal::Geste::Envoyer;
-                    d.finir();
+            voice_note::Gesture::Cancel => self.dictation = None,
+            voice_note::Gesture::HaltNow | voice_note::Gesture::Send => {
+                if let Some((d, send)) = &mut self.dictation {
+                    *send = g == voice_note::Gesture::Send;
+                    d.finish();
                 }
             }
         }
     }
 
-    fn suivre_dictee(&mut self, ctx: &egui::Context) {
-        let en_ligne = self.telephone.vue().is_some_and(|v| v.etape != lazarus_appel::Etape::Sonne);
-        if en_ligne {
-            self.galerie.vocaux.taire();
+    fn follow_dictation(&mut self, ctx: &egui::Context) {
+        let on_line = self.phone.view().is_some_and(|v| v.stage != lazarus_call::Stage::Rings);
+        if on_line {
+            self.gallery.voice_notes.hush();
         }
-        let Some((d, envoyer)) = &self.dictee else { return };
-        // Le micro l'entendrait.
-        self.galerie.vocaux.taire();
-        let etape = d.etape();
-        // Android coupe le micro d'une appli qui n'est plus devant : la suite serait muette.
-        let parti = cfg!(target_os = "android") && ctx.input(|i| i.viewport().focused == Some(false));
-        if etape == Etape::Enregistre && (en_ligne || parti || self.page != Page::Fil || self.fiche) {
-            d.finir();
+        let Some((d, send)) = &self.dictation else { return };
+        // The microphone would hear it.
+        self.gallery.voice_notes.hush();
+        let stage = d.stage();
+        // Android cuts the microphone of an app that is no longer in front: the rest would be silent.
+        let gone = cfg!(target_os = "android") && ctx.input(|i| i.viewport().focused == Some(false));
+        if stage == Stage::Stored && (on_line || gone || self.page != Page::Chat || self.profile) {
+            d.finish();
         }
-        let envoyer = *envoyer;
-        match etape {
-            Etape::Attente | Etape::Enregistre => return,
-            Etape::Echec(t) => self.avis = Some((t, 0.0)),
-            Etape::Fini(_, ms) if ms < 500 => self.avis = Some(("Trop court : rien n'a été envoyé.".into(), 0.0)),
-            Etape::Fini(o, ms) => {
+        let send = *send;
+        match stage {
+            Stage::Wait | Stage::Stored => return,
+            Stage::Failure(t) => self.notice = Some((t, 0.0)),
+            Stage::Finished(_, ms) if ms < 500 => self.notice = Some(("Too short: nothing was sent.".into(), 0.0)),
+            Stage::Finished(o, ms) => {
                 if let Some(c) = self.active.clone() {
-                    let r = self.hub.medias().ranger(c.reseau, &o);
-                    if let Some(f) = self.signaler(r.map(Some)) {
-                        let k = Media::vocal(f, ms);
-                        if envoyer {
-                            let r = self.hub.envoyer_media(&c, "", Some(k));
-                            self.signaler(r);
-                            self.recharger();
+                    let r = self.hub.medias().put_away(c.network, &o);
+                    if let Some(f) = self.signal_call(r.map(Some)) {
+                        let k = Media::voice_note(f, ms);
+                        if send {
+                            let r = self.hub.send_media(&c, "", Some(k));
+                            self.signal_call(r);
+                            self.scroll_down = true;
+                            self.reload();
                         } else {
-                            self.finir_modification();
-                            self.retirer_piece();
+                            self.finish_edit();
+                            self.remove_piece();
                             self.piece = Some(k);
                         }
                     }
                 }
             }
         }
-        self.dictee = None;
+        self.dictation = None;
     }
 
-    /// Images choisies, déposées ou collées ; demandes de téléchargement vers les réseaux.
-    fn suivre_images(&mut self, ctx: &egui::Context) {
-        self.galerie.relever(ctx);
-        if let Some(p) = self.gifs.relever(ctx) {
-            self.galerie.poser(p);
+    /// Images chosen, dropped or pasted; download requests to the networks.
+    fn follow_images(&mut self, ctx: &egui::Context) {
+        self.gallery.poll(ctx);
+        if let Some(p) = self.gifs.poll(ctx) {
+            self.gallery.put_down(p);
         }
-        for (but, p) in self.galerie.pieces() {
-            let reseau = match (but, &self.active) {
-                (But::Profil, _) => Reseau::Lazarus,
-                (But::Message, Some(c)) => c.reseau,
+        for (but, p) in self.gallery.pieces() {
+            let network = match (but, &self.active) {
+                (But::ProfileInfo, _) => Network::Lazarus,
+                (But::Message, Some(c)) => c.network,
                 (But::Message, None) => continue,
             };
-            let (p, nom) = match p.and_then(|p| self.hub.medias().ranger(reseau, &p.octets).map(|n| (p, n)).map_err(|e| e.to_string())) {
+            let (p, name) = match p.and_then(|p| self.hub.medias().put_away(network, &p.bytes).map(|n| (p, n)).map_err(|e| e.to_string())) {
                 Ok(x) => x,
                 Err(e) => {
-                    self.avis = Some((e, 0.0));
+                    self.notice = Some((e, 0.0));
                     continue;
                 }
             };
             match but {
                 But::Message => {
-                    self.finir_modification();
-                    self.retirer_piece();
-                    let (genre, largeur, hauteur) = (p.genre, p.largeur, p.hauteur);
-                    self.piece = Some(Media { genre, largeur, hauteur, reference: String::new(), fichier: Some(nom) });
-                    self.focus_saisie = true;
+                    self.finish_edit();
+                    self.remove_piece();
+                    let (kind, width, height) = (p.kind, p.width, p.height);
+                    self.piece = Some(Media { kind, width, height, reference: String::new(), file: Some(name) });
+                    self.focus_input = true;
                 }
-                But::Profil => self.changer_photo(Some(nom)),
+                But::ProfileInfo => self.change_photo(Some(name)),
             }
         }
-        if let Some(t) = fichiers::demande() {
-            if self.hub.lire_demande(&t) {
-                // C'est là que le code se tape.
-                self.page = Page::Parametres;
+        if let Some(t) = files::prompt() {
+            if self.hub.read_request(&t) {
+                // This is where the code is typed.
+                self.page = Page::Settings;
+                self.settings.to_devices();
             } else {
-                self.avis = Some(("Demande illisible ou expirée. Créez-en une nouvelle.".into(), 0.0));
+                self.notice = Some(("The request can't be read or has expired. Create a new one.".into(), 0.0));
             }
         }
-        for f in fichiers::recus() {
-            self.galerie.recevoir(ctx, f, self.active.is_some() && self.page == Page::Fil);
+        for f in files::received() {
+            self.gallery.receive(ctx, f, self.active.is_some() && self.page == Page::Chat);
         }
         for f in ctx.input(|i| i.raw.dropped_files.clone()).into_iter().filter_map(|f| f.path) {
-            if self.active.is_some() && self.page == Page::Fil {
-                self.galerie.deposer(ctx, But::Message, f);
+            if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("wasm")) {
+                // Dropped anywhere: nothing gets installed without an agreement.
+                self.page = Page::Extensions;
+                self.page_extensions.drop_file(ctx, f);
+            } else if self.active.is_some() && self.page == Page::Chat {
+                self.gallery.drop_off(ctx, But::Message, f);
             }
         }
-        // egui ne transmet que le texte collé, et avale l'appui sur V de Ctrl+V. Un V relâché sans appui connu
-        // ni texte collé est donc un collage d'image, même si Ctrl a été relâché en premier.
+        // egui only passes on pasted text, and swallows the press on V of Ctrl+V. A V released without a known press or
+        // pasted text is therefore an image being pasted, even if Ctrl was released first.
         #[cfg(not(target_os = "android"))]
         for e in ctx.input(|i| i.raw.events.clone()) {
             match e {
-                egui::Event::Paste(_) | egui::Event::Key { key: egui::Key::V, pressed: true, .. } => self.v_connu = true,
+                egui::Event::Paste(_) | egui::Event::Key { key: egui::Key::V, pressed: true, .. } => self.v_known = true,
                 egui::Event::Key { key: egui::Key::V, pressed: false, .. } => {
-                    let connu = std::mem::take(&mut self.v_connu);
-                    if !connu && self.active.is_some() && self.page == Page::Fil {
-                        self.galerie.coller(ctx);
+                    let known = std::mem::take(&mut self.v_known);
+                    if !known && self.active.is_some() && self.page == Page::Chat {
+                        self.gallery.paste(ctx);
                     }
                 }
                 _ => {}
             }
         }
-        for o in std::mem::take(&mut self.galerie.ordres) {
+        for o in std::mem::take(&mut self.gallery.orders) {
             match o {
-                Ordre::Connecteur(r, c) => self.hub.commander(r, c),
-                Ordre::Lien { conv, id, url, film } => self.hub.demander_lien(&conv, &id, &url, film),
+                Directive::Connector(r, c) => self.hub.order(r, c),
+                Directive::Link { conv, id, url, film } => self.hub.ask_link(&conv, &id, &url, film),
             }
         }
-        if let Some(t) = self.galerie.avis.take() {
-            self.avis = Some((t, 0.0));
+        if let Some(t) = self.gallery.notice.take() {
+            self.notice = Some((t, 0.0));
         }
     }
 
-    fn changer_photo(&mut self, nom: Option<String>) {
-        let avant = self.hub.base().reglage(comptes::MA_PHOTO);
-        if let Some(f) = self.signaler(avant).filter(|f| !f.is_empty()) {
-            self.hub.medias().supprimer(&f);
+    fn change_photo(&mut self, name: Option<String>) {
+        let before = self.hub.base().setting(accounts::MY_PHOTO);
+        if let Some(f) = self.signal_call(before).filter(|f| !f.is_empty()) {
+            self.hub.medias().delete(&f);
         }
-        let r = self.hub.base().regler(comptes::MA_PHOTO, nom.as_deref().unwrap_or_default());
-        self.signaler(r);
-        self.hub.commander(Reseau::Lazarus, Commande::MaPhoto(nom));
+        let r = self.hub.base().set_setting(accounts::MY_PHOTO, name.as_deref().unwrap_or_default());
+        self.signal_call(r);
+        self.hub.order(Network::Lazarus, Command::MyPhoto(name));
     }
 
-    /// Rend à la saisie le brouillon d'avant la modification.
-    fn finir_modification(&mut self) {
-        if self.modifie.take().is_some()
+    /// Gives the draft from before the edit back to the input.
+    fn finish_edit(&mut self) {
+        if self.edited.take().is_some()
             && let Some(c) = &self.active
         {
-            let b = self.hub.base().brouillon(c);
-            self.brouillon = self.signaler(b);
+            let b = self.hub.base().draft(c);
+            self.draft = self.signal_call(b);
         }
     }
 
-    fn garder_brouillon(&mut self) {
-        if let Some(c) = self.active.as_ref().filter(|_| self.modifie.is_none()) {
-            let r = self.hub.base().garder_brouillon(c, &self.brouillon);
-            self.signaler(r);
+    fn keep_draft(&mut self) {
+        if let Some(c) = self.active.as_ref().filter(|_| self.edited.is_none()) {
+            let r = self.hub.base().keep_draft(c, &self.draft);
+            self.signal_call(r);
         }
     }
 
-    fn choisir(&mut self, c: Option<IdConv>) {
-        self.garder_brouillon();
-        self.modifie = None;
-        // Le micro ne reste jamais ouvert hors de l'écran où l'on enregistre.
-        self.dictee = None;
-        self.retirer_piece();
-        self.avis = None;
-        self.page = Page::Fil;
+    fn pick(&mut self, c: Option<ConvId>) {
+        self.keep_draft();
+        self.edited = None;
+        // The microphone never stays open outside the screen where the recording is made.
+        self.dictation = None;
+        self.remove_piece();
+        self.notice = None;
+        self.page = Page::Chat;
         self.messages.clear();
-        self.brouillon.clear();
-        self.recherche.clear();
-        (self.contact, self.fiche, self.bloquer) = (None, false, false);
-        self.galerie.quitter();
-        self.gifs.quitter();
+        self.draft.clear();
+        self.search_query.clear();
+        (self.contact, self.profile, self.block_out, self.scroll_down) = (None, false, false, false);
+        self.gallery.quit();
+        self.gifs.quit();
         self.active = c;
         if let Some(c) = self.active.clone() {
-            let (o, b) = (self.hub.ouvrir(&c), self.hub.base().brouillon(&c));
-            self.signaler(o);
-            self.brouillon = self.signaler(b);
-            // Sur téléphone, ouvrir une conversation ne doit pas faire surgir le clavier.
-            self.focus_saisie = self.style_mobile != Some(true);
+            let (o, b) = (self.hub.open(&c), self.hub.base().draft(&c));
+            self.signal_call(o);
+            self.draft = self.signal_call(b);
+            // On a phone, opening a conversation must not bring up the keyboard.
+            self.focus_input = self.style_mobile != Some(true);
         }
-        self.recharger();
+        self.reload();
     }
 
-    fn relever(&mut self, ctx: &egui::Context) {
-        let r = self.hub.relever();
-        self.suivre_liaisons(&r.etats);
-        for (c, id) in r.medias_echec {
-            self.galerie.echec(c, id);
+    fn poll(&mut self, ctx: &egui::Context) {
+        let r = self.hub.poll();
+        self.follow_links(&r.states);
+        for (c, id) in r.medias_failed {
+            self.gallery.failure(c, id);
         }
-        let devant = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        for m in &r.nouveaux {
-            if devant && self.active.as_ref() == Some(&m.conv) && self.page == Page::Fil {
-                let l = self.hub.lire(&m.conv);
-                self.signaler(l);
+        let in_front = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        for m in &r.new_ones {
+            if in_front && self.active.as_ref() == Some(&m.conv) && self.page == Page::Chat {
+                let l = self.hub.read(&m.conv);
+                self.signal_call(l);
             } else {
-                let texte = m.media.as_ref().filter(|_| m.texte.is_empty()).map_or(m.texte.as_str(), |k| k.genre.nom());
-                notify::notifier(if m.auteur.is_empty() { m.conv.reseau.nom() } else { &m.auteur }, texte);
+                self.announce(m);
             }
         }
-        // Avant l'avis : changer de conversation efface celui qui est affiché.
-        if r.ouvrir.is_some() {
-            self.choisir(r.ouvrir);
+        // Back on the open conversation: what arrived in the meantime is in sight.
+        let in_sight = self.active.clone().filter(|_| in_front && self.page == Page::Chat);
+        if let Some(c) = in_sight.filter(|c| self.persons.iter().flat_map(|p| &p.accounts).any(|x| x.key == *c && x.unread > 0)) {
+            let l = self.hub.read(&c);
+            self.signal_call(l);
+            self.reload();
         }
-        if let Some((res, t)) = r.avis.last() {
-            self.avis = Some((format!("{} : {t}", res.nom()), 0.0));
+        // Before the notice: changing conversation erases the one on screen.
+        if r.open.is_some() {
+            self.pick(r.open);
         }
-        if let Some(t) = r.synchro.last() {
-            self.avis = Some((t.clone(), 0.0));
+        if let Some((res, t)) = r.notice.last() {
+            self.notice = Some((format!("{}: {t}", res.name()), 0.0));
+        }
+        if let Some(t) = r.sync.last() {
+            self.notice = Some((t.clone(), 0.0));
         }
         if r.change {
-            self.recharger();
+            self.reload();
         }
     }
 
-    fn deformer(&mut self, oui: bool) {
-        self.telephone.deformer(oui);
-        let r = self.hub.base().regler(appel::DEFORMER, if oui { "oui" } else { "" });
-        self.signaler(r);
+    /// Notification of a message: who is writing, their photo, and the group if there is one.
+    fn announce(&mut self, m: &Message) {
+        let text = m.media.as_ref().filter(|_| m.text.is_empty()).map_or(m.text.as_str(), |k| k.kind.name());
+        // An invitation ticket is unreadable.
+        let text = invitation::extract(&m.text).map_or_else(|| text.to_string(), |(_, t)| t);
+        // Read in the database: the lists on screen aren't up to date yet.
+        let l = self.hub.base().persons();
+        let l = self.signal_call(l);
+        let who_is = l.iter().find(|p| p.a(&m.conv));
+        let c = who_is.and_then(|p| p.accounts.iter().find(|c| c.key == m.conv));
+        let title = c.map_or("", |c| c.title.as_str());
+        let author = [m.author.as_str(), title, m.conv.network.name()].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+        let (name, title, photo) = if c.is_some_and(|c| c.is_group) {
+            let members = self.hub.base().members(&m.conv);
+            let member = self.signal_call(members).remove(&m.author);
+            if let Some((address, None)) = &member {
+                self.gallery.plan_photo(&ConvId::new(m.conv.network, address.as_str()));
+            }
+            (author, format!("{author} · {title}"), member.and_then(|x| x.1))
+        } else {
+            let name = who_is.map(Person::name).filter(|n| !n.is_empty()).unwrap_or(author);
+            // Failing that, the photo the same person has on another network.
+            let photo = c.into_iter().chain(who_is.into_iter().flat_map(|p| &p.accounts)).find_map(|c| c.avatar.clone());
+            if photo.is_none() {
+                self.gallery.plan_photo(&m.conv);
+            }
+            (name, name.to_string(), photo)
+        };
+        let photo = photo.and_then(|f| self.hub.medias().read(&f).ok());
+        notify::notifier(Notif { title, text, name: name.into(), photo, conv: m.conv.clone(), rings: false });
     }
 
-    /// Range les appels finis dans leur conversation.
-    fn suivre_appels(&mut self) {
-        let l: Vec<Sortie> = self.appels.try_iter().collect();
+    /// A tapped notification leads back to its conversation.
+    fn follow_notifications(&mut self, ctx: &egui::Context) {
+        let Some(c) = notify::touched() else { return };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if self.persons.iter().any(|p| p.a(&c)) && self.active.as_ref() != Some(&c) {
+            self.pick(Some(c));
+        }
+        self.page = Page::Chat;
+    }
+
+    fn distort(&mut self, yes: bool) {
+        self.phone.distort(yes);
+        let r = self.hub.base().set_setting(call::DISTORT, if yes { "oui" } else { "" });
+        self.signal_call(r);
+    }
+
+    /// Stores the finished calls in their conversation.
+    fn follow_calls(&mut self) {
+        let l: Vec<Exit> = self.calls.try_iter().collect();
         for s in l {
             match s {
-                Sortie::Trace { conv, id, moi, texte, date, manque } => {
-                    let r = self.hub.noter_appel(&IdConv::new(Reseau::Lazarus, conv), &id, moi, &texte, date, manque);
-                    self.signaler(r);
-                    self.recharger();
+                Exit::Trace { conv, id, mine, text, date, missing } => {
+                    let r = self.hub.note_call(&ConvId::new(Network::Lazarus, conv), &id, mine, &text, date, missing);
+                    self.signal_call(r);
+                    self.reload();
                 }
-                Sortie::Avis(t) => self.avis = Some((t.into(), 0.0)),
+                Exit::Notice(t) => self.notice = Some((t.into(), 0.0)),
                 _ => {}
             }
         }
     }
 
-    fn agir_appel(&mut self, a: appel::Action) {
+    fn act_on_call(&mut self, a: call::Action) {
         match a {
-            appel::Action::Repondre => self.telephone.repondre(),
-            appel::Action::Raccrocher => self.telephone.raccrocher(),
-            appel::Action::Muet(oui) => self.telephone.couper_micro(oui),
-            appel::Action::Deformer(oui) => self.deformer(oui),
-            appel::Action::Montrer(conv) => self.choisir(Some(IdConv::new(Reseau::Lazarus, conv))),
+            call::Action::Reply => self.phone.reply(),
+            call::Action::HangUp => self.phone.hang_up(),
+            call::Action::Silent(yes) => self.phone.mute_mic(yes),
+            call::Action::Distort(yes) => self.distort(yes),
+            call::Action::Show(conv) => self.pick(Some(ConvId::new(Network::Lazarus, conv))),
         }
     }
 
-    /// Apparence, taille du texte et cibles tactiles suivent le système.
-    fn suivre_systeme(&mut self, ctx: &egui::Context, mobile: bool) {
+    /// Appearance, text size and touch targets follow the system.
+    fn follow_system(&mut self, ctx: &egui::Context, mobile: bool) {
         let t = ctx.input(|i| i.time);
-        let mut refaire = self.style_mobile != Some(mobile);
-        if self.prefs_vues.is_none_or(|p| t - p > 2.0) {
-            self.prefs_vues = Some(t);
+        let mut redo = self.style_mobile != Some(mobile);
+        if self.prefs_seen.is_none_or(|p| t - p > 2.0) {
+            self.prefs_seen = Some(t);
             let p = sysprefs::current();
-            // `LAZARUS_THEME` sert aux essais : il passe avant le réglage.
-            let choix = [None, Some(true), Some(false)][self.apparence].filter(|_| std::env::var_os("LAZARUS_THEME").is_none());
-            refaire |= theme::set_appearance(choix.unwrap_or(!p.dark.unwrap_or(true)), p.high_contrast);
+            // `LAZARUS_THEME` is used for trials: it goes before the setting.
+            let choice = [None, Some(true), Some(false)][self.appearance].filter(|_| std::env::var_os("LAZARUS_THEME").is_none());
+            redo |= theme::set_appearance(choice.unwrap_or(!p.dark.unwrap_or(true)), p.high_contrast);
             if clipboard::native() {
                 ctx.set_zoom_factor(p.font_scale.clamp(0.8, 2.0));
             }
         }
-        if refaire {
+        if redo {
             theme::restyle(ctx, mobile);
-            ctx.options_mut(|o| o.input_options.max_click_duration = fil::APPUI_LONG);
+            ctx.options_mut(|o| o.input_options.max_click_duration = chat::LONG_PRESS);
             ctx.global_style_mut(|s| s.spacing.interact_size.y = if mobile { 44.0 } else { 28.0 });
             self.style_mobile = Some(mobile);
             ctx.request_repaint();
         }
     }
 
-    /// Android : le menu « Coller » du système n'existe pas ici. Un appui long dans un champ montre cette pastille.
-    fn presse_papiers(&mut self, ctx: &egui::Context) {
+    /// Android: the system's “Paste” menu doesn't exist here. A long press in a field shows this badge.
+    fn clipboard_text(&mut self, ctx: &egui::Context) {
         if !clipboard::native() {
             return;
         }
@@ -539,464 +626,534 @@ impl App {
         });
         copies.iter().for_each(|t| clipboard::set(t));
         let t = ctx.input(|i| i.time);
-        if clavier::appui_long()
+        if keyboard::long_press()
             && let Some(id) = ctx.memory(|m| m.focused())
         {
-            self.champ = Some((id, t));
+            self.field = Some((id, t));
         }
-        let Some((id, vu)) = self.champ else { return };
-        if t - vu > 4.0 {
-            self.champ = None;
+        let Some((id, seen)) = self.field else { return };
+        if t - seen > 4.0 {
+            self.field = None;
             return;
         }
         let rep = egui::Area::new(egui::Id::new("coller"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, -72.0])
             .show(ctx, |ui| {
-                let b = egui::Button::new(RichText::new("Coller").font(theme::bold(14.0)).color(theme::ON_FILL()));
+                let b = egui::Button::new(RichText::new("Paste").font(theme::bold(14.0)).color(theme::ON_FILL()));
                 ui.add(b.fill(theme::ACCENT()).corner_radius(22).min_size(egui::vec2(110.0, 44.0)))
             })
             .inner;
         if rep.contains_pointer() && ctx.input(|i| i.pointer.any_pressed()) {
-            self.a_coller = clipboard::get();
+            self.to_paste = clipboard::get();
             ctx.memory_mut(|m| m.request_focus(id));
-            self.champ = None;
+            self.field = None;
             ctx.request_repaint();
         }
     }
 
-    fn panneau_liste(&mut self, ui: &mut egui::Ui) {
+    fn list_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Lazarus").font(theme::bold(20.0)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (p, nom) in [(Page::Parametres, "Paramètres"), (Page::Comptes, "Comptes")] {
-                    if ui.selectable_label(self.page == p, nom).clicked() {
-                        self.basculer(p);
-                    }
-                }
-            });
+            ui.label(RichText::new("Messages").font(theme::bold(24.0)));
         });
-        if let Some(a) = parametres::bandeau(ui, &self.maj) {
-            self.agir_maj(ui.ctx(), a);
+        ui.add_space(4.0);
+        if let Some(a) = settings::banner(ui, &self.upgrade) {
+            self.act_on_upgrade(ui.ctx(), a);
         }
-        if let Some(a) = self.parametres.appareils.bandeau(ui, &self.hub) {
-            self.agir_appareils(a);
+        if let Some(a) = self.settings.devices.banner(ui, &self.hub) {
+            self.act_on_devices(a);
         }
-        // Un filtre sans conversation ne mènerait à rien.
-        let mut reseaux = self.hub.reseaux();
-        reseaux.retain(|r| self.personnes.iter().flat_map(|p| &p.comptes).any(|c| c.cle.reseau == *r));
-        let sorte = self.filtre.sorte;
-        let choix = liste::afficher(ui, &mut self.filtre, &reseaux, &self.personnes, self.active.as_ref(), &mut self.galerie);
-        if self.filtre.sorte != sorte {
-            let r = self.hub.base().regler(liste::SORTE, self.filtre.sorte.cle());
-            self.signaler(r);
+        // A filter without a conversation would lead to nothing.
+        let mut networks = self.hub.networks();
+        networks.retain(|r| self.persons.iter().flat_map(|p| &p.accounts).any(|c| c.key.network == *r));
+        let sort = self.filter.sort;
+        let choice = list::display(ui, &mut self.filter, &networks, &self.persons, self.active.as_ref(), &mut self.gallery);
+        if self.filter.sort != sort {
+            let r = self.hub.base().set_setting(list::SORT, self.filter.sort.key());
+            self.signal_call(r);
         }
-        if choix.is_some() {
-            self.choisir(choix);
+        if choice.is_some() {
+            self.pick(choice);
         }
     }
 
-    fn basculer(&mut self, p: Page) {
-        self.page = if self.page == p { Page::Fil } else { p };
+    fn toggle(&mut self, p: Page) {
+        self.page = if self.page == p { Page::Chat } else { p };
     }
 
-    fn agir_maj(&mut self, ctx: &egui::Context, a: parametres::Action) {
+    fn act_on_upgrade(&mut self, ctx: &egui::Context, a: settings::Action) {
         match a {
-            parametres::Action::Appareils(a) => self.agir_appareils(a),
-            parametres::Action::Extensions(a) => self.agir_extensions(ctx, a),
-            parametres::Action::Theme(i) => {
+            settings::Action::Devices(a) => self.act_on_devices(a),
+            settings::Action::Theme(i) => {
                 theme::set_theme(i);
-                let r = self.hub.base().regler(parametres::THEME, theme::THEMES[i].nom);
-                self.signaler(r);
-                // Refait les styles dès la prochaine image.
+                let r = self.hub.base().set_setting(settings::THEME, theme::themes()[i].key);
+                self.signal_call(r);
+                // Redoes the styles at the next image.
                 self.style_mobile = None;
                 ctx.request_repaint();
             }
-            parametres::Action::Apparence(i) => {
-                self.apparence = i;
-                let r = self.hub.base().regler(parametres::APPARENCE, parametres::APPARENCES[i].0);
-                self.signaler(r);
-                self.prefs_vues = None;
+            settings::Action::Appearance(i) => {
+                self.appearance = i;
+                let r = self.hub.base().set_setting(settings::APPEARANCE, settings::APPEARANCES[i].0);
+                self.signal_call(r);
+                self.prefs_seen = None;
                 ctx.request_repaint();
             }
-            parametres::Action::Verifier => self.maj.verifier(ctx, true),
-            parametres::Action::Installer => self.maj.installer(ctx),
-            parametres::Action::Redemarrer => self.maj.redemarrer(ctx),
-            parametres::Action::Deformer(oui) => self.deformer(oui),
-            parametres::Action::Auto(oui) => {
-                let r = self.hub.base().regler(parametres::MAJ_AUTO, if oui { "" } else { "non" });
-                self.signaler(r);
+            settings::Action::Verify => self.upgrade.verify(ctx, true),
+            settings::Action::Installer => self.upgrade.installer(ctx),
+            settings::Action::Reboot => self.upgrade.reboot(ctx),
+            settings::Action::Distort(yes) => self.distort(yes),
+            settings::Action::Auto(yes) => {
+                let r = self.hub.base().set_setting(settings::AUTO_UPGRADE, if yes { "" } else { "non" });
+                self.signal_call(r);
             }
         }
     }
 
-    fn agir_extensions(&mut self, ctx: &egui::Context, a: extensions::Action) {
-        let (b, e, page) = (self.hub.base(), &mut self.extensions, &mut self.parametres.extensions);
+    /// Networks and themes of the active extensions. `changed`: one whose module has just been replaced.
+    fn apply_extensions(&mut self, changed: Option<&str>) {
+        network::apply(&self.extensions, &mut self.hub, &self.dir, &self.rt, changed);
+        let l: Vec<_> = self.extensions.themes().map(|t| (t.name.clone(), t.name.clone(), t.surface, t.accent)).collect();
+        theme::set_extra(&l);
+        self.style_mobile = None;
+    }
+
+    fn act_on_extensions(&mut self, ctx: &egui::Context, a: extensions::Action) {
+        let (b, e, page) = (self.hub.base(), &mut self.extensions, &mut self.page_extensions);
+        let (mut changed, mut gone) = (None, None);
         let r = match a {
-            extensions::Action::Fonction(f, oui) => {
-                if f == Fonction::Appels {
-                    self.sonner.store(oui, Relaxed);
-                    if !oui {
-                        self.telephone.raccrocher();
+            extensions::Action::Feature(f, on) => {
+                if f == Feature::Calls {
+                    self.ring.store(on, Relaxed);
+                    if !on {
+                        self.phone.hang_up();
                     }
                 }
-                e.regler_fonction(b, f, oui)
+                e.set_feature(b, f, on)
             }
-            extensions::Action::Activer(id, oui) => e.activer(b, &id, oui),
-            extensions::Action::Retirer(id) => e.retirer(b, &id),
-            extensions::Action::Choisir => {
+            extensions::Action::Switch(id, on) => e.set_active(b, &id, on),
+            extensions::Action::Remove(id) => {
+                gone = e.all().iter().find(|u| u.id == id).and_then(|u| u.network());
+                e.remove(b, &id)
+            }
+            extensions::Action::Choose => {
                 page.candidate = None;
-                page.choisir(ctx);
-                Ok(())
+                page.choose(ctx);
+                return;
             }
-            extensions::Action::Annuler => {
+            extensions::Action::Link => return page.download(ctx),
+            extensions::Action::Cancel => {
                 page.candidate = None;
-                Ok(())
+                return;
             }
-            extensions::Action::Installer => match page.candidate.take() {
-                Some(Ok(c)) => e.installer(b, c),
-                _ => Ok(()),
+            extensions::Action::Accounts => {
+                self.page = Page::Accounts;
+                return;
+            }
+            extensions::Action::Install => match page.candidate.take() {
+                Some(Ok(c)) => {
+                    changed = Some(c.id());
+                    e.install(b, c)
+                }
+                _ => return,
             },
         };
-        self.signaler(r);
-        self.partira = Default::default();
-        self.recharger();
+        self.signal_call(r);
+        self.apply_extensions(changed.as_deref());
+        if let Some(r) = gone {
+            let r = network::forget(self.hub.base(), &self.dir, r);
+            self.signal_call(r);
+        }
+        // The open conversation may belong to a network that has just gone.
+        if self.active.as_ref().is_some_and(|c| !self.hub.networks().contains(&c.network)) {
+            self.pick(None);
+        }
+        self.will_leave = Default::default();
+        self.reload();
+        ctx.request_repaint();
     }
 
-    /// Ce que les extensions font du brouillon. Calculé à chaque changement, pas à chaque image.
-    fn preparer_envoi(&mut self) {
-        if self.partira.0 != self.brouillon {
-            self.partira = (self.brouillon.clone(), self.extensions.a_l_envoi(self.brouillon.trim()));
+    /// What the extensions make of the draft. Computed at each change, not at each image.
+    fn prepare_sending(&mut self) {
+        if self.will_leave.0 != self.draft {
+            self.will_leave = (self.draft.clone(), self.extensions.on_send(self.draft.trim()));
         }
     }
 
-    fn suivre_extensions(&mut self) {
-        self.parametres.extensions.relever(&self.extensions);
-        let r = self.extensions.pannes(self.hub.base());
-        let l = self.signaler(r);
+    fn follow_extensions(&mut self) {
+        self.page_extensions.poll(&self.extensions);
+        let r = self.extensions.failures(self.hub.base());
+        let l = self.signal_call(r);
         if !l.is_empty() {
-            self.avis = Some((format!("{} ne répond pas bien : extension désactivée.", l.join(", ")), 0.0));
+            self.notice = Some((format!("{} isn't working properly: extension switched off.", l.join(", ")), 0.0));
         }
     }
 
-    fn agir_appareils(&mut self, a: appareils::Action) {
+    fn act_on_devices(&mut self, a: devices::Action) {
         match a {
-            appareils::Action::Chercher(par_whatsapp) => self.hub.chercher_appareils(par_whatsapp),
-            appareils::Action::Annuler => self.hub.annuler_recherche(),
-            appareils::Action::Repondre(code) => self.hub.repondre_demande(code.as_deref()),
-            appareils::Action::Lire(t) => {
-                let ok = self.hub.lire_demande(&t);
-                self.parametres.appareils.lue(ok);
+            devices::Action::Search(by_whatsapp) => self.hub.search_devices(by_whatsapp),
+            devices::Action::Cancel => self.hub.cancel_search(),
+            devices::Action::Reply(code) => self.hub.answer_request(code.as_deref()),
+            devices::Action::Read(t) => {
+                let ok = self.hub.read_request(&t);
+                self.settings.devices.was_read(ok);
             }
-            appareils::Action::Adopter => {
-                let r = self.hub.adopter_compte();
-                self.signaler(r);
-                self.compte_ferme(Reseau::Lazarus);
+            devices::Action::Adopt => {
+                let r = self.hub.adopt_account();
+                self.signal_call(r);
+                self.account_closed(Network::Lazarus);
             }
-            appareils::Action::Oublier(id) => {
-                let r = self.hub.oublier_appareil(&id);
-                self.signaler(r);
-                self.recharger();
+            devices::Action::Forget(id) => {
+                let r = self.hub.forget_device(&id);
+                self.signal_call(r);
+                self.reload();
             }
         }
     }
 
-    /// Les conversations de ce réseau viennent d'être effacées.
-    fn compte_ferme(&mut self, r: Reseau) {
-        if r == Reseau::Lazarus {
-            self.telephone.raccrocher();
-            // Ces lignes iraient dans des conversations qui n'existent plus.
-            self.appels.try_iter().for_each(drop);
-            let x = self.hub.base().regler(comptes::MA_PHOTO, "");
-            self.signaler(x);
+    /// The conversations of this network have just been erased.
+    fn account_closed(&mut self, r: Network) {
+        if r == Network::Lazarus {
+            self.phone.hang_up();
+            // These lines would go into conversations that no longer exist.
+            self.calls.try_iter().for_each(drop);
+            let x = self.hub.base().set_setting(accounts::MY_PHOTO, "");
+            self.signal_call(x);
         }
-        if self.active.as_ref().is_some_and(|c| c.reseau == r) {
+        if self.active.as_ref().is_some_and(|c| c.network == r) {
             self.active = None;
-            self.modifie = None;
-            self.brouillon.clear();
+            self.edited = None;
+            self.draft.clear();
             self.messages.clear();
         }
-        self.recharger();
+        self.reload();
     }
 
-    fn maj_auto(&self) -> bool {
-        self.hub.base().reglage(parametres::MAJ_AUTO).ok().flatten().as_deref() != Some("non")
+    fn auto_upgrade(&self) -> bool {
+        self.hub.base().setting(settings::AUTO_UPGRADE).ok().flatten().as_deref() != Some("non")
     }
 
-    fn panneau_page(&mut self, ui: &mut egui::Ui, mobile: bool) {
+    fn page_panel(&mut self, ui: &mut egui::Ui, mobile: bool) {
         match self.page {
-            Page::Fil => self.panneau_fil(ui, mobile),
-            Page::Comptes => self.panneau_comptes(ui, mobile),
-            Page::Parametres => {
-                ui.horizontal(|ui| {
-                    if mobile && fil::retour(ui) {
-                        self.page = Page::Fil;
-                    }
-                    ui.label(RichText::new("Paramètres").font(theme::bold(20.0)));
-                });
-                ui.add_space(6.0);
-                let c = parametres::Choix {
-                    extensions: &self.extensions,
-                    auto: self.maj_auto(),
-                    apparence: self.apparence,
-                    deformer: self.telephone.deformee(),
+            Page::Chat => self.chat_panel(ui, mobile),
+            Page::Accounts => self.accounts_panel(ui),
+            Page::Extensions => {
+                let a = column(ui, "Extensions", |ui| self.page_extensions.show(ui, &self.extensions));
+                if let Some(a) = a {
+                    self.act_on_extensions(ui.ctx(), a);
+                }
+            }
+            Page::Settings => {
+                let c = settings::Choice {
+                    calls: self.extensions.has(Feature::Calls),
+                    auto: self.auto_upgrade(),
+                    appearance: self.appearance,
+                    distort: self.phone.distorted(),
                 };
-                if let Some(a) = self.parametres.afficher(ui, &self.hub, &self.maj, c, mobile) {
-                    self.agir_maj(ui.ctx(), a);
+                let a = column(ui, "Settings", |ui| self.settings.display(ui, &self.hub, &self.upgrade, c));
+                if let Some(a) = a {
+                    self.act_on_upgrade(ui.ctx(), a);
                 }
             }
         }
     }
 
-    fn panneau_comptes(&mut self, ui: &mut egui::Ui, mobile: bool) {
-        ui.horizontal(|ui| {
-            if mobile && fil::retour(ui) {
-                self.page = Page::Fil;
-            }
-            ui.label(RichText::new("Comptes").font(theme::bold(20.0)));
-        });
-        ui.add_space(6.0);
-        let action = egui::ScrollArea::vertical()
-            .id_salt("comptes")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(640.0));
-                self.comptes.afficher(ui, &self.hub, &mut self.galerie)
-            })
-            .inner;
+    fn accounts_panel(&mut self, ui: &mut egui::Ui) {
+        let action = column(ui, "Accounts", |ui| self.accounts.display(ui, &self.hub, &mut self.gallery));
         match action {
-            Some(comptes::Action::Commander(r, c)) => self.hub.commander(r, c),
-            Some(comptes::Action::Deconnecter(r)) => {
-                let x = self.hub.deconnecter(r);
-                self.signaler(x);
-                self.compte_ferme(r);
+            Some(accounts::Action::Cancel(r)) => self.hub.cancel_connection(r),
+            Some(accounts::Action::TakeOver(r)) => {
+                let x = self.hub.take_over(r);
+                self.signal_call(x);
+                self.reload();
             }
-            Some(comptes::Action::Inviter(n)) => {
-                let r = self.hub.inviter_numero(&n);
-                self.comptes.invite(r);
+            Some(accounts::Action::LinkHere(r)) => {
+                let x = self.hub.link_here(r);
+                self.signal_call(x);
+                self.account_closed(r);
             }
-            Some(comptes::Action::RetirerPhoto) => self.changer_photo(None),
+            Some(accounts::Action::Order(r, c)) => self.hub.order(r, c),
+            Some(accounts::Action::Disconnect(r)) => {
+                let x = self.hub.disconnect(r);
+                self.signal_call(x);
+                self.account_closed(r);
+            }
+            Some(accounts::Action::Invite(n)) => {
+                let r = self.hub.invite_number(&n);
+                self.accounts.invite(r);
+            }
+            Some(accounts::Action::RemovePhoto) => self.change_photo(None),
             None => {}
         }
     }
 
-    fn panneau_fil(&mut self, ui: &mut egui::Ui, mobile: bool) {
-        let ouverte = self.active.as_ref().and_then(|a| {
-            let p = self.personnes.iter().find(|p| p.a(a))?;
-            Some((p.comptes.iter().find(|c| c.cle == *a)?.clone(), p.clone()))
+    /// To the right of the list, as long as no conversation is open.
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        let empty = self.persons.is_empty();
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() / 2.0 - 110.0).max(0.0));
+            let (r, _) = ui.allocate_exact_size(egui::vec2(88.0, 88.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 44.0, theme::accent_wash());
+            pictograms::draw(ui.painter(), Pictogram::Messages, r.center(), 40.0, theme::ACCENT());
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(if empty { "It all starts with an account" } else { "Your messages, in one place" }).font(theme::bold(19.0)),
+            );
+            let t = if empty { "Link a messaging app to see its conversations here." } else { "Choose a conversation from the list." };
+            ui.label(RichText::new(t).color(theme::MUTED()));
+            ui.add_space(10.0);
+            if empty && theme::button(ui, "Link an account", theme::Role::Primary, theme::ACCENT(), false) {
+                self.page = Page::Accounts;
+            }
         });
-        let Some((c, qui)) = ouverte else {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Choisissez une conversation.").color(theme::MUTED())));
+    }
+
+    /// The four pages: on the left on PC, at the bottom on a phone.
+    fn navigation(&mut self, ui: &mut egui::Ui, mobile: bool) {
+        let unread = self.persons.iter().map(Person::unread).sum();
+        let wide = if mobile { ui.available_width() / PAGES.len() as f32 } else { ui.available_width() };
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 6.0);
+        let mut entries = |ui: &mut egui::Ui| {
+            for (p, x, name) in PAGES {
+                let n = if p == Page::Chat { unread } else { 0 };
+                if pictograms::entry(ui, x, name, self.page == p, n, egui::vec2(wide, if mobile { 56.0 } else { 58.0 })) {
+                    self.page = p;
+                }
+            }
+        };
+        if mobile { ui.horizontal(entries).inner } else { entries(ui) }
+    }
+
+    fn chat_panel(&mut self, ui: &mut egui::Ui, mobile: bool) {
+        let opened = self.active.as_ref().and_then(|a| {
+            let p = self.persons.iter().find(|p| p.a(a))?;
+            Some((p.accounts.iter().find(|c| c.key == *a)?.clone(), p.clone()))
+        });
+        let Some((c, who_is)) = opened else {
+            self.welcome(ui);
             return;
         };
-        let mut a = fil::Actions::default();
-        // Les clés Lazarus sont ici : un appareil invité ne peut pas appeler.
-        let joignable = self.extensions.a(Fonction::Appels)
-            && c.cle.reseau.chiffre()
-            && !c.groupe
-            && !self.hub.invite()
-            && self.contact.as_ref().is_some_and(|k| k.etat == EtatContact::Accepte);
-        let appel = joignable.then(|| self.telephone.vue().is_none());
-        fil::entete(ui, fil::Entete { c: &c, contact: self.contact.as_ref(), fiche: self.fiche, appel, mobile }, &mut a, &mut self.galerie);
-        fil::onglets(ui, &c, &qui, &mut a);
+        let mut a = chat::Actions::default();
+        // The Lazarus keys are here: a guest device can't call.
+        let reachable = self.extensions.has(Feature::Calls)
+            && c.key.network.encrypted()
+            && !c.is_group
+            && !self.hub.is_guest()
+            && self.contact.as_ref().is_some_and(|k| k.state == ContactState::Accepted);
+        let call = reachable.then(|| self.phone.view().is_none());
+        chat::header(
+            ui,
+            chat::Header { c: &c, contact: self.contact.as_ref(), profile: self.profile, call, mobile },
+            &mut a,
+            &mut self.gallery,
+        );
+        chat::tabs(ui, &c, &who_is, &mut a);
         ui.separator();
-        if self.fiche {
-            let f = fiche::Fiche {
+        if self.profile {
+            let f = profile::Profile {
                 c: &c,
                 contact: self.contact.as_ref(),
-                qui: &qui,
-                presents: &self.presents,
-                tous: &self.personnes,
-                recherche: &mut self.recherche,
-                bloquer: &mut self.bloquer,
+                who_is: &who_is,
+                attendees: &self.attendees,
+                all: &self.persons,
+                search_query: &mut self.search_query,
+                block_out: &mut self.block_out,
             };
-            fiche::afficher(ui, f, &mut a, &mut self.galerie);
+            profile::display(ui, f, &mut a, &mut self.gallery);
         } else {
-            self.preparer_envoi();
-            let micro = self.telephone.vue().is_none();
-            let demande = self.contact.as_ref().is_some_and(|k| k.etat == EtatContact::Demande);
-            egui::Panel::bottom("saisie").frame(egui::Frame::new().inner_margin(Margin::symmetric(0, 8))).show_separator_line(false).show(
+            self.prepare_sending();
+            let mic = self.phone.view().is_none();
+            let prompt = self.contact.as_ref().is_some_and(|k| k.state == ContactState::Prompt);
+            egui::Panel::bottom("input").frame(egui::Frame::new().inner_margin(Margin::symmetric(0, 8))).show_separator_line(false).show(
                 ui,
                 |ui| {
-                    if demande {
-                        return fil::demande(ui, &c.titre, &mut a);
+                    if prompt {
+                        return chat::prompt(ui, &c.title, &mut a);
                     }
-                    let r = fil::saisie(
+                    let r = chat::typed_input(
                         ui,
-                        fil::Saisie {
-                            brouillon: &mut self.brouillon,
+                        chat::TypedInput {
+                            draft: &mut self.draft,
                             piece: self.piece.as_ref(),
-                            modifie: self.modifie.is_some(),
-                            reseau: c.cle.reseau,
+                            edited: self.edited.is_some(),
+                            network: c.key.network,
                             mobile,
                             gifs: &mut self.gifs,
-                            dictee: self.dictee.as_ref().map(|d| &d.0),
-                            micro,
-                            avec_gifs: self.extensions.a(Fonction::Gifs),
-                            avec_vocaux: self.extensions.a(Fonction::Vocaux),
-                            partira: self.partira.1.as_deref(),
+                            dictation: self.dictation.as_ref().map(|d| &d.0),
+                            mic,
+                            with_gifs: self.extensions.has(Feature::Gifs),
+                            with_voice_notes: self.extensions.has(Feature::Voice),
+                            will_leave: self.will_leave.1.as_deref(),
                         },
                         &mut a,
-                        &mut self.galerie,
+                        &mut self.gallery,
                     );
-                    if let Some(v) = emoji::a_garder() {
-                        let r = self.hub.base().regler("emojis", &v);
-                        self.signaler(r);
+                    if let Some(v) = emoji::to_keep() {
+                        let r = self.hub.base().set_setting("emojis", &v);
+                        self.signal_call(r);
                     }
-                    if let Some(k) = self.gifs.a_garder.take() {
-                        let r = self.hub.base().regler(gifs::CLE, &k);
-                        self.signaler(r);
+                    if let Some(k) = self.gifs.to_keep.take() {
+                        let r = self.hub.base().set_setting(gifs::KEY, &k);
+                        self.signal_call(r);
                     }
-                    if std::mem::take(&mut self.focus_saisie) {
+                    if std::mem::take(&mut self.focus_input) {
                         r.request_focus();
                     }
                     if r.lost_focus() {
-                        self.garder_brouillon();
+                        self.keep_draft();
                     }
                 },
             );
-            let v = fil::Vue {
+            let v = chat::View {
                 c: &c,
                 notes: &self.notes,
                 invitations: &self.invitations,
-                apercus: &self.apercus,
-                membres: &self.membres,
-                affiches: &self.affiches,
-                liens: self.extensions.a(Fonction::Liens),
+                previews: &self.previews,
+                members: &self.members,
+                displayed: &self.displayed,
+                links: self.extensions.has(Feature::Links),
                 mobile,
+                scroll_down: std::mem::take(&mut self.scroll_down),
             };
-            fil::messages(ui, &v, &self.messages, &mut a, &mut self.galerie);
+            chat::messages(ui, &v, &self.messages, &mut a, &mut self.gallery);
         }
 
-        if let Some(g) = a.dicter {
-            self.dicter(ui.ctx(), g);
+        self.scroll_down |= a.scroll_down;
+        if let Some(g) = a.dictate {
+            self.dictate(ui.ctx(), g);
         }
-        if a.appeler {
-            self.telephone.appeler(&c.cle.id);
+        if a.place_call {
+            self.phone.place_call(&c.key.id);
         }
         if a.details {
-            (self.fiche, self.bloquer) = (!self.fiche, false);
-            if self.fiche {
-                for x in &qui.comptes {
-                    self.hub.commander(x.cle.reseau, Commande::ChargerParticipants { conv: x.cle.id.clone() });
+            (self.profile, self.block_out) = (!self.profile, false);
+            if self.profile {
+                for x in &who_is.accounts {
+                    self.hub.order(x.key.network, Command::LoadParticipants { conv: x.key.id.clone() });
                 }
-                self.recharger();
+                self.reload();
             }
         }
-        if let Some(x) = a.aller {
-            self.choisir(Some(x));
+        if let Some(x) = a.go_there {
+            self.pick(Some(x));
             return;
         }
-        if let Some(x) = a.joindre {
-            let r = self.hub.base().regrouper(&c.cle, &x);
-            self.signaler(r);
-            self.recherche.clear();
-            self.recharger();
+        if let Some(x) = a.attach {
+            let r = self.hub.base().group_with(&c.key, &x);
+            self.signal_call(r);
+            self.search_query.clear();
+            self.reload();
         }
-        if let Some(t) = a.inviter {
-            let r = self.hub.accepter_invitation(&c.cle, &t);
-            if !self.signaler(r) {
-                self.page = Page::Comptes;
-                self.avis = Some(("Créez votre compte Lazarus, puis revenez accepter l'invitation.".into(), 0.0));
+        if let Some(t) = a.invite {
+            let r = self.hub.accept_invitation(&c.key, &t);
+            if !self.signal_call(r) {
+                self.page = Page::Accounts;
+                self.notice = Some(("Create your Lazarus account, then come back to accept the invitation.".into(), 0.0));
             }
-            self.recharger();
+            self.reload();
         }
-        if let Some(x) = a.separer {
-            let r = self.hub.base().separer(&x);
-            self.signaler(r);
-            self.recharger();
+        if let Some(x) = a.separate {
+            let r = self.hub.base().separate(&x);
+            self.signal_call(r);
+            self.reload();
         }
-        if let Some(v) = a.verifie {
-            let r = self.hub.verifier_contact(&c.cle.id, v);
-            self.signaler(r);
-            self.recharger();
+        if let Some(v) = a.verified {
+            let r = self.hub.verify_contact(&c.key.id, v);
+            self.signal_call(r);
+            self.reload();
         }
-        if a.accepter {
-            self.hub.commander(c.cle.reseau, Commande::AccepterContact { conv: c.cle.id.clone() });
+        if a.accept {
+            self.hub.order(c.key.network, Command::AcceptContact { conv: c.key.id.clone() });
         }
-        if a.bloquer {
-            self.telephone.oublier(&c.cle.id);
-            self.hub.commander(c.cle.reseau, Commande::BloquerContact { conv: c.cle.id.clone() });
-            self.choisir(None);
+        if a.block_out {
+            self.phone.forget(&c.key.id);
+            self.hub.order(c.key.network, Command::BlockContact { conv: c.key.id.clone() });
+            self.pick(None);
             return;
         }
-        if a.retirer {
-            self.retirer_piece();
+        if a.withdraw {
+            self.remove_piece();
         }
-        if a.annuler {
-            self.finir_modification();
-            self.focus_saisie = true;
+        if a.cancel {
+            self.finish_edit();
+            self.focus_input = true;
         }
-        if let Some((id, emoji)) = a.reagir {
-            let r = self.hub.reagir(&c.cle, &id, &emoji);
-            self.signaler(r);
-            self.recharger();
+        if let Some((id, emoji)) = a.react_to {
+            let r = self.hub.react_to(&c.key, &id, &emoji);
+            self.signal_call(r);
+            self.reload();
         }
-        let mut quitter = false;
-        if let Some(m) = a.supprimer.and_then(|id| self.messages.iter().find(|m| m.id == id)) {
-            if self.modifie.as_ref() == Some(&m.id) {
-                quitter = true;
+        let mut quit = false;
+        if let Some(m) = a.delete.and_then(|id| self.messages.iter().find(|m| m.id == id)) {
+            if self.edited.as_ref() == Some(&m.id) {
+                quit = true;
             }
-            let r = self.hub.supprimer(m);
-            self.signaler(r);
-            self.recharger();
+            let r = self.hub.delete(m);
+            self.signal_call(r);
+            self.reload();
         }
-        if quitter {
-            self.finir_modification();
+        if quit {
+            self.finish_edit();
         }
-        if let Some(m) = a.modifier.and_then(|id| self.messages.iter().find(|m| m.id == id)).cloned() {
-            self.garder_brouillon();
-            self.retirer_piece();
-            self.modifie = Some(m.id);
-            self.brouillon = m.texte;
-            self.focus_saisie = true;
+        if let Some(m) = a.edit.and_then(|id| self.messages.iter().find(|m| m.id == id)).cloned() {
+            self.keep_draft();
+            self.remove_piece();
+            self.edited = Some(m.id);
+            self.draft = m.text;
+            self.focus_input = true;
         }
-        if a.envoyer && self.modifie.is_some() {
-            // La dernière lettre a pu être tapée pendant cette image.
-            self.preparer_envoi();
-            let texte = self.partira.1.clone().unwrap_or_else(|| self.brouillon.trim().to_string());
-            if let Some(id) = self.modifie.clone().filter(|_| !texte.is_empty()) {
-                if self.messages.iter().any(|m| m.id == id && m.texte != texte) {
-                    self.hub.commander(c.cle.reseau, Commande::Modifier { conv: c.cle.id.clone(), id, texte });
+        if a.send && self.edited.is_some() {
+            // The last letter may have been typed during this image.
+            self.prepare_sending();
+            let text = self.will_leave.1.clone().unwrap_or_else(|| self.draft.trim().to_string());
+            if let Some(id) = self.edited.clone().filter(|_| !text.is_empty()) {
+                if self.messages.iter().any(|m| m.id == id && m.text != text) {
+                    self.hub.order(c.key.network, Command::Edit { conv: c.key.id.clone(), id, text });
                 }
-                self.finir_modification();
-                self.focus_saisie = true;
+                self.finish_edit();
+                self.focus_input = true;
             }
-        } else if a.envoyer && (self.piece.is_some() || !self.brouillon.trim().is_empty()) {
-            self.preparer_envoi();
-            let texte = self.partira.1.as_deref().unwrap_or(&self.brouillon);
-            let r = self.hub.envoyer_media(&c.cle, texte, self.piece.clone());
+        } else if a.send && (self.piece.is_some() || !self.draft.trim().is_empty()) {
+            self.prepare_sending();
+            let text = self.will_leave.1.as_deref().unwrap_or(&self.draft);
+            let r = self.hub.send_media(&c.key, text, self.piece.clone());
             let ok = r.is_ok();
-            self.signaler(r);
+            self.signal_call(r);
             if ok {
                 self.piece = None;
-                self.brouillon.clear();
-                self.garder_brouillon();
+                self.draft.clear();
+                self.keep_draft();
+                self.scroll_down = true;
             }
-            self.focus_saisie = true;
-            self.recharger();
+            self.focus_input = true;
+            self.reload();
         }
-        if let Some(id) = a.renvoyer {
-            let r = self.hub.renvoyer(&c.cle, &id);
-            self.signaler(r);
-            self.recharger();
+        if let Some(id) = a.send_again {
+            let r = self.hub.send_again(&c.key, &id);
+            self.signal_call(r);
+            self.scroll_down = true;
+            self.reload();
         }
-        if a.retour {
-            if std::mem::take(&mut self.fiche) {
+        if self.scroll_down {
+            // The message sent only shows at the next image.
+            ui.ctx().request_repaint();
+        }
+        if a.back_button {
+            if std::mem::take(&mut self.profile) {
                 return;
             }
-            self.choisir(None);
+            self.pick(None);
         }
     }
 
-    fn bandeau(&mut self, ctx: &egui::Context) {
+    fn banner(&mut self, ctx: &egui::Context) {
         let t = ctx.input(|i| i.time);
-        let Some((texte, fin)) = &mut self.avis else { return };
-        if *fin == 0.0 {
-            *fin = t + 6.0;
+        let Some((text, end)) = &mut self.notice else { return };
+        if *end == 0.0 {
+            *end = t + 6.0;
         }
-        if t > *fin {
-            self.avis = None;
+        if t > *end {
+            self.notice = None;
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -1005,22 +1162,44 @@ impl App {
             |ui| {
                 theme::card_ex(ui, theme::CARD(), egui::Stroke::new(1.0, theme::WARN()), 4, Margin::same(12), |ui| {
                     ui.set_max_width(360.0);
-                    ui.label(texte.as_str());
+                    ui.label(text.as_str());
                 });
             },
         );
     }
 }
 
+/// Page without a list next to it: a centred column, its title, and a single scroll area.
+fn column<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::ScrollArea::vertical()
+        .id_salt(title)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let (everything, wide) = (ui.available_width(), ui.available_width().min(760.0));
+            let coin = ui.cursor().min + egui::vec2(((everything - wide) / 2.0).floor(), 0.0);
+            let r = egui::Rect::from_min_size(coin, egui::vec2(wide, ui.available_height()));
+            let here = egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min));
+            ui.scope_builder(here, |ui| {
+                ui.label(RichText::new(title).font(theme::bold(26.0)));
+                ui.add_space(8.0);
+                let x = add(ui);
+                ui.add_space(12.0);
+                x
+            })
+            .inner
+        })
+        .inner
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if let Some(t) = self.a_coller.take() {
+        if let Some(t) = self.to_paste.take() {
             raw.events.push(egui::Event::Paste(t));
         }
-        clavier::avant(ctx, &mut raw.events);
+        keyboard::before(ctx, &mut raw.events);
         if let Some(m) = insets::current_px() {
-            if self.marges.0 != m {
-                self.marges = (m, ctx.input(|i| i.time));
+            if self.margins.0 != m {
+                self.margins = (m, ctx.input(|i| i.time));
             }
             let k = ctx.pixels_per_point().max(0.5);
             raw.safe_area_insets =
@@ -1029,107 +1208,124 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        self.garder_brouillon();
-        if self.telephone.vue().is_some() {
-            self.telephone.raccrocher();
-            self.suivre_appels();
-            // Le temps que l'adieu parte.
+        self.keep_draft();
+        if self.phone.view().is_some() {
+            self.phone.hang_up();
+            self.follow_calls();
+            // Time for the goodbye to leave.
             std::thread::sleep(Duration::from_millis(400));
         }
     }
 
-    /// Aussi quand la fenêtre est réduite, là où le système le permet.
+    /// Also when the window is minimised, where the system allows it.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.relever(ctx);
-        self.suivre_appels();
+        self.poll(ctx);
+        self.follow_notifications(ctx);
+        self.follow_calls();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.suivre_images(&ctx);
-        self.suivre_dictee(&ctx);
-        self.suivre_extensions();
-        if self.maj.a_verifier() && self.maj_auto() {
-            self.maj.verifier(&ctx, false);
+        self.follow_images(&ctx);
+        self.follow_dictation(&ctx);
+        self.follow_extensions();
+        if self.upgrade.to_check() && self.auto_upgrade() {
+            self.upgrade.verify(&ctx, false);
         }
         let t = ctx.input(|i| i.time);
-        if t - self.marges.1 < 0.6 {
-            ctx.request_repaint(); // clavier en mouvement
+        if t - self.margins.1 < 0.6 {
+            ctx.request_repaint(); // keyboard moving
         }
         ctx.request_repaint_after(Duration::from_secs(if insets::current_px().is_some() { 1 } else { 5 }));
-        let ecran = ctx.content_rect();
-        let mobile = ecran.width() < MOBILE;
-        self.suivre_systeme(&ctx, mobile);
-        polices::suivre(&ctx);
+        let screen = ctx.content_rect();
+        let mobile = screen.width() < MOBILE;
+        self.follow_system(&ctx, mobile);
+        fonts::follow_up(&ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack) || i.key_pressed(egui::Key::Escape))
-            && !fil::fermer_menu(&ctx)
-            && !emoji::fermer(&ctx)
-            && !self.gifs.fermer(&ctx)
+            && !chat::close_menu(&ctx)
+            && !emoji::close(&ctx)
+            && !self.gifs.close(&ctx)
         {
-            if self.galerie.agrandie() {
-                self.galerie.fermer();
-            } else if self.dictee.take().is_some() {
-                // Enregistrement abandonné.
-            } else if self.modifie.is_some() && self.page == Page::Fil {
-                self.finir_modification();
-            } else if self.page != Page::Fil {
-                self.page = Page::Fil;
-            } else if self.fiche {
-                self.fiche = false;
+            if self.gallery.enlarged() {
+                self.gallery.close();
+            } else if self.dictation.take().is_some() {
+                // Recording abandoned.
+            } else if self.edited.is_some() && self.page == Page::Chat {
+                self.finish_edit();
+            } else if self.page != Page::Chat {
+                self.page = Page::Chat;
+            } else if self.profile {
+                self.profile = false;
             } else if mobile && self.active.is_some() {
-                self.choisir(None);
+                self.pick(None);
             }
         }
-        // Ctrl+F : rechercher ; Ctrl+, : comptes.
+        // Ctrl+F: search; Ctrl+,: accounts.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("recherche")));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("search")));
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-            self.basculer(Page::Comptes);
+            self.toggle(Page::Accounts);
         }
-        // Marges système (encoche, barre de navigation, clavier).
-        let vue = ctx.viewport_rect();
-        let marge = Margin {
-            left: 12i8.saturating_add((ecran.left() - vue.left()).clamp(0.0, 100.0) as i8),
-            right: 12i8.saturating_add((vue.right() - ecran.right()).clamp(0.0, 100.0) as i8),
-            top: 10i8.saturating_add((ecran.top() - vue.top()).clamp(0.0, 100.0) as i8),
+        // System margins (notch, navigation bar, keyboard).
+        let view = ctx.viewport_rect();
+        let margin = Margin {
+            left: 12i8.saturating_add((screen.left() - view.left()).clamp(0.0, 100.0) as i8),
+            right: 12i8.saturating_add((view.right() - screen.right()).clamp(0.0, 100.0) as i8),
+            top: 10i8.saturating_add((screen.top() - view.top()).clamp(0.0, 100.0) as i8),
             bottom: 4,
         };
-        let bas = (vue.bottom() - ecran.bottom()).max(0.0);
-        if bas > 0.0 {
-            // Le clavier dépasse ce que `Margin` (i8) peut exprimer : un panneau vide prend la place.
-            egui::Panel::bottom("bas").exact_size(bas).show_separator_line(false).show(ui, |_| {});
+        let bottom = (view.bottom() - screen.bottom()).max(0.0);
+        if bottom > 0.0 {
+            // The keyboard exceeds what `Margin` (i8) can express: an empty panel takes its place.
+            egui::Panel::bottom("bas").exact_size(bottom).show_separator_line(false).show(ui, |_| {});
         }
-        let mut marge = marge;
-        if let Some(v) = self.telephone.vue() {
-            // Le temps qui passe, et une liaison qui se dégrade.
+        let mut margin = margin;
+        if let Some(v) = self.phone.view() {
+            // Time passing, and a connection getting worse.
             ctx.request_repaint_after(Duration::from_millis(500));
-            let nom = nom_contact(&self.noms, &v.conv);
-            let cadre = egui::Frame::new().fill(theme::CARD()).inner_margin(Margin { bottom: 10, ..marge });
-            let deformer = self.telephone.deformee();
-            let a = egui::Panel::top("appel").frame(cadre).show(ui, |ui| appel::barre(ui, &v, &nom, deformer, mobile)).inner;
-            marge.top = 10;
+            let name = contact(&self.names, &v.conv).0;
+            let frame_box = egui::Frame::new().fill(theme::CARD()).inner_margin(Margin { bottom: 10, ..margin });
+            let distort = self.phone.distorted();
+            let a = egui::Panel::top("appel").frame(frame_box).show(ui, |ui| call::bar(ui, &v, &name, distort, mobile)).inner;
+            margin.top = 10;
             if let Some(a) = a {
-                self.agir_appel(a);
+                self.act_on_call(a);
             }
         }
-        let cadre = egui::Frame::new().fill(theme::CARBON()).inner_margin(marge);
+        let frame_box = egui::Frame::new().fill(theme::CARBON()).inner_margin(margin);
         if mobile {
-            egui::CentralPanel::default().frame(cadre).show(ui, |ui| match self.page {
-                Page::Fil if self.active.is_none() => self.panneau_liste(ui),
-                _ => self.panneau_page(ui, true),
+            // An open conversation takes the whole screen.
+            if self.page != Page::Chat || self.active.is_none() {
+                let m = Margin { top: 4, bottom: 2, left: 0, right: 0 };
+                let f = egui::Frame::new().fill(theme::PANEL()).inner_margin(m);
+                egui::Panel::bottom("navigation").frame(f).show_separator_line(false).show(ui, |ui| self.navigation(ui, true));
+            }
+            egui::CentralPanel::default().frame(frame_box).show(ui, |ui| match self.page {
+                Page::Chat if self.active.is_none() => self.list_panel(ui),
+                _ => self.page_panel(ui, true),
             });
         } else {
-            egui::Panel::left("liste")
-                .default_size(330.0)
-                .size_range(260.0..=460.0)
-                .frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(marge))
-                .show(ui, |ui| self.panneau_liste(ui));
-            egui::CentralPanel::default().frame(cadre).show(ui, |ui| self.panneau_page(ui, false));
+            let m = Margin { left: margin.left - 10, right: 2, top: margin.top + 4, bottom: 8 };
+            let f = egui::Frame::new().fill(theme::CARBON()).inner_margin(m);
+            egui::Panel::left("navigation").exact_size(84.0).resizable(false).frame(f).show_separator_line(false).show(ui, |ui| {
+                self.navigation(ui, false);
+            });
+            margin.left = 14;
+            if self.page != Page::Chat {
+                egui::CentralPanel::default().frame(frame_box).show(ui, |ui| self.page_panel(ui, false));
+            } else {
+                egui::Panel::left("liste")
+                    .default_size(330.0)
+                    .size_range(260.0..=460.0)
+                    .frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(margin))
+                    .show(ui, |ui| self.list_panel(ui));
+                egui::CentralPanel::default().frame(frame_box).show(ui, |ui| self.page_panel(ui, false));
+            }
         }
-        self.galerie.agrandissement(&ctx, mobile);
-        self.bandeau(&ctx);
-        self.presse_papiers(&ctx);
-        clavier::apres(&ctx);
+        self.gallery.enlargement(&ctx, mobile);
+        self.banner(&ctx);
+        self.clipboard_text(&ctx);
+        keyboard::after(&ctx);
     }
 }

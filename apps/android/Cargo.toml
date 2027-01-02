@@ -5,16 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Lazarus : point d'entrée Android (NativeActivity)"
+description = "Lazarus: Android entry point (NativeActivity)"
 
 [lib]
 name = "lazarus_android"
 crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
-lazarus-appel.workspace = true
+lazarus-call.workspace = true
 lazarus-core.workspace = true
-lazarus-reseaux.workspace = true
+lazarus-networks.workspace = true
 lazarus-ui.workspace = true
 eframe = { workspace = true, features = ["android-native-activity", "default_fonts", "wgpu"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
